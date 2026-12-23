@@ -9,6 +9,9 @@
 
 #define QCOM_SCM_SVC_PIL 0x02u
 #define QCOM_SCM_PAS_INIT_IMAGE 0x01u
+#define QCOM_SCM_SVC_IO 0x05u   /* registers only the secure world may touch */
+#define QCOM_SCM_IO_READ 0x01u
+#define QCOM_SCM_IO_WRITE 0x02u
 #define QCOM_SCM_PAS_MEM_SETUP 0x02u
 #define QCOM_SCM_PAS_AUTH_AND_RESET 0x05u
 #define QCOM_SCM_PAS_SHUTDOWN 0x06u

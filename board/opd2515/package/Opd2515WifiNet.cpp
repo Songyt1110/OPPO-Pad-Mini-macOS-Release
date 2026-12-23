@@ -1148,6 +1148,7 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
 extern "C" void opd2515_wifi_net_sleep(int sleeping) {
     if (!gNet.attached) return;
     ensureLocks();
+    if (!sleeping) (void)opd2515_wifi_soc_sleep(0);   // the registers answer again before anybody asks for a scan
     IOLockLock(gNet.ioctlLock);
     if (sleeping) {
         const bool act = gNet.power && !gNet.sleeping;
@@ -1156,10 +1157,11 @@ extern "C" void opd2515_wifi_net_sleep(int sleeping) {
             disconnectUser();
         }
         IOLockUnlock(gNet.ioctlLock);
-        if (!act) return;
         uint32_t ms = 0u;
-        for (; ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
-        sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s)\r\n", ms, opd2515_wifi_teardown_pending() ? ", still pending" : "");
+        for (; act && ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
+        const int rc = opd2515_wifi_soc_sleep(1);
+        sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s, processor rc=%d)\r\n", ms,
+                             opd2515_wifi_teardown_pending() ? ", still pending" : "", rc);
         return;
     }
     if (gNet.sleeping) {

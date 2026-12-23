@@ -43,6 +43,8 @@ void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)
 void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+int  opd2515_audio_wake(uint32_t bit, uint32_t waitMs);
+void opd2515_audio_unwant(uint32_t bit);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -457,6 +459,10 @@ void Opd2515AudioDevice::forceStop() {
 }
 
 IOReturn Opd2515AudioDevice::startIO() {
+    // The speaker or microphone chain may rest: the clock of this device starts when it can really play or record.
+    if (!isDp && !running && opd2515_audio_wake(isInput ? 2u : 1u, isInput ? 3000u : 1500u) != 0) {
+        sm8845_usbcon_printf("[audio] %s: hardware not up in time, starting anyway\r\n", isInput ? "mic" : "speaker");
+    }
     IOLockLock(lock);
     if (gone) {
         IOLockUnlock(lock);
@@ -492,6 +498,7 @@ IOReturn Opd2515AudioDevice::startIO() {
     }
     const bool ok = running;
     IOLockUnlock(lock);
+    if (!ok && !isDp) opd2515_audio_unwant(isInput ? 2u : 1u);
     return ok ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
@@ -510,6 +517,7 @@ IOReturn Opd2515AudioDevice::stopIO() {
                                  static_cast<unsigned long long>(gDpSound));
         } else {
             gRunning = 0u;
+            opd2515_audio_unwant(isInput ? 2u : 1u);
         }
     }
     IOLockUnlock(lock);

@@ -2666,6 +2666,7 @@ void runMicCapture(bool liveContinuous) {
                          (unsigned long long)gMicCap.sampleCount, gMicCap.peak,
                          gMicCap.peakCh0, gMicCap.peakCh1,
                          (unsigned long long)mean, (unsigned long long)gMicCap.nonZero);
+    if (liveContinuous) mmioWr32(rstW.va, 0x04u, 0u);   // the codec waits in reset; every start pulses it anyway
     rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
 }
 
@@ -3003,6 +3004,7 @@ volatile uint32_t gMicLiveBusy = 0;
 
 void micLiveWorker(void *, wait_result_t) {
     runMicCapture(true);
+    if (gMicPrmVoted) (void)micPrmVoteAll(false);   // the LPASS macro and codec clocks: nobody records any more
     __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -3037,8 +3039,15 @@ void s6Worker(void *, wait_result_t) {
     case kS6BtProbe:     runBtStageAProbe(); break;
     case kS6MicSurvey:   runMicSurveyReadOnly(); break;
     case kS6MicSwr:      runMicSwrEnumProbe(); break;
-    case kS6MicCapture:  runMicCapture(false); break;
-    case kS6MicLive:     runMicCapture(true); break;
+    case kS6MicCapture:
+    case kS6MicLive:
+        if (__atomic_exchange_n(&gMicLiveBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            runMicCapture(c == kS6MicLive);
+            __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
+        } else {
+            sm8845_usbcon_printf("\r\n[s6] mic is busy (use `s6 mic stop`)\r\n");
+        }
+        break;
     case kS6WifiM3:      runWifiM3Only(); break;
     case kS6WifiMode:    runWifiModeOnly(); break;
     case kS6WifiStep:    runWifiStepCmd(); break;
@@ -3187,6 +3196,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
                strncmp(arg, "wifi stats ", 11) == 0 || strncmp(arg, "wifi coex ", 10) == 0 ||
                strcmp(arg, "wifi clear") == 0 ||
+               strcmp(arg, "wifi sleep") == 0 || strcmp(arg, "wifi wake") == 0 ||
                strcmp(arg, "wifi ba") == 0 || strncmp(arg, "wifi ba ", 8) == 0 ||
                strcmp(arg, "wifi qstats") == 0 || strncmp(arg, "wifi qstats ", 12) == 0 ||
                strcmp(arg, "wifi he") == 0 || strncmp(arg, "wifi he ", 8) == 0 ||
@@ -3345,6 +3355,17 @@ extern "C" void opd2515_wifi_dump_smmu_status(const char *tag) {
     uint32_t gfsyn = mmioRd32(gWifiSmmu.smmu.va, 0x50u);
     sm8845_usbcon_printf("[s6] wifi smmu [%s]: CB%u FSR=0x%x FAR=0x%llx GFSR=0x%x GFSYNR0=0x%x\r\n",
                          tag ? tag : "-", gWifiSmmu.bank, fsr, (unsigned long long)far, gfsr, gfsyn);
+}
+
+// 0 off, 1 starting or stopping, 2 records.
+extern "C" int opd2515_mic_state(void) {
+    if (__atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE) == 0u) return 0;
+    return __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) ? 2 : 1;
+}
+
+extern "C" void opd2515_mic_want(int on) {
+    if (on) (void)launchMicLive();
+    else __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_stage6_autostart_mic(void) {

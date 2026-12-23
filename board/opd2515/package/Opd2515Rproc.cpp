@@ -62,6 +62,8 @@ void opd2515_sleep_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
 int  opd2515_audio_dp_is_running(void);
+int  opd2515_mic_state(void);
+void opd2515_mic_want(int on);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 }
@@ -718,10 +720,10 @@ int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
 
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
-ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult res = { -1, 0 };
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, command);
+        uint64_t fn = qcom_scm_fn(service, command);
         uint64_t session = 0;
         unsigned resumes = 0;
         for (;;) {
@@ -746,6 +748,30 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
         IOSleep(30);
     }
     return res;
+}
+ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c);
+}
+
+// The boot firmware leaves "download mode" on, and the running system has to switch it off (Android does). While it is on, a
+// crash of the SoC or a watchdog bite stops in the USB memory dump mode (05c6:900e, black screen) until somebody holds the
+// power key. Off, the same crash simply restarts. qcom,dload-mode = <&tcsr 0x19000>, written through the secure world.
+constexpr uint64_t kDloadModePhys = 0x01fd9000ULL;
+constexpr uint32_t kDloadModeBits = 0x31u;   // 0x01 EDL, 0x10 full dump, 0x20 minidump
+void crashRestartsInsteadOfDump() {
+    uint32_t keep = 0;
+    PE_parse_boot_argn("opd-crash-dump", &keep, sizeof(keep));
+    const uint32_t one = qcom_scm_args(1, QCOM_SCM_VAL, 0, 0), two = qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_VAL, 0);
+    const ScmResult before = callScmSvc(QCOM_SCM_SVC_IO, QCOM_SCM_IO_READ, one, kDloadModePhys, 0, 0);
+    if (before.x0 != 0 || keep) {
+        sm8845_usbcon_printf("[rproc] crash dump mode: left alone (read rc=%lld val=0x%llx)\r\n", (long long)before.x0,
+                             (unsigned long long)before.x1);
+        return;
+    }
+    const ScmResult wr = callScmSvc(QCOM_SCM_SVC_IO, QCOM_SCM_IO_WRITE, two, kDloadModePhys, before.x1 & ~static_cast<uint64_t>(kDloadModeBits), 0);
+    const ScmResult after = callScmSvc(QCOM_SCM_SVC_IO, QCOM_SCM_IO_READ, one, kDloadModePhys, 0, 0);
+    sm8845_usbcon_printf("[rproc] crash dump mode: 0x%llx -> 0x%llx (write rc=%lld), a crash restarts now\r\n",
+                         (unsigned long long)before.x1, (unsigned long long)after.x1, (long long)wr.x0);
 }
 
 void cleanToPoc(const void *start, size_t length) {
@@ -1655,6 +1681,20 @@ struct AudioPipeState {
 };
 AudioPipeState gAud;
 
+// ---- Audio rests while nobody plays or records ----
+// The speaker graph, its amplifiers and the microphone chain used to run from boot to shutdown. That keeps the audio DSP awake
+// for good, and with it the whole SoC out of its low-power states. Now they stop a few seconds after the last client and start
+// again when a client does; the client's start waits for them, so nothing of the sound is lost.
+constexpr uint32_t kAudioRestMs = 5000u;
+constexpr uint32_t kAudSpk = 1u, kAudMic = 2u;
+volatile uint32_t gAudRest = 1u;      // boot-arg opd-audio-rest=0 or `rproc audio rest 0`: everything keeps running
+volatile uint32_t gAudWant = 0u;      // devices that run or are about to (kAudSpk | kAudMic)
+volatile uint32_t gAudHold = 0u;      // the system goes to sleep: rest now, whatever runs
+volatile uint32_t gAudResting = 0u;
+bool     gAudRestReady = false;       // the boot-time start came through
+uint32_t gAudRests = 0u, gAudWakes = 0u, gAudWakeFails = 0u, gAudWakeMs = 0u;
+uint64_t gAudIdleSince = 0u, gAudRetryAt = 0u, gMicIdleSince = 0u, gMicRetryAt = 0u;
+
 // A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
 struct DpAudioPipeState {
     volatile uint32_t allowed = 0;   // 1 while DP link audio engine is ON
@@ -2214,8 +2254,8 @@ void audioPumpTick() {
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
 }
 
-void runAudioStop() {
-    sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
+// The graphs and the bit clock only. The DMA buffer stays mapped: the microphone and DisplayPort graphs use the same one.
+void audioGraphsDown() {
     __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.beepFramesLeft, 0u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(nullptr);
@@ -2244,11 +2284,6 @@ void runAudioStop() {
             (void)sendArSync(pkt, n, "GRAPH_CLOSE(spk)");
             gAud.spkOpen = false;
         }
-        if (gAud.mapHandle) {
-            uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
-            (void)sendArSync(pkt, n, "MEM_UNMAP");
-            gAud.mapHandle = 0;
-        }
         if (gAud.prmClkOn) {
             uint32_t n = ar_prm_clock(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, 0x102u, 0u);
             (void)sendArSync(pkt, n, "PRM_CLK_RELEASE(0x102)");
@@ -2256,9 +2291,34 @@ void runAudioStop() {
         }
     }
     audioPinsSet(false);
-    audioSmmuDown();
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
+}
+
+void runAudioStop() {
+    sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
+    // Taking the mapping away under a recording graph is a DMA fault inside the audio DSP, which brings the whole SoC down.
+    if (opd2515_mic_state() != 0) {
+        opd2515_mic_want(0);
+        if (!waitUntil(4000, [] { return opd2515_mic_state() == 0; })) {
+            sm8845_usbcon_printf("[rproc] audio stop REFUSED: the microphone graph still runs\r\n");
+            return;
+        }
+    }
+    if (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) != 0u) {
+        sm8845_usbcon_printf("[rproc] audio stop REFUSED: DisplayPort audio uses the same buffer\r\n");
+        return;
+    }
+    audioGraphsDown();
+    uint8_t pkt[GPR_MAX_PACKET];
+    if (gGprChan && gGprUp) {
+        if (gAud.mapHandle) {
+            uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
+            (void)sendArSync(pkt, n, "MEM_UNMAP");
+            gAud.mapHandle = 0;
+        }
+    }
+    audioSmmuDown();
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
                          (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs);
@@ -2294,8 +2354,8 @@ bool runAudioStart() {
     if (!sendArSync(pkt, n, "PRM_CLK_SEC_MI2S_IBIT(1.536MHz)")) goto fail;
     gAud.prmClkOn = true;
 
-    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000)
-    {
+    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000); still there after a rest
+    if (!gAud.mapHandle) {
         ArAnswer mapAns = {};
         n = ar_map(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
         if (!sendArSync(pkt, n, "MEM_MAP(64KiB@0x1_20000000)", &mapAns) || !mapAns.handle) goto fail;
@@ -2366,6 +2426,9 @@ void runAudioStatus() {
         (unsigned long long)__atomic_load_n(&gAud.sinkFrames, __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED),
         wr - rd, __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE));
+    sm8845_usbcon_printf("[rproc] audio rest: on=%u resting=%u want=0x%x mic=%d rests=%u wakes=%u lastWake=%u ms fails=%u\r\n",
+                         gAudRest, gAudResting, __atomic_load_n(&gAudWant, __ATOMIC_ACQUIRE), opd2515_mic_state(), gAudRests, gAudWakes,
+                         gAudWakeMs, gAudWakeFails);
 }
 
 // ---- A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) Graph Lifecycle on ADSP (no PRM clocks!) ----
@@ -3315,6 +3378,69 @@ void runTfaResetOp() {
     }
 }
 
+uint64_t audioNowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+bool audioRestEnd() {
+    const uint64_t t0 = audioNowMs();
+    if (!runAudioStart()) {
+        gAudWakeFails++;
+        gAudRetryAt = audioNowMs() + 5000u;
+        return false;
+    }
+    runTfaPower(true);
+    __atomic_store_n(&gAudResting, 0u, __ATOMIC_RELEASE);
+    gAudIdleSince = 0u;
+    gAudWakes++;
+    gAudWakeMs = static_cast<uint32_t>(audioNowMs() - t0);
+    return true;
+}
+
+// Worker thread only, like every other change of the graphs.
+void audioRestTick() {
+    if (!gAudRestReady || !gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return;
+    const uint64_t now = audioNowMs();
+    const bool hold = __atomic_load_n(&gAudHold, __ATOMIC_ACQUIRE) != 0u;
+    const bool rest = __atomic_load_n(&gAudRest, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t want = hold ? 0u : (rest ? __atomic_load_n(&gAudWant, __ATOMIC_ACQUIRE) : (kAudSpk | kAudMic));
+    const bool beep = __atomic_load_n(&gAud.beepFramesLeft, __ATOMIC_ACQUIRE) > 0u;
+
+    if ((want != 0u || beep) && gAudResting && now >= gAudRetryAt) (void)audioRestEnd();
+
+    const int mic = opd2515_mic_state();   // 0 off, 1 starting or stopping, 2 records
+    if (want & kAudMic) {
+        gMicIdleSince = 0u;
+        if (mic == 0 && !gAudResting && __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) && now >= gMicRetryAt) {
+            gMicRetryAt = now + 10000u;
+            opd2515_mic_want(1);
+        }
+    } else if (mic == 2) {
+        if (gMicIdleSince == 0u) gMicIdleSince = now;
+        if (hold || now - gMicIdleSince >= kAudioRestMs) opd2515_mic_want(0);
+    } else if (mic == 0) {
+        gMicIdleSince = 0u;
+        gMicRetryAt = 0u;
+    }
+
+    if (want != 0u || beep) {
+        gAudIdleSince = 0u;
+        return;
+    }
+    // The microphone graph goes first: it writes into the same buffer.
+    if (gAudResting || mic != 0 || !__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) return;
+    if (gAudIdleSince == 0u) gAudIdleSince = now;
+    if (!hold && now - gAudIdleSince < kAudioRestMs) return;
+    runTfaPower(false);
+    audioGraphsDown();
+    __atomic_store_n(&gAudResting, 1u, __ATOMIC_RELEASE);
+    gAudRetryAt = 0u;
+    gAudRests++;
+    sm8845_usbcon_printf("[rproc] audio rests (%s)\r\n", hold ? "system sleep" : "nobody plays or records");
+}
+
 // ---- Strictly Read-Only TZ/Hyp Log Pointer Check (`rproc tzlog`, live.dts tz-log@14680720) ----
 // NOTE: Only reads the public IMEM pointer table @ 0x14680720. Do NOT dereference tz_diag
 // (0x1469a000) or hyp_log_addr (0x80282000) directly from EL1 — both are XPU/Stage-2 protected!
@@ -3338,6 +3464,9 @@ void rprocThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-rproc");
     unsigned bootMode = 0;
     PE_parse_boot_argn("rproc", &bootMode, sizeof(bootMode));
+    uint32_t audioRest = 1u;
+    if (PE_parse_boot_argn("opd-audio-rest", &audioRest, sizeof(audioRest))) gAudRest = audioRest ? 1u : 0u;
+    crashRestartsInsteadOfDump();
     if (bootMode == 1) {
         IOSleep(2000);
         runSurveyReadOnly();
@@ -3362,7 +3491,8 @@ void rprocThread(void *, wait_result_t) {
                 if (runAudioStart()) {
                     runTfaInit();
                     runTfaPower(true);
-                    opd2515_stage6_autostart_mic();
+                    gAudRestReady = true;
+                    if (!gAudRest) opd2515_stage6_autostart_mic();
                 }
             }
             opd2515_wifi_autostart();
@@ -3413,7 +3543,7 @@ void rprocThread(void *, wait_result_t) {
             if (ms < 100u) ms = 100u;
             if (ms > 5000u) ms = 5000u;
             if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
-                if (!runAudioStart()) break;
+                if (!(gAudResting ? audioRestEnd() : runAudioStart())) break;
             }
             uint32_t fr = ms * 48u;
             gAud.beepTotalFrames = fr;
@@ -3430,6 +3560,7 @@ void rprocThread(void *, wait_result_t) {
         default: break;
         }
 
+        audioRestTick();
         if (__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
             audioPumpTick();
         }
@@ -3452,7 +3583,7 @@ void rprocThread(void *, wait_result_t) {
         uint32_t waitMs = hasQueuedCmd ? 0u
                         : (dpFast ? 5u
                         : (audRun ? audMs
-                        : (pending ? 200u : 5000u)));
+                        : ((pending || opd2515_mic_state() != 0) ? 200u : 5000u)));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -3529,6 +3660,9 @@ int cmdRproc(const char *line) {
         cmd = kCmdAudioStart;
     } else if (strcmp(arg, "audio stop") == 0) {
         cmd = kCmdAudioStop;
+    } else if (strcmp(arg, "audio rest 0") == 0 || strcmp(arg, "audio rest 1") == 0) {
+        gAudRest = static_cast<uint32_t>(arg[11] - '0');
+        cmd = kCmdAudioStatus;
     } else if (strcmp(arg, "audio beep") == 0 || strncmp(arg, "audio beep ", 11) == 0) {
         uint32_t ms = 1500u;
         if (arg[10] == ' ') {
@@ -4355,6 +4489,36 @@ extern "C" void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t
 extern "C" uint32_t opd2515_adsp_get_cb7_fsr(void) {
     if (!gAud.smmuLive || !gAud.smmu.va) return 0xffffffffu;
     return mmioRd32(gAud.smmu.va, gAud.cbOff + 0x58u);
+}
+
+// A client is about to play (bit 0) or record (bit 1): bring the chain up if it rests, and wait for it.
+extern "C" int opd2515_audio_wake(uint32_t bit, uint32_t waitMs) {
+    __atomic_fetch_or(&gAudWant, bit, __ATOMIC_ACQ_REL);
+    if (!gAudRest || !gAudRestReady || __atomic_load_n(&gAudHold, __ATOMIC_ACQUIRE)) return 0;
+    wakeWorker(kEvCmd);
+    for (uint32_t ms = 0; ms < waitMs; ms += 5u) {
+        const bool up = (bit & kAudMic) ? opd2515_mic_state() == 2
+                                        : (!gAudResting && __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u);
+        if (up) return 0;
+        IOSleep(5);
+    }
+    return -60;
+}
+
+extern "C" void opd2515_audio_unwant(uint32_t bit) { __atomic_fetch_and(&gAudWant, ~bit, __ATOMIC_ACQ_REL); }
+
+// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again
+// for whoever still runs.
+extern "C" int opd2515_audio_sleep(int sleeping) {
+    __atomic_store_n(&gAudHold, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!gAudRestReady) return 0;
+    wakeWorker(kEvCmd);
+    if (!sleeping) return 0;
+    for (uint32_t ms = 0; ms < 4000u; ms += 10u) {
+        if (gAudResting) return 0;
+        IOSleep(10);
+    }
+    return -60;
 }
 
 extern "C" void opd2515_rproc_dp_audio_allow(int allow) {

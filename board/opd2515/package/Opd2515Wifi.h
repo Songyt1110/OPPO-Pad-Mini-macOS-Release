@@ -131,6 +131,8 @@ uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
+int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
+void opd2515_wifi_net_sleep(int sleeping);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);

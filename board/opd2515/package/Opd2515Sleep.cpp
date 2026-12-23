@@ -56,6 +56,7 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 int  opd2515_qmp_send(const char *msg);
 void opd2515_wifi_net_sleep(int sleeping);
+int opd2515_audio_sleep(int sleeping);
 int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count);
 int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
 void opd2515_rpmh_sleep_votes_clear(void);
@@ -90,6 +91,7 @@ volatile uint32_t gDepth = 0u;
 volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
 bool gOsiOurs = false;
+volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
     register uint64_t x0 __asm__("x0") = fn;
@@ -241,11 +243,13 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
         if (!opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
         opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
+        gAudioRc = opd2515_audio_sleep(1);
         IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
         opd2515_wifi_net_sleep(0);
+        (void)opd2515_audio_sleep(0);
         IOLog("opd2515 sleep: sleep cancelled\n");
         break;
     case kIOMessageSystemWillPowerOn:
@@ -258,6 +262,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         guardOff();
         const uint32_t reason = armcpu_sleep_stats.last_reason;
         const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
+        (void)opd2515_audio_sleep(0);
         opd2515_wifi_net_sleep(0);
         IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept);
         sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d)\r\n", wokeBy(reason),
@@ -470,10 +475,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d audio=%d aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
-             gOsiRc, gVotesRc, gGuard, gGuardRc, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gOsiRc, gVotesRc, gGuard, gGuardRc, gAudioRc, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count);
 }
