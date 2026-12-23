@@ -21,13 +21,16 @@ extern "C" {
 // APNs, IDS/iMessage, Bluetooth, AirDrop, Continuity, and AirPlay daemons read kern.hv_vmm_present
 // as 0 (AMFI/WindowServer keep /defaults/vmm-present = 1). Explicit `vmm-hide=...` on the command
 // line overrides this list.
+// opd-ufs-h8 / opd-dark, measured with the screen off (2026-12-23): 1.49 W -> 0.96 W with UFS auto-hibernate after 5 ms, 0.89 W with
+// the dark idle grid too.
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
     "corebrightnessd,AirPlayXPCHelper,AirPlayUIAgent,ControlCenter,"
     "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
     "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
-    "iPhone+Mirroring";
+    "iPhone+Mirroring"
+    " opd-ufs-h8=5000 opd-dark=1";
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

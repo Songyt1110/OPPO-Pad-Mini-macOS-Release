@@ -30,6 +30,7 @@ extern "C" {
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Sensors.h"
+#include "Opd2515Sleep.h"
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
 #include "Opd2515Wifi.h"
@@ -163,6 +164,8 @@ static struct sysctl_oid       gOidKlog = {};
 static struct sysctl_oid       gOidBuildInfo = {};
 static struct sysctl_oid       gOidEspRwLease = {};
 static struct sysctl_oid       gOidBootGuard = {};
+static struct sysctl_oid       gOidSleepStatus = {};
+static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
 static struct sysctl_oid       gOidTorchMa = {};
@@ -889,6 +892,22 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[384];
+    opd2515_sleep_format_status(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+static int sysctlSleepWakeAfter(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_sleep_wake_after(0, 0u);
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 86400) return EINVAL;
+        if (opd2515_sleep_wake_after(1, static_cast<uint32_t>(val)) < 0) return ENXIO;
+    }
+    return err;
+}
+
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!gHwMonLock) return ENXIO;
     IOLockLock(gHwMonLock);
@@ -1015,6 +1034,8 @@ static void registerSysctls() {
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
     regChild(&gOidBuildInfo,   "build_info",   kRoString, sysctlBuildInfo,   "A", "OPD2515 release, git SHA, ABI, boot source, vroot SHA-256, and ESP window state");
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
+    regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "OPD2515 platform sleep counters and last wake reason");
+    regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwInt, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");

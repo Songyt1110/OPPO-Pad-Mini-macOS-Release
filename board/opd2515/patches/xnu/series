@@ -40,3 +40,4 @@
 0043-opd2515-usbcon-dark-idle-grid.patch
 0044-opd2515-ufs-auto-hibern8.patch
 0045-libkern-member-function-cast-upstream-clang.patch
+0046-opd2515-platform-sleep.patch

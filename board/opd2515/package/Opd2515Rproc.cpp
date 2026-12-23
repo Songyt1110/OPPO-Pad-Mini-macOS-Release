@@ -58,6 +58,7 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_thermal_power_init(void);
 void opd2515_boot_guard_init(void);
+void opd2515_sleep_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
 int  opd2515_audio_dp_is_running(void);
@@ -4286,6 +4287,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_dp_init();
     opd2515_lpm_init();
     opd2515_boot_guard_init();
+    opd2515_sleep_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

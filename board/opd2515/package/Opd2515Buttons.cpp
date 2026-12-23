@@ -308,6 +308,12 @@ void applyScreenOffState(bool wantOff, const char *reason) {
     IOLockUnlock(gScreenLock);
 }
 
+// Platform sleep (Opd2515Sleep.cpp). sleep_begin and sleep_poll run on the boot core with interrupts masked while every other core is off:
+// one observer read each, no lock, no print. Only a press that begins while asleep wakes; a key that cannot be read for 5 s does too.
+volatile uint32_t gWakeByPower = 0;
+bool gSleepSeenReleased = false;
+uint32_t gSleepReadErrs = 0;
+
 void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
@@ -386,6 +392,14 @@ void buttonPollThread(void *, wait_result_t) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
+        if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            // The press that ended a system sleep turns the screen on; its release must not turn it off again.
+            candMask = stableMask = raw;
+            candCnt = 2u;
+            comboUsed = true;
+            gBtn.pressMask = stableMask;
+            applyScreenOffState(false, "wake");
+        }
         gBtn.polls++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
@@ -672,6 +686,24 @@ void btnAutoInitThread(void *, wait_result_t) {
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
+}
+
+extern "C" void opd2515_buttons_sleep_begin(void) {
+    gSleepSeenReleased = false;
+    gSleepReadErrs = 0;
+}
+
+extern "C" int opd2515_buttons_sleep_poll(void) {
+    if (gBtn.ponApid < 0 || !gBtn.obsVa) return 0;
+    uint8_t sts = 0;
+    if (spmiObsRead8(gBtn.ponApid, kRegIntRtSts, sts) != 0) return ++gSleepReadErrs >= 50u ? 2 : 0;
+    gSleepReadErrs = 0;
+    if ((sts & kBitPower) == 0u) { gSleepSeenReleased = true; return 0; }
+    return gSleepSeenReleased ? 1 : 0;
+}
+
+extern "C" void opd2515_buttons_wake_by_power(void) {
+    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" int opd2515_buttons_is_screen_off(void) {
