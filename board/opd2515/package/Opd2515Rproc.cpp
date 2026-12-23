@@ -4490,6 +4490,21 @@ extern "C" int opd2515_qmp_send(const char *msg) {
     return rc;
 }
 
+// The same while the system sleeps: the boot core alone, no threads, interrupts off. Refused while a message is under way.
+extern "C" int opd2515_qmp_send_asleep(const char *msg, uint32_t us) {
+    if (!msg || gQmp.state != QcomQmpOpen) return -16;
+    const int rc = qcom_qmp_send(&gQmp, msg);
+    if (rc != QcomQmpSending) return rc;
+    uint64_t t0 = 0, t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+    do {
+        if (qcom_qmp_step(&gQmp) == QcomQmpOpen) return 0;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    } while ((t - t0) * 5u < static_cast<uint64_t>(us) * 96u);   // 19.2 MHz
+    qcom_qmp_abandon(&gQmp);
+    return -60;
+}
+
 extern "C" int opd2515_adsp_trigger_boot(void) {
     if (!gGprUp) {
         if (!enqueueCmd(kCmdAdsp)) return -35;

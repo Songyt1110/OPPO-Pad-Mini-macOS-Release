@@ -56,6 +56,7 @@ extern volatile int32_t armcpu_sleep_last_cpu_off_rc;
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 int  opd2515_qmp_send(const char *msg);
+int  opd2515_qmp_send_asleep(const char *msg, uint32_t us);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
 int opd2515_usb_console_sleep(int rest);
@@ -185,9 +186,71 @@ volatile uint8_t *mapWindow(uint64_t phys, IOOptionBits access = kIOMapReadOnly)
     return map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;   // kept for good
 }
 
+// ---- Do the other processors rest? ----
+struct SubProcessor { const char *name; uint16_t host, item; };
+constexpr SubProcessor kSubs[] = {{"wpss", 13, 605}, {"adsp", 2, 606}, {"soccp", 19, 607}, {"adsp-isl", 2, 613}, {"apss", 0xffff, 631}};
+constexpr uint32_t kSubWpss = 1u, kSubAdsp = 2u;
+uint32_t subsAwake(uint32_t which) {   // their own sleep statistics (struct sleep_stats: type, count, entered, left, accumulated)
+    uint32_t awake = 0u;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        uint32_t w[6] = {};
+        if ((which & (1u << i)) == 0u || opd2515_smem_peek(kSubs[i].host, kSubs[i].item, w, 6u) <= 0) continue;
+        const uint64_t in = w[2] | (static_cast<uint64_t>(w[3]) << 32), out = w[4] | (static_cast<uint64_t>(w[5]) << 32);
+        if (in <= out) awake |= 1u << i;
+    }
+    return awake;
+}
+uint64_t nowTicks(void) {
+    uint64_t t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+// The audio processor hung for good when the bus votes went away under it while it still worked. So they only go away when it rests.
+constexpr uint32_t kRestTicks = 19200u * 1500u;
+volatile uint32_t gRestMs, gRestAwake;
+bool othersRest(void) {
+    const uint64_t t0 = nowTicks();
+    do { gRestAwake = subsAwake(kSubWpss | kSubAdsp); } while ((gRestAwake & kSubAdsp) != 0u && nowTicks() - t0 < kRestTicks);
+    gRestMs = static_cast<uint32_t>((nowTicks() - t0) / 19200u);
+    return (gRestAwake & kSubAdsp) == 0u;
+}
+
+// ---- Who wants what in the middle of the sleep (`slp sample`) ----
+struct Sample { uint32_t poll, awake; int32_t rc[2]; uint32_t ddr[28], cx[12]; };
+Sample gSamples[4];
+volatile uint32_t gSampleOn, gSampleCount, gPollNo;
+constexpr uint32_t kSampleAt[4] = {5u, 20u, 50u, 100u};
+uint32_t answerAt(void) {   // the AOP answers behind its table of memory modes
+    for (uint32_t off = 0x40u; gStatsVa && off < 0x200u; off += 4u) {
+        if (rd32(gStatsVa, off) != 0xa1157a75u) continue;
+        const uint32_t modes = rd32(gStatsVa, off + 4u);
+        return modes <= 20u ? off + 8u + modes * 16u : 0u;
+    }
+    return 0u;
+}
+__attribute__((noinline)) void takeSample(void) {
+    Sample &s = gSamples[gSampleCount];
+    const uint32_t at = answerAt();
+    if (at == 0u) return;
+    s.poll = gPollNo;
+    s.awake = subsAwake(7u);
+    s.rc[0] = opd2515_qmp_send_asleep("{class: ddr, res: drvs_ddr_votes}", 20000u);
+    uint64_t t0 = nowTicks();
+    while (nowTicks() - t0 < 19200u * 5u) {}
+    for (uint32_t i = 0; i < 28u; ++i) s.ddr[i] = rd32(gStatsVa, at + 4u * i);
+    s.rc[1] = opd2515_qmp_send_asleep("{class: misc_debug, res: cx_vote}", 20000u);
+    t0 = nowTicks();
+    while (nowTicks() - t0 < 19200u * 5u) {}
+    for (uint32_t i = 0; i < 12u; ++i) s.cx[i] = rd32(gStatsVa, at + 4u * i);
+    gSampleCount = gSampleCount + 1u;
+}
+
 void prepare(void) {
     guardArm();
     gPollSays = 0;
+    gPollNo = 0u;
+    gSampleCount = 0u;
+    const bool rest = othersRest();
     opd2515_buttons_sleep_begin();
     readModes(gModeBefore);
     gUfsRc[0] = gUfsGroups ? opd2515_ufs_park(gUfsGroups) : 1;
@@ -203,7 +266,7 @@ void prepare(void) {
             do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while (t - t0 < 1920u);   // 100 us
         }
         gOsiOurs = gOsiRc == 0;
-        if (gOsiOurs && gDepth == 3u && (gUfsRc[0] == 0 || gUfsGroups == 0u)) gVotesRc = opd2515_rpmh_sleep_votes_write();
+        if (gOsiOurs && gDepth == 3u && rest && (gUfsRc[0] == 0 || gUfsGroups == 0u)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     }
 }
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
@@ -227,6 +290,8 @@ void restore(void) {
 }
 int shouldWake(uint32_t) { return 0; }   // no wake interrupts yet: the key is polled
 int poll(void) {
+    gPollNo = gPollNo + 1u;
+    if (gSampleOn && gSampleCount < 4u && gPollNo >= kSampleAt[gSampleCount]) takeSample();
     const int says = opd2515_buttons_sleep_poll();
     if (says != 0) gPollSays = says;
     return says;
@@ -367,8 +432,6 @@ void showModes() {
         sm8845_usbcon_printf("[slp] soc %-4s total=%u %llums | last sleep +%u %llums\r\n", kNames[i], now[i].count, ticksMs(now[i].accum),
                              gModeAfter[i].count - gModeBefore[i].count, ticksMs(gModeAfter[i].accum - gModeBefore[i].accum));
     }
-    static const struct { const char *name; uint16_t host, item; } kSubs[] = {
-        {"wpss", 13, 605}, {"adsp", 2, 606}, {"soccp", 19, 607}, {"adsp-isl", 2, 613}, {"apss", 0xffff, 631}};
     for (const auto &s : kSubs) {
         uint32_t w[8] = {};   // struct sleep_stats: type, count, entered, left, accumulated
         const int n = opd2515_smem_peek(s.host, s.item, w, 8u);
@@ -379,14 +442,14 @@ void showModes() {
     }
 }
 
+constexpr const char *kDrvNames[28] = {"TZ", "L3", "HLOS", "HYP", "WPSS", "AUDIO", "AUDIO-C", "AOP", "DEBUG", "GPU", "DCP", "DISP-C", "CDSP",
+    "TME-HW", "TME-SW", "MDM-SW", "MDM-HW", "MDM-C", "WLAN-RF", "WLAN-BB", "CAM0", "CAM1", "CAM2", "PCIE-C", "MM-C", "SOCCP", "DDR-AUX", "ARC-CPRF"};
 void showBlockers() {   // sys-pm-violators: one line per second, a count per processor that kept the SoC up in it
-    static const char *const kCx[28] = {"TZ", "L3", "HLOS", "HYP", "WPSS", "AUDIO", "AUDIO-C", "AOP", "DEBUG", "GPU", "DCP", "DISP-C", "CDSP",
-        "TME-HW", "TME-SW", "MDM-SW", "MDM-HW", "MDM-C", "WLAN-RF", "WLAN-BB", "CAM0", "CAM1", "CAM2", "PCIE-C", "MM-C", "SOCCP", "DDR-AUX", "ARC-CPRF"};
     static const char *const kAo[16] = {"APPS", "WPSS", "AUDIO", "AOP", "DEBUG", "GPU", "DISPLAY", "COMPUTE", "TME", "MODEM", "WLAN-RF", "WLAN-BB",
         "CAM", "PCIE", "MM", "SOCCP"};
     if (!gVxVa) { sm8845_usbcon_printf("[slp] no violator window\r\n"); return; }
     const uint32_t h = rd32(gVxVa, 0u), f = rd32(gVxVa, 4u), type = h & 0xffu, lines = (h >> 8) & 0xffu;
-    const char *const *names = type == 0xaau ? kAo : kCx;
+    const char *const *names = type == 0xaau ? kAo : kDrvNames;
     const uint32_t n = type == 0xaau ? 16u : 28u;
     sm8845_usbcon_printf("[slp] blockers: header=0x%08x flags=0x%08x lines=%u\r\n", h, f, lines);
     if ((type != 0xaau && type != 0xccu && type != 0xddu) || lines == 0u) return;
@@ -402,6 +465,25 @@ void showBlockers() {   // sys-pm-violators: one line per second, a count per pr
         }
         sm8845_usbcon_printf("[slp] %s\r\n", line);
         at += 4u + n;
+    }
+}
+
+void showSamples() {
+    sm8845_usbcon_printf("\r\n[slp] samples in sleep: on=%u taken=%u | before: rest wait %u ms, still awake 0x%x (1 wpss, 2 adsp)\r\n", gSampleOn, gSampleCount, gRestMs, gRestAwake);
+    for (uint32_t k = 0; k < gSampleCount && k < 4u; ++k) {
+        const Sample &s = gSamples[k];
+        sm8845_usbcon_printf("[slp] sample at %u ms: awake=0x%x rc=%d/%d\r\n", s.poll * kPollMs, s.awake, s.rc[0], s.rc[1]);
+        for (uint32_t i = 0; i < 28u; ++i) {
+            const uint32_t v = s.ddr[i];
+            if (v != 0u && v != 0xdeaddeadu && v != 0xffffdeadu)
+                sm8845_usbcon_printf("[slp] sample   ddr %s: ab=%u ib=%u (0x%08x)\r\n", kDrvNames[i], (v >> 14) & 0x3fffu, v & 0x3fffu, v);
+        }
+        for (uint32_t i = 0; i < 48u; ++i) {
+            const uint32_t v = (s.cx[i / 4u] >> (8u * (i & 3u))) & 0xffu;
+            if (v == 0u) continue;
+            if (i < 28u) sm8845_usbcon_printf("[slp] sample   cx %s: %u\r\n", kDrvNames[i], v);
+            else sm8845_usbcon_printf("[slp] sample   cx %s%u: %u\r\n", i < 44u ? "internal " : "final ", i < 44u ? i - 28u : i - 44u, v);
+        }
     }
 }
 
@@ -501,6 +583,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         showBlockers();
     } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
         showVotes(what[0] == 'c');
+    } else if (strcmp(what, "sample") == 0) {   // slp sample [0|1]
+        if (a[0]) gSampleOn = a[0] == '1' ? 1u : 0u;
+        showSamples();
     } else if (strcmp(what, "freq") == 0) {
         showFreq();
     } else if (strcmp(what, "sweep") == 0) {   // every bus vote of the command database that is not in the table yet
@@ -554,7 +639,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }
@@ -618,10 +703,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
-             gOsiRc, gVotesRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gOsiRc, gVotesRc, gRestMs, gRestAwake, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count);
 }
