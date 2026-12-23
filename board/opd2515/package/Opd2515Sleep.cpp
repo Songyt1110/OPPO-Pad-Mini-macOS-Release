@@ -421,6 +421,29 @@ void showVotes(bool cx) {
     }
 }
 
+// Time spent at every memory frequency (0x2.. and MHz << 16) and in every memory rest state (0x11, 0xd0, 0xd3, 0xd4), with the change
+// since the last call. The AOP brings the table up to date when asked (qcom_stats.c, freqsync).
+void showFreq() {
+    static uint64_t before[20];
+    static uint32_t beforeCount[20];
+    if (!gStatsVa) return;
+    const int rc = opd2515_qmp_send("{class: ddr, action: freqsync}");
+    IOSleep(50);
+    uint32_t at = 0u;
+    for (uint32_t off = 0x40u; off < 0x200u && at == 0u; off += 4u) if (rd32(gStatsVa, off) == 0xa1157a75u) at = off;
+    const uint32_t modes = at ? rd32(gStatsVa, at + 4u) : 0u;
+    sm8845_usbcon_printf("\r\n[slp] memory: rc=%d modes=%u\r\n", rc, modes);
+    for (uint32_t i = 0; i < modes && i < 20u; ++i) {
+        const uint32_t e = at + 8u + 16u * i, name = rd32(gStatsVa, e), count = rd32(gStatsVa, e + 4u);
+        const uint64_t t = rd32(gStatsVa, e + 8u) | (static_cast<uint64_t>(rd32(gStatsVa, e + 12u)) << 32);
+        if (t != before[i] || count != beforeCount[i])
+            sm8845_usbcon_printf("[slp] memory %5u 0x%08x: %u times %llums | +%u +%llums\r\n", name >> 16, name, count, ticksMs(t),
+                                 count - beforeCount[i], ticksMs(t - before[i]));
+        before[i] = t;
+        beforeCount[i] = count;
+    }
+}
+
 const char *word(const char *s, char *out, size_t cap) {   // next word, the rest returned
     while (*s == ' ') ++s;
     size_t n = 0;
@@ -466,6 +489,32 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         showBlockers();
     } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
         showVotes(what[0] == 'c');
+    } else if (strcmp(what, "freq") == 0) {
+        showFreq();
+    } else if (strcmp(what, "sweep") == 0) {   // every bus vote of the command database that is not in the table yet
+        uint32_t addr = 0, s = 0, w = 0, added = 0;
+        const uint32_t from = a[0] ? static_cast<uint32_t>(strtoul(a, nullptr, 0)) : 0x50000u, to = b[0] ? static_cast<uint32_t>(strtoul(b, nullptr, 0)) : 0x50068u;
+        for (uint32_t x = from; x <= to && x <= 0x50100u; x += 4u) {
+            const uint32_t n = opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w);
+            bool have = false;
+            for (uint32_t i = 0; i < n && !have; ++i) { (void)opd2515_rpmh_sleep_vote_get(i, &addr, &s, &w); have = addr == x; }
+            char name[16];
+            snprintf(name, sizeof(name), "@0x%x", x);
+            if (!have && opd2515_rpmh_sleep_vote_add(name, 0u, 0x40000000u, 0x60004001u) >= 0) ++added;
+        }
+        sm8845_usbcon_printf("\r\n[slp] vote sweep: %u added\r\n", added);
+    } else if (strcmp(what, "peek") == 0) {   // slp peek <physical address> [words]; a protected address restarts the tablet
+        const uint64_t phys = strtoull(a, nullptr, 0) & ~3ULL;
+        const uint32_t n = b[0] ? static_cast<uint32_t>(strtoul(b, nullptr, 0)) : 4u;
+        IODeviceMemory *mem = phys && n && n <= 256u ? IODeviceMemory::withRange(phys & ~0xfffULL, 0x2000u) : nullptr;
+        IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
+        if (map) {
+            volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) + (phys & 0xfffu);
+            for (uint32_t i = 0; i < n; i += 4u)
+                sm8845_usbcon_printf("[slp] %llx: %08x %08x %08x %08x\r\n", phys + 4u * i, rd32(va, 4u * i), rd32(va, 4u * i + 4u), rd32(va, 4u * i + 8u), rd32(va, 4u * i + 12u));
+            map->release();
+        }
+        if (mem) mem->release();
     } else if (strcmp(what, "raw") == 0) {   // slp raw <offset>: 64 words of the sleep statistics window
         const uint32_t from = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 0x3f0u;
         for (uint32_t off = from; gStatsVa && off < from + 0x100u && off < kWindow; off += 16u)
@@ -493,7 +542,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | raw <off> | wdt | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sweep [from to] | peek <phys> [words] | raw <off> | wdt | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }

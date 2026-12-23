@@ -4135,7 +4135,9 @@ static uint8_t gSleepVoteSeen[kSleepVoteCap];   // after the last sleep: command
 extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake) {
     uint32_t base = 0u;
     if (!name || !gRpmhLock) return -22;
-    if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    if (name[0] == '@') base = static_cast<uint32_t>(strtoul(name + 1, nullptr, 0));   // by address instead of by name
+    else if (opd2515_cmddb_lookup(name, &base) != 0) base = 0u;
+    if (!base) return -2;
     IOLockLock(gRpmhLock);
     uint32_t i = 0u;
     while (i < gSleepVoteCount && gSleepVotes[i].addr != base + off) ++i;
