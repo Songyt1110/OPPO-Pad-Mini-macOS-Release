@@ -1,7 +1,7 @@
 Keep the 55 KB boot progress picture out of __TEXT.
 
 The kernel's __TEXT has to fit a hole of the original kernel collection (1.86 MB) and was
-within a few hundred bytes of it. The picture is read-only data; __DATA_CONST has room.
+within a few hundred bytes of it. __DATA_CONST is full as well; __DATA has room.
 
 diff --git a/pexpert/pexpert/GearImage.h b/pexpert/pexpert/GearImage.h
 --- a/pexpert/pexpert/GearImage.h
@@ -10,7 +10,7 @@ diff --git a/pexpert/pexpert/GearImage.h b/pexpert/pexpert/GearImage.h
  #define kGearFPS        (24)
  
  #if !PEXPERT_NO_3X_IMAGES
-+__attribute__((section("__DATA_CONST,__const")))
++__attribute__((section("__DATA,__data")))
  const unsigned char gGearPict3x[9 * kGearFrames * kGearWidth * kGearHeight] = {
  	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
  	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
