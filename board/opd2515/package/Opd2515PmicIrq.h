@@ -7,7 +7,8 @@ extern "C" {
 #endif
 #define OPD_PMIC_INTID (32u + 746u)   // PDC pin 1 of the live device tree (qcom,pdc-ranges 0 -> SPI 745)
 enum {OpdPmicNone = 0, OpdPmicPowerKey = 1, OpdPmicAlarm = 3};
-void opd2515_pmic_irq_init(void);
+void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));   // keyDown: primary interrupt context
+int  opd2515_pmic_keys_armed(void);             // every one of the three keys raises an interrupt when it goes down
 int  opd2515_pmic_irq_armed(void);              // the power key raises an interrupt
 int  opd2515_pmic_irq_should_wake(void);        // asleep, boot core alone: OpdPmic...
 int  opd2515_pmic_alarm(uint32_t seconds);      // the PMIC's clock alarm in so many seconds, 0 = off

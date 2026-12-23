@@ -11,7 +11,7 @@
 //       * Volume Down: PM8550  SID 1, pinctrl@8800 gpio6 (PPID 0x18d), INT_RT_STS(0x10) bit 0 (active LOW)
 //
 // Read-Only Bus Architecture:
-//   - NEVER touches SPMI write channels (`chnls@0x0c900000`), PDC, or PMIC IRQ config registers.
+//   - Never writes to the PMICs itself; the keys' interrupts are set up in Opd2515PmicIrq.cpp.
 //   - Uses ONLY the hardware read-only SPMI Observer channel (`obsrvr@0x0c4c0000`, OP_EXT_READL).
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
@@ -46,7 +46,8 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" void opd2515_camera_set_screen_off(int off);
 extern "C" void opd2515_dp_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
-extern "C" void opd2515_pmic_irq_init(void);
+extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));
+extern "C" int opd2515_pmic_keys_armed(void);
 extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
 
 namespace {
@@ -395,6 +396,21 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
     }
 }
 
+// A key's interrupt (Opd2515PmicIrq.cpp) wakes the thread below, which then reads the keys until they are all up again.
+volatile uint32_t gKeySeq = 0;
+constexpr uint32_t kKeyFallbackMs = 1000u;   // looks this often anyway, should an interrupt ever get lost
+void keyDown(void) {
+    __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)));
+}
+void waitForKey(uint32_t seen) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kKeyFallbackMs, NSEC_PER_MSEC, &deadline);
+    (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gKeySeq)), THREAD_UNINT, deadline);
+    if (__atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != seen) (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
@@ -404,6 +420,7 @@ void buttonPollThread(void *, wait_result_t) {
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
+        const uint32_t keySeq = __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE);
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
         if (__atomic_exchange_n(&gWakeByPower, 0u, __ATOMIC_ACQ_REL) != 0u) {
             // The press that ended a system sleep turns the screen on; its release must not turn it off again.
@@ -447,7 +464,9 @@ void buttonPollThread(void *, wait_result_t) {
             const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
             pollMs = darkMs != 0u ? darkMs : 30u;
         }
-        IOSleep(pollMs);
+        const bool allUp = raw == 0u && candMask == 0u && stableMask == 0u && rcP == 0 && rcG == 0;
+        if (allUp && opd2515_pmic_keys_armed()) waitForKey(keySeq);
+        else IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
     __atomic_store_n(&gBtn.running, 0u, __ATOMIC_RELEASE);
@@ -688,7 +707,7 @@ void btnAutoInitThread(void *, wait_result_t) {
     IOLog("OPD2515-BTN: SPMI v8.0 RO scan: ver=0x%08x maxApids=%u valid=%u PON=APID%d VOLDOWN=APID%d\n",
           gBtn.spmiVer, gBtn.maxApids, gBtn.validApids, gBtn.ponApid, gBtn.volDownApid);
     unsigned autoStart = 0;
-    if (gBtn.ponApid >= 0) opd2515_pmic_irq_init();
+    if (gBtn.ponApid >= 0) opd2515_pmic_irq_init(gBtn.volDownApid >= 0 ? gBtn.volDownMap : 0u, keyDown);
     if (PE_parse_boot_argn("buttons", &autoStart, sizeof(autoStart)) && autoStart != 0 &&
         (gBtn.ponApid >= 0 || gBtn.volDownApid >= 0)) {
         startPolling();
@@ -718,6 +737,7 @@ extern "C" int opd2515_buttons_sleep_poll(void) {
 
 extern "C" void opd2515_buttons_wake_by_power(void) {
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    keyDown();
 }
 
 // Bit 0: the screen is off; above it a count of the changes. Waits while that is still what the caller saw last, up to timeoutMs (0 = no limit).

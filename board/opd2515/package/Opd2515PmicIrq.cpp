@@ -28,13 +28,16 @@ constexpr uint8_t  kRtSts = 0x10, kSetType = 0x11, kPolHigh = 0x12, kPolLow = 0x
 constexpr uint32_t kPdcVersion = 0x1000u, kPdcCfg1 = 0x114u, kPdcBank0 = 0x10u;
 constexpr uint32_t kStormLimit = 1000u;
 
-struct Source { const char *name; uint32_t ppid; uint8_t bit; int32_t apid; uint32_t owner; volatile uint8_t *obs, *chn; int32_t rc; volatile uint32_t hits; };
-Source gKey = {"power key", 0x013u, 0x80u, -1, 0u, nullptr, nullptr, 1, 0u};
-Source gAlarm = {"clock alarm", 0x062u, 0x02u, -1, 0u, nullptr, nullptr, 1, 0u};
-Source gClock = {"clock", 0x061u, 0u, -1, 0u, nullptr, nullptr, 1, 0u};   // only read
+// bit: what the source is about; edges: every bit that raises an interrupt, on the falling edge if low
+struct Source { const char *name; uint32_t ppid; uint8_t bit, edges; bool low; int32_t apid; uint32_t owner; volatile uint8_t *obs, *chn; int32_t rc; volatile uint32_t hits; };
+Source gKey = {"power key", 0x013u, 0x80u, 0xc0u, false, -1, 0u, nullptr, nullptr, 1, 0u};
+Source gVol = {"volume down", 0u, 0x01u, 0x01u, true, -1, 0u, nullptr, nullptr, 1, 0u};   // a PMIC GPIO, low while pressed
+Source gAlarm = {"clock alarm", 0x062u, 0x02u, 0x02u, false, -1, 0u, nullptr, nullptr, 1, 0u};
+Source gClock = {"clock", 0x061u, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};   // only read
 volatile uint8_t *gPendVa, *gPdcVa, *gChnAll;
 volatile uint32_t gArmed, gIrqs, gForeign, gForeignLast, gIdle, gStorm;
 volatile int32_t gAttachRc = 1;
+void (*gKeyDown)(void);
 uint32_t gPdcVer, gPdcCfgWas;
 
 // Gunyah EL2 (ISV=1): plain non-writeback 32-bit accesses.
@@ -99,13 +102,14 @@ void arm(Source &s) {
         int rc = read8(s.obs, kSetType, &type);
         if (!rc) rc = read8(s.obs, kPolHigh, &high);
         if (!rc) rc = read8(s.obs, kPolLow, &low);
-        if (!rc) rc = write8(s.chn, kSetType, type | s.bit);
-        if (!rc) rc = write8(s.chn, kPolHigh, high | s.bit);
-        if (!rc) rc = write8(s.chn, kPolLow, static_cast<uint8_t>(low & ~s.bit));
-        if (!rc) rc = write8(s.chn, kLatchedClr, s.bit);
-        if (!rc) rc = write8(s.chn, kEnSet, s.bit);
+        const uint8_t e = s.edges, up = static_cast<uint8_t>(high | e), down = static_cast<uint8_t>(low | e);
+        if (!rc) rc = write8(s.chn, kSetType, type | e);
+        if (!rc) rc = write8(s.chn, kPolHigh, s.low ? static_cast<uint8_t>(high & ~e) : up);
+        if (!rc) rc = write8(s.chn, kPolLow, s.low ? down : static_cast<uint8_t>(low & ~e));
+        if (!rc) rc = write8(s.chn, kLatchedClr, e);
+        if (!rc) rc = write8(s.chn, kEnSet, e);
         s.rc = rc;
-        if (!rc) { wr(s.chn, kIrqClear, s.bit); wr(s.chn, kAccEnable, 1u); return; }
+        if (!rc) { wr(s.chn, kIrqClear, e); wr(s.chn, kAccEnable, 1u); return; }
         IOSleep(25);
     }
 }
@@ -131,7 +135,7 @@ void dropForeign() {
         while (pending) {
             const uint32_t apid = w * 32u + static_cast<uint32_t>(__builtin_ctz(pending));
             pending &= pending - 1u;
-            if (static_cast<int32_t>(apid) == gKey.apid || static_cast<int32_t>(apid) == gAlarm.apid) continue;
+            if (static_cast<int32_t>(apid) == gKey.apid || static_cast<int32_t>(apid) == gVol.apid || static_cast<int32_t>(apid) == gAlarm.apid) continue;
             wr(gChnAll, kChnStride * apid + kIrqClear, 0xffu);
             gForeign = gForeign + 1u;
             gForeignLast = apid;
@@ -140,8 +144,9 @@ void dropForeign() {
 }
 void onIrq(void *) {
     gIrqs = gIrqs + 1u;
-    const uint32_t key = take(gKey), alarm = take(gAlarm);
+    const uint32_t key = take(gKey) | take(gVol), alarm = take(gAlarm);
     if (alarm & gAlarm.bit) alarmOff();
+    if (key && gKeyDown) gKeyDown();
     if (key || alarm) { gIdle = 0u; return; }
     dropForeign();
     gIdle = gIdle + 1u;
@@ -184,7 +189,7 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
     const int rc = read8(gKey.obs, kRtSts, &rt);
     sm8845_usbcon_printf("\r\n[pirq] armed=%u line rc=%d storm=%u irqs=%u foreign=%u (last apid %u) pdc=0x%x cfg=0x%x was 0x%x\r\n", gArmed, gAttachRc, gStorm, gIrqs,
                          gForeign, gForeignLast, gPdcVer, gPdcVa ? rd(gPdcVa, kPdcCfg1) : 0u, gPdcCfgWas);
-    const Source *const all[2] = {&gKey, &gAlarm};
+    const Source *const all[3] = {&gKey, &gVol, &gAlarm};
     for (const Source *s : all)
         sm8845_usbcon_printf("[pirq] %s: apid=%d owner=%u rc=%d hits=%u status=0x%x\r\n", s->name, s->apid, s->owner, s->rc, s->hits, s->rc == 0 ? rd(s->chn, kIrqStatus) : 0u);
     uint32_t t = 0;
@@ -195,12 +200,14 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
 
 }  // namespace
 
-extern "C" void opd2515_pmic_irq_init(void) {   // before anybody polls the key: the arbiter's observer channel has one user at a time
+extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void)) {   // before anybody polls the key: the arbiter's observer channel has one user at a time
     static bool once = false;
     if (once) return;
     once = true;
-    Source *const list[3] = {&gKey, &gAlarm, &gClock};
-    find(list, 3u);
+    gKeyDown = keyDown;
+    gVol.ppid = volDownPpid & 0xfffu;
+    Source *const list[4] = {&gKey, &gAlarm, &gClock, &gVol};
+    find(list, gVol.ppid ? 4u : 3u);
     if (gClock.apid >= 0) gClock.obs = map(kObs + kObsStride * static_cast<uint32_t>(gClock.apid), kObsStride, true);
     gPendVa = map(kPending, 0x1000u, false);
     gPdcVa = map(kPdc, 0x2000u, true);
@@ -209,6 +216,7 @@ extern "C" void opd2515_pmic_irq_init(void) {   // before anybody polls the key:
     if (!gPendVa || !gPdcVa || !gChnAll) return;
     arm(gKey);
     arm(gAlarm);
+    if (gVol.ppid) arm(gVol);
     gPdcVer = rd(gPdcVa, kPdcVersion);
     gPdcCfgWas = rd(gPdcVa, kPdcCfg1);
     if (gPdcVer >= 0x30200u) {
@@ -223,10 +231,13 @@ extern "C" void opd2515_pmic_irq_init(void) {   // before anybody polls the key:
 
 extern "C" int opd2515_pmic_irq_armed(void) { return gArmed ? 1 : 0; }
 
+extern "C" int opd2515_pmic_keys_armed(void) { return gArmed && gVol.rc == 0 ? 1 : 0; }
+
 extern "C" int opd2515_pmic_irq_should_wake(void) {
     if (!gArmed) return OpdPmicNone;
     if (rd(gKey.chn, kIrqStatus) & gKey.bit) return OpdPmicPowerKey;   // it stays latched, the handler takes it after the wake
-    (void)take(gKey);
+    (void)take(gKey);   // volume keys do not end a sleep
+    (void)take(gVol);
     if (take(gAlarm) & gAlarm.bit) { alarmOff(); return OpdPmicAlarm; }
     dropForeign();
     return OpdPmicNone;
