@@ -38,8 +38,14 @@ extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" int opd2515_dispcold_cmd(const char *arg);   // Opd2515DispCold.cpp
-extern "C" int opd2515_dispcold_save(uint32_t phyClkLane);
+extern "C" int opd2515_dispcold_save(void);
 extern "C" int opd2515_dispcold_restore(void);
+extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot);
+extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uint32_t *out_addr, uint32_t *out_idx);
+extern "C" int opd2515_rpmh_raw_vote(uint32_t addr, uint32_t val);
+extern "C" int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
+static void powerCycle(uint32_t ms);
+static void translationTry(uint32_t how);
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -216,6 +222,8 @@ struct DirectState {
     uint32_t lastStride = 0;
 };
 static DirectState gDir;
+static volatile uint32_t gFlipHold = 0u;
+static volatile uint32_t gMdssGone = 0u;   // its power domains are off: a load or store there never ends
 
 static inline uint64_t *ptPage(uint32_t idx) {
     return reinterpret_cast<uint64_t *>(gDir.tablesVa + static_cast<size_t>(idx) * 4096u);
@@ -518,7 +526,7 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
 
 // Slow down or restore the DPU autorefresh. The flip path calls this with slow=false, so it must not block.
 void arefSet(bool slow) {
-    if (!gArefLock || !gDir.mdss) return;
+    if (!gArefLock || !gDir.mdss || __atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE)) return;
     const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gArefLock);
     if (slow) {
         if (!gArefHold && !gArefSlow) {
@@ -971,6 +979,35 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n");
         return 1;
     }
+    if (strncmp(arg, "cold smmu ", 10) == 0) {   // dpu cold smmu <offset> [value]: the display's own bank, its stream entry, and reads elsewhere
+        const char *v = strchr(arg + 10, ' ');
+        char word[16] = {};
+        for (uint32_t i = 0; i < 15u && arg[10 + i] && arg[10 + i] != ' '; ++i) word[i] = arg[10 + i];
+        uint32_t off = 0u, val = 0u;
+        if (!gDir.smmu || !parseU32DecOrHex(word, off) || off >= kAppsSmmuSize) return 1;
+        off &= ~3u;
+        if (v && parseU32DecOrHex(v + 1, val) && ((off >= gDir.cbOff && off < gDir.cbOff + 0x1000u) || off == 0x80cu || off == 0xc0cu)) mmioWr32(gDir.smmu, off, val);
+        sm8845_usbcon_printf("\r\n[dpu] smmu %05x = %08x\r\n", off, mmioRd32(gDir.smmu, off));
+        return 1;
+    }
+    if (strncmp(arg, "cold hold", 9) == 0) {   // dpu cold hold 0|1: pictures stay on the boot buffer
+        gFlipHold = arg[9] == ' ' && arg[10] == '1' ? 1u : 0u;
+        if (gDir.live && gFlipHold) pipesToPanel(false);
+        sm8845_usbcon_printf("\r\n[dpu] hold=%u\r\n", gFlipHold);
+        return 1;
+    }
+    if (strncmp(arg, "cold tr", 7) == 0) {
+        uint32_t how = 0u;
+        if (arg[7] == ' ') (void)parseU32DecOrHex(arg + 8, how);
+        translationTry(how);
+        return 1;
+    }
+    if (strncmp(arg, "cold cycle", 10) == 0) {
+        uint32_t ms = 0u;
+        if (arg[10] == ' ') (void)parseU32DecOrHex(arg + 11, ms);
+        powerCycle(ms);
+        return 1;
+    }
     if (strncmp(arg, "cold", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) return opd2515_dispcold_cmd(arg + 4);
     if (strcmp(arg, "probe") == 0)    { launchWorker(kMaskAll);     return 1; }
     if (strcmp(arg, "pipes") == 0)    { launchWorker(kMaskPipes);   return 1; }
@@ -980,7 +1017,7 @@ int opd2515DpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dcs_read") == 0) { launchWorker(kMaskDcsRead); return 1; }
     if (strcmp(arg, "direct") == 0) {
         uint32_t fsr = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
-        uint32_t fl  = gDir.mdss ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
+        uint32_t fl  = gDir.mdss && !gMdssGone ? mmioRd32(gDir.mdss, kCtl0FlushOff) : 0u;
         sm8845_usbcon_printf(
             "\r\n[dpu] direct: live=%u state=0x%08x bank=CB%u flips=%u faults=%u lastIova=0x%08x stride=%u CTL_FLUSH=0x%08x CB_FSR=0x%08x\r\n",
             gDir.live ? 1u : 0u, native_ufs_dpu_state, gDir.bank,
@@ -1057,7 +1094,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             __atomic_exchange_n(&gIdleLow, 0u, __ATOMIC_ACQ_REL) != 0u) launchWorker(kMaskFpsIdle);
         sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u | now panel=%u user=%u low=%u slow=%u autoref=0x%08x cnt(slow=%u low=%u high=%u)\r\n",
                              gIdleRateHz, gIdleRefreshHz, gFpsCur, gFpsUser, gIdleLow, gArefSlow,
-                             gDir.mdss ? mmioRd32(gDir.mdss, opd2515_disp::kIntf1TearAutoref) : 0u,
+                             gDir.mdss && !gMdssGone ? mmioRd32(gDir.mdss, opd2515_disp::kIntf1TearAutoref) : 0u,
                              gIdleSlowCnt, gIdleLowCnt, gIdleHighCnt);
         return 1;
     }
@@ -1306,6 +1343,12 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     if (!gDir.live) return false;
+    if (__atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE)) {   // the display is off: the picture is remembered and shown when it is back
+        gDir.lastIova = iova;
+        gDir.lastStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
+        gDir.flipCount++;
+        return true;
+    }
     uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
     if (fsr & kFsrFault) {
         gDir.faultCount++;
@@ -1330,7 +1373,7 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
 }
 
 bool opd2515_dpu_flushed(void) {
-    if (!gDir.live || !gDir.mdss) return true;
+    if (!gDir.live || !gDir.mdss || __atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE)) return true;
     // While panel is in DSI ULPS during the initial 3 s lock-transition grace window,
     // DPU scanout is halted (no TE to clear CTL_FLUSH), so retire immediately to let
     // SACSwitchToLoginWindow() + OPDUnlockPlugin render the lock UI before wake.
@@ -1360,7 +1403,7 @@ void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out) {
     if (pct > 100) pct = 100;
     out->blPct     = static_cast<uint8_t>(pct);
     out->blLevel   = static_cast<uint16_t>(__atomic_load_n(&gBlTarget, __ATOMIC_RELAXED));
-    out->intfFrame = gDir.mdss ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
+    out->intfFrame = gDir.mdss && !gMdssGone ? mmioRd32(gDir.mdss, kIntf1Frame) : 0u;
     out->cb3Fsr    = (gDir.smmu && gDir.cbOff) ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     out->flips     = gDir.flipCount;
     out->faults    = gDir.faultCount;
@@ -1400,26 +1443,139 @@ void opd2515_dpu_set_panel_sleep(int sleep) {
 // A sleep with the display's rail off: only while the panel sleeps and its lanes rest. 0 = the rail may go.
 int opd2515_dpu_power_save(void) {
     if (gDsiLock) IOLockLock(gDsiLock);
-    const uint32_t clk = __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE);
-    const int rc = gPanelAsleep && gUlpsActive && gDir.live ? opd2515_dispcold_save(clk) : -3;
+    int rc = -3;
+    if (gPanelAsleep && gUlpsActive && gDir.live) {
+        const uint32_t hold = __atomic_exchange_n(&gFlipHold, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gMdssGone, 1u, __ATOMIC_RELEASE);
+        IODelay(200);   // a flip under way ends
+        rc = opd2515_dispcold_save();
+        if (rc != 0) {
+            __atomic_store_n(&gMdssGone, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFlipHold, hold, __ATOMIC_RELEASE);
+        }
+    }
     if (gDsiLock) IOLockUnlock(gDsiLock);
     return rc;
 }
 
-// After it: everything back as before the sleep. The lanes start awake, so the later panel wake only sends its commands.
+// The translation setup of the display's own bank. A sleep that switched it off would send the next picture's fetch to untranslated addresses,
+// which belong to the firmware: the tablet restarts at once. Returns the number of words that had to be written again.
+static uint32_t bankBack(void) {
+    if (!gDir.live || !gDir.smmu || !gDir.cbOff) return 0u;
+    const uint32_t want[6][2] = {{0x10u, kTcr2_40Bit}, {0x20u, static_cast<uint32_t>(gDir.tablesPa)},
+                                 {0x24u, static_cast<uint32_t>(gDir.tablesPa >> 32) | (kDispAsid << 16)},
+                                 {0x30u, gDir.va64 ? kTcr32Bit : kTcrLpae}, {0x38u, kMair0}, {0x3cu, 0u}};
+    uint32_t n = 0u;
+    for (uint32_t i = gDir.va64 ? 0u : 1u; i < 6u; ++i) {
+        const uint32_t known = i == 0u ? 0x38007u : ~0u;   // TCR2 reads back with bits of its own
+        if ((mmioRd32(gDir.smmu, gDir.cbOff + want[i][0]) & known) == (want[i][1] & known)) continue;
+        mmioWr32(gDir.smmu, gDir.cbOff + want[i][0], want[i][1]);
+        ++n;
+    }
+    cbTlbAll();
+    if ((mmioRd32(gDir.smmu, gDir.cbOff + 0x00u) & 0x27u) != (kSctlrOn & 0x27u)) {
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
+        ++n;
+    }
+    return n;
+}
+
+// After it: everything back as before the sleep, with the lanes at rest; the panel's wake goes on from there as always.
 int opd2515_dpu_power_back(void) {
     if (gDsiLock) IOLockLock(gDsiLock);
+    const uint32_t bank = bankBack();
     const int rc = opd2515_dispcold_restore();
-    if (rc > 0) {
-        __atomic_store_n(&gUlpsActive, 0u, __ATOMIC_RELEASE);
-        arefHold(false);
+    if (rc >= 0) __atomic_store_n(&gMdssGone, 0u, __ATOMIC_RELEASE);
+    if (rc >= 0) {
+        __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
         if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
-        const uint32_t aref = __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE);
-        mmioWr32(gDir.mdss, opd2515_disp::kIntf1TearAutoref, aref ? aref : 0x80000001u);
     }
     if (gDsiLock) IOLockUnlock(gDsiLock);
-    if (rc != 0) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d\r\n", rc);
+    if (rc != 0 || bank) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d, translation words written again: %u\r\n", rc, bank);
     return rc;
+}
+
+// Do the display's fetches go through its translation? One page of the boot picture is taken out of the tables for some frames: a fetch that is
+// translated reports a fault there, one that goes past the translation does not. The panel must be awake, the pipes are on the boot picture.
+static bool translates(uint32_t *fsrOut) {
+    uint64_t *l3 = ptPage(3u + kSlotL3Count + kDpoDirL3Count + kDpoL3Count) + ((static_cast<uint32_t>(kSplashPhys) >> 12) & 0x1ffu);
+    pipesToPanel(true);
+    uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+    if (fsr & kFsrFault) mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, fsr);
+    const uint64_t was = l3[1];
+    l3[1] = 0ULL;
+    cleanDcacheRange(l3, 16u);
+    cbTlbAll();
+    mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
+    for (uint32_t ms = 0; ms < 80u; ++ms) {
+        IOSleep(1);
+        fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+        if (fsr & kFsrFault) break;
+    }
+    l3[1] = was;
+    cleanDcacheRange(l3, 16u);
+    cbTlbAll();
+    IOSleep(20);
+    const uint32_t late = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+    if (late & kFsrFault) mmioWr32(gDir.smmu, gDir.cbOff + 0x58u, late);
+    *fsrOut = fsr;
+    return (fsr & kFsrFault) != 0u;
+}
+
+// dpu cold tr [n]: test it, after trying repair n
+static void translationTry(uint32_t how) {
+    uint32_t fsr = 0u;
+    if (!gDir.live || gPanelAsleep) { sm8845_usbcon_printf("\r\n[dpu] tr: not now\r\n"); return; }
+    const uint32_t smr = 0x800u + 3u * 4u, s2 = 0xc00u + 3u * 4u;
+    if (how == 9u) {   // the newest picture again, through the translation
+        __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
+        (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);
+        sm8845_usbcon_printf("\r\n[dpu] tr: hold ended\r\n");
+        return;
+    }
+    __atomic_store_n(&gFlipHold, 1u, __ATOMIC_RELEASE);
+    if (how == 1u) {   // the bank off and on
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, gDir.found[6]);
+        cbTlbAll();
+        IOSleep(2);
+        mmioWr32(gDir.smmu, gDir.cbOff + 0x00u, kSctlrOn);
+        cbTlbAll();
+    } else if (how == 2u) {   // the stream entry written again
+        const uint32_t a = mmioRd32(gDir.smmu, smr), b = mmioRd32(gDir.smmu, s2);
+        mmioWr32(gDir.smmu, s2, b);
+        mmioWr32(gDir.smmu, smr, a);
+        cbTlbAll();
+    } else if (how == 3u) {   // all sixteen stream numbers of the display
+        mmioWr32(gDir.smmu, smr, 0x800f0800u);
+        cbTlbAll();
+    } else if (how == 4u) {
+        mmioWr32(gDir.smmu, smr, 0x80020800u);
+        cbTlbAll();
+    }
+    const bool ok = translates(&fsr);
+    sm8845_usbcon_printf("\r\n[dpu] tr %u: translated=%u fsr=0x%08x far=0x%08x cbfrsynra=0x%08x smr3=0x%08x s2cr3=0x%08x scr0=0x%08x gfsr=0x%08x\r\n", how, ok ? 1u : 0u, fsr,
+                         mmioRd32(gDir.smmu, gDir.cbOff + 0x60u), mmioRd32(gDir.smmu, gDir.pgSz + 0x400u + gDir.bank * 4u), mmioRd32(gDir.smmu, smr),
+                         mmioRd32(gDir.smmu, s2), mmioRd32(gDir.smmu, 0x000u), mmioRd32(gDir.smmu, 0x048u));
+}
+
+// dpu cold cycle [ms]: the same loss without a sleep. The display's rail goes off for a moment and comes back; the panel must be asleep.
+static void powerCycle(uint32_t ms) {
+    static uint32_t votes[96][2];
+    uint32_t n = 0u, addr = 0u, idx = 0u, prev = 0u;
+    for (const uint32_t count = opd2515_rpmh_last_vote(~0u, nullptr, nullptr, nullptr); n < count && n < 96u; ++n)
+        (void)opd2515_rpmh_last_vote(n, &votes[n][0], &votes[n][1], nullptr);
+    const int saved = opd2515_dpu_power_save();
+    if (saved != 0) { sm8845_usbcon_printf("\r\n[dpu] cycle: not now (%d)\r\n", saved); return; }
+    const int busOff = opd2515_rpmh_bcm_vote("MM0", 0x40000000u, 1);   // the display's bus first, as a sleep does
+    const int off = opd2515_rpmh_arc_vote("mmcx.lvl", 0u, &addr, &idx);
+    for (uint32_t i = 0; i < n; ++i) if (votes[i][0] == addr) prev = votes[i][1];
+    IOSleep(ms ? ms : 50u);
+    const int on = prev ? opd2515_rpmh_raw_vote(addr, prev) : opd2515_rpmh_arc_vote("mmcx.lvl", 256u, &addr, &prev);
+    IOSleep(1);
+    const int busOn = opd2515_rpmh_bcm_vote("MM0", 0x675edd7bu, 1);
+    IOSleep(1);
+    const int back = opd2515_dpu_power_back();
+    sm8845_usbcon_printf("\r\n[dpu] cycle: bus off rc=%d on rc=%d, rail @0x%x off rc=%d, on at index %u rc=%d, display rc=%d\r\n", busOff, busOn, addr, off, prev, on, back);
 }
 
 bool opd2515_dpu_set_fps(uint32_t hz) {

@@ -23,7 +23,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int opd2515_dispcold_cmd(const char *arg);
-int opd2515_dispcold_save(uint32_t phyClkLane);   // 0 = stored; the panel is asleep and its lanes rest
+int opd2515_dispcold_save(void);                  // 0 = stored; the panel is asleep and its lanes rest
 int opd2515_dispcold_restore(void);               // 1 = rebuilt, 0 = nothing was lost, negative = failed
 int opd2515_dispcold_line(char *out, size_t cap);
 }
@@ -65,8 +65,11 @@ constexpr uint32_t kTotal = totalWords();
 
 IOLock *gLock;
 IOMemoryMap *gMap;
-volatile uint8_t *gVa;
+volatile uint8_t *gVa, *gGcc;
 uint32_t *gSnap;
+uint32_t gDsppFlush = 0u, gDsppBack = 0u;   // dpu cold dspp <flush mask> <words back>: the colour block is bypassed (mode word 0)
+uint32_t gOrdered = 1u;   // dpu cold ordered 0|1
+uint32_t gOff;   // switched off in order: every register behind the domains is out of reach
 uint32_t gHave, gPending, gSaves, gRebuilds, gFails, gLastUs, gStores;
 const char *gStep = "", *gFailed = "";
 
@@ -88,6 +91,12 @@ bool ready(void) {
         IODeviceMemory *mem = IODeviceMemory::withRange(kPhys, kSpan);
         if (mem) { gMap = mem->map(kIOMapInhibitCache); mem->release(); }
         if (gMap) gVa = reinterpret_cast<volatile uint8_t *>(gMap->getVirtualAddress());
+    }
+    if (!gGcc) {
+        static IOMemoryMap *map;
+        IODeviceMemory *mem = IODeviceMemory::withRange(0x00127000ULL, 0x1000u);
+        if (mem) { map = mem->map(kIOMapInhibitCache); mem->release(); }
+        if (map) gGcc = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
     }
     if (!gSnap) gSnap = static_cast<uint32_t *>(IOMallocZeroData(kTotal * 4u));
     return gLock && gVa && gSnap;
@@ -118,6 +127,9 @@ bool poll(uint32_t off, uint32_t mask, uint32_t want, uint32_t stepUs, uint32_t 
 void back(uint32_t off) { wr(off, was(off)); }
 
 // ---- 1. the clock controller -------------------------------------------------------------------------------------------------------
+constexpr uint32_t kGccHfAxi = 0x1cu;   // gcc_disp_hf_axi_clk, 0x12701c
+uint32_t gccRd(uint32_t off) { uint32_t v; volatile uint8_t *p = gGcc + off; __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory"); return v; }
+void gccWr(uint32_t off, uint32_t v) { volatile uint8_t *p = gGcc + off; __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(p) : "memory"); }
 constexpr uint32_t kPllLock = 1u << 31, kPllReset = 1u << 2, kPllOut = 1u << 0, kPllPcal = 1u << 8;
 constexpr uint32_t kRcgMdp = 0x8164u, kRcgAhb = 0x8378u, kRcgEsc0 = 0x81ccu, kRcgVsync = 0x817cu, kRcgByte0 = 0x8194u, kRcgPclk0 = 0x811cu,
                    kRcgOsc = 0x8104u, kRcgEsync0 = 0x80d4u;
@@ -165,6 +177,7 @@ bool rcgBack(uint32_t cmd, bool mnd) {
 }
 bool clocksOn(void) {
     gStep = "clocks";
+    if (gGcc) gccWr(kGccHfAxi, gccRd(kGccHfAxi) | 1u);   // the way to the memory
     static const uint32_t list1[] = {0xe05cu, 0xe064u, 0xc008u, 0xc00cu, 0xf000u};
     for (uint32_t o : list1) back(kCc + o);
     for (unsigned p = 0; p < 2u; ++p) if (pllUsed(p) && !pllOn(p)) return false;
@@ -193,7 +206,8 @@ constexpr uint16_t kPhyEarly[] = {0x114, 0x034, 0x038, 0x018, 0x020, 0x110, 0x03
 constexpr uint16_t kPhyLate[] = {0x0a0, 0x0b0, 0x028, 0x02c, 0x1b0, 0x040, 0x0b4, 0x0b8, 0x0bc, 0x0c0, 0x0c4, 0x0c8, 0x0cc, 0x0d0, 0x0d4, 0x0d8, 0x0dc,
                                  0x0e0, 0x0e4, 0x0e8};   // without the ULPS request, exit and clear words 0xa4..0xac
 constexpr uint16_t kPllOrder[] = {0x0bc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x158, 0x194, 0x250, 0x248, 0x258, 0x240, 0x018, 0x004, 0x010, 0x020, 0x024, 0x044,
-                                  0x068, 0x078, 0x0a8, 0x0b8, 0x0c8, 0x160, 0x168, 0x170, 0x178, 0x190, 0x090, 0x094, 0x260, 0x150, 0x154};
+                                  0x068, 0x078, 0x0a8, 0x0b8, 0x0c8, 0x160, 0x168, 0x170, 0x178, 0x190, 0x090, 0x094, 0x260, 0x150, 0x154,
+                                  0x0ac, 0x198, 0x230, 0x27c};   // the last four only the boot chain sets
 bool phyOn(void) {
     gStep = "PHY";
     wr(kPhy + 0x1acu, 1u);   // the reference
@@ -205,8 +219,9 @@ bool phyOn(void) {
     for (uint16_t w : kPhyEarly) back(kPhy + w);
     back(kPhy + 0x024u);
     for (uint16_t w : kPhyLate) back(kPhy + w);
-    static const uint32_t list6[] = {0x0a4u, 0x0a8u, 0x0acu};
-    for (uint32_t w : list6) wr(kPhy + w, 0u);   // the lanes start in LP-11: no ULPS request
+    wr(kPhy + 0x0a8u, 0u);
+    wr(kPhy + 0x0acu, 0u);
+    back(kPhy + 0x0a4u);   // the lanes rested before the sleep and rest again: the panel's wake ends that the usual way
     for (uint32_t lane = 0; lane < 5u; ++lane) for (uint32_t w = 0; w < 0x1cu; w += 4u) back(kPhy + 0x200u + 0x80u * lane + w);
     gStep = "PLL";
     wr(kPll + 0x028u, 0xc0u);
@@ -243,9 +258,9 @@ bool dsiOn(void) {
     for (uint16_t w : kDsiWords) back(kDsi + w);
     wr(kDsi + 0x15cu, 0u);   // no test pattern
     wr(kDsiClk, 0x23fu);
-    wr(kDsiReset, 1u);
+    wr(kDsiReset, was(kDsiReset) | 1u);
     IOSleep(1);
-    wr(kDsiReset, 0u);
+    wr(kDsiReset, was(kDsiReset) & ~1u);   // 0x1c00: without it the panel took eleven lines of a picture and no more
     back(kDsiClk);
     wr(kDsiIntr, was(kDsiIntr) & 0xaaaaaaaau);
     wr(kDsiCtrl, was(kDsiCtrl));
@@ -260,7 +275,7 @@ bool skip(Kind k, uint32_t o) {
     switch (k) {
     case kTop_: return !(o == 0x004u || o == 0x028u || (o >= 0x2f4u && o <= 0x2f8u) || o == 0x3f0u || (o >= 0x410u && o < 0x490u) || o == 0x124u ||
                         (o >= 0x060u && o < 0x070u));
-    case kVbif_: return !(o == 0x004u || (o >= 0x0b0u && o < 0x0d0u) || o == 0x160u || o == 0x164u || o >= 0x550u);
+    case kVbif_: return !((o >= 0x004u && o < 0x190u) || o >= 0x550u);   // not the error and halt words
     case kIntf_:   // on/off, counters, status, the old interrupt words; auto refresh is the driver's
         return o == 0x000u || o == 0x0acu || o == 0x0b0u || (o >= 0x1c0u && o <= 0x1c8u) || o == 0x26cu || o == 0x278u || o == 0x298u ||
                (o >= 0x2acu && o <= 0x2b4u);
@@ -271,9 +286,11 @@ bool skip(Kind k, uint32_t o) {
 }
 bool dpuOn(void) {
     gStep = "DPU";
+    wr(kVbif + 0x208u, 0u);
     const uint32_t *s = gSnap;
     for (const Block &b : kBlocks) {
-        for (uint32_t i = 0; b.kind >= kMdss_ && i < b.words; ++i) {
+        const bool colour = (b.off & ~0x8000u) == 0x106000u;
+        for (uint32_t i = 0; b.kind >= kMdss_ && i < (colour && !gDsppBack ? 0u : b.words); ++i) {
             const uint32_t o = b.off + 4u * i;
             if (!skip(b.kind, 4u * i) && rd(o) != s[i]) wr(o, s[i]);
         }
@@ -289,11 +306,71 @@ bool frame(void) {
     uint32_t flush = 0x3u | (1u << 6) | (1u << 7) | (1u << 17) | (1u << 31);   // both pipes, both mixers, the controller, the interface
     if (dsc) { wr(kCtl0 + 0x104u, dsc); flush |= 1u << 22; }
     if (merge) { wr(kCtl0 + 0x100u, merge); flush |= 1u << 23; }
-    for (uint32_t d = 0; d < 2u; ++d) wr(kCtl0 + 0x13cu + 4u * d, 0xffffffffu);
-    flush |= 1u << 29;
+    if (gDsppFlush) {
+        for (uint32_t d = 0; d < 2u; ++d) wr(kCtl0 + 0x13cu + 4u * d, gDsppFlush);
+        flush |= 1u << 29;
+    }
     wr(kCtl0 + 0x110u, intf ? intf : 2u);
-    wr(kCtl0 + 0x018u, flush);
-    wr(kCtl0 + 0x01cu, 1u);
+    wr(kCtl0 + 0x018u, flush);   // taken with the first frame after the panel woke; no start here, the panel sleeps
+    return true;
+}
+
+// ---- 0. before the rail goes ---------------------------------------------------------------------------------------------------------------
+// The order of dpu_runtime_suspend, msm_mdss_disable and gdsc_disable: the port to the memory is halted, the clocks stop, then both power
+// domains go off, which also parts the display from the bus and its translation unit. The rail taken from under a running display left that
+// side in a state in which the first fetch after the wake restarted the tablet. Nobody may touch the display from here to the rebuild.
+bool branchOff(uint32_t cbcr) {
+    if (!(rd(kCc + cbcr) & 1u)) return true;
+    wr(kCc + cbcr, rd(kCc + cbcr) & ~1u);
+    return poll(kCc + cbcr, 1u << 31, 1u << 31, 1, 500, "a display clock did not stop");
+}
+bool rcgPark(uint32_t cmd) {   // on the crystal
+    const uint32_t c = kCc + cmd;
+    if ((rd(c + 4u) & 0x71fu) == 0u) return true;
+    wr(c, rd(c) | 2u);
+    if (!poll(c, 1u << 31, 0u, 1, 500, "a display clock source did not start")) return false;
+    wr(c + 4u, rd(c + 4u) & ~0x71fu);
+    wr(c, rd(c) | 1u);
+    const bool ok = poll(c, 1u, 0u, 1, 1000, "a display clock source did not park");
+    wr(c, rd(c) & ~2u);
+    return ok;
+}
+bool allOff(void) {
+    gStep = "halt the port";
+    wr(kVbif + 0x004u, rd(kVbif + 0x004u) | 1u);
+    wr(kVbif + 0x208u, 1u);
+    if (!poll(kVbif + 0x20cu, 1u, 1u, 100, 4000, "the display's memory port did not halt")) return false;
+    gStep = "link off";
+    wr(kDsiCtrl, 0u);
+    wr(kDsiClk, 0u);
+    static const uint32_t link[] = {0x8004u, 0x8044u, 0x8048u, 0x80c8u, 0x80ccu, 0x8054u};
+    for (uint32_t c : link) if (!branchOff(c)) return false;
+    if (!rcgPark(kRcgPclk0) || !rcgPark(kRcgByte0)) return false;
+    wr(kPhy + 0x01cu, 0u);
+    wr(kPhy + 0x03cu, 0u);   // the link's PLL
+    gStep = "clocks off";
+    static const uint32_t mdp[] = {0xa024u, 0x8040u, 0x8030u, 0xa014u, 0x8020u, 0xa004u, 0x8010u};
+    for (uint32_t c : mdp) if (!branchOff(c)) return false;
+    if (!rcgPark(kRcgMdp) || !rcgPark(kRcgEsc0)) return false;
+    if (gGcc) gccWr(kGccHfAxi, gccRd(kGccHfAxi) & ~1u);
+    static const uint32_t ahb[] = {0xa028u, 0x80c4u, 0x80c0u};
+    for (uint32_t c : ahb) if (!branchOff(c)) return false;
+    if (!rcgPark(kRcgAhb)) return false;
+    gStep = "domains off";
+    static const uint32_t dom[] = {0xb000u, 0x9000u};
+    for (uint32_t g : dom) {
+        if (was(kCc + g) & 1u) continue;
+        if (rd(kCc + g) & 2u) { wr(kCc + g, rd(kCc + g) & ~2u); IODelay(1); }
+        wr(kCc + g, rd(kCc + g) | 1u);
+        if (!poll(kCc + g + 4u, 1u << 15, 1u << 15, 1, 3000, "a display power domain did not go off")) return false;
+    }
+    for (unsigned p = 0; p < 2u; ++p) {
+        if (!pllUsed(p)) continue;
+        const uint32_t b = kCc + 0x1000u * p;
+        wr(b, rd(b) & ~kPllOut);
+        wr(b + 0x18u, rd(b + 0x18u) & ~7u);
+        wr(b + 4u, 0u);
+    }
     return true;
 }
 
@@ -355,16 +432,26 @@ extern "C" int opd2515_dispcold_line(char *out, size_t cap) {
                     gFailed[0] ? " FAILED: " : "", gFailed);
 }
 
-extern "C" int opd2515_dispcold_save(uint32_t phyClkLane) {
+extern "C" int opd2515_dispcold_save(void) {
     if (!ready()) return -1;
     IOLockLock(gLock);
     int rc = -2;
     // Everything the rebuild starts must run now, or the stored words are not a working setting.
     if ((rd(kCc + 0x9000u) & 1u) == 0u && (rd(kDsiCtrl) & 5u) == 5u && !gPending) {
         snapNow(bCount);
-        *slot(kPhy + 0x414u) = phyClkLane;   // the clock lane rests while the panel sleeps
+        gFailed = "";
         rc = 0;
         gPending = 1u;
+        if (gOrdered) {
+            gOff = 1u;
+            if (!allOff()) {   // put back at once, no rail loss this time
+                const char *why = gFailed;
+                (void)rebuild(5u);
+                gFailed = why;
+                gOff = gPending = 0u;
+                rc = -4;
+            }
+        }
     }
     IOLockUnlock(gLock);
     return rc;
@@ -375,8 +462,8 @@ extern "C" int opd2515_dispcold_restore(void) {
     IOLockLock(gLock);
     int rc = 0;
     if (gPending) {
-        if (lost()) rc = rebuild(5u) ? 1 : -1;
-        if (rc >= 0) gPending = 0u;
+        if (gOff || lost()) rc = rebuild(5u) ? 1 : -1;
+        if (rc >= 0) gPending = gOff = 0u;
     }
     IOLockUnlock(gLock);
     return rc;
@@ -386,7 +473,16 @@ extern "C" int opd2515_dispcold_cmd(const char *arg) {
     if (!ready()) return 1;
     IOLockLock(gLock);
     const char *s = arg;
-    if (wordIs(s, "snap")) {
+    if (wordIs(s, "ordered")) {
+        gOrdered = number(s) ? 1u : 0u;
+        sm8845_usbcon_printf("\r\n[cold] ordered=%u\r\n", gOrdered);
+    } else if (wordIs(s, "dspp")) {
+        gDsppFlush = number(s);
+        gDsppBack = number(s);
+        sm8845_usbcon_printf("\r\n[cold] dspp flush=0x%08x back=%u\r\n", gDsppFlush, gDsppBack);
+    } else if (gOff) {
+        sm8845_usbcon_printf("\r\n[cold] the display is off\r\n");
+    } else if (wordIs(s, "snap")) {
         const uint32_t n = number(s);
         snapNow(n ? n : bCount);
         sm8845_usbcon_printf("\r\n[cold] read %u of %u blocks, up to %s\r\n", n ? n : bCount, bCount, kBlocks[(n && n < bCount ? n : bCount) - 1u].name);

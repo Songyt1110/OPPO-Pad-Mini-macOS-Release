@@ -4184,6 +4184,10 @@ extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint3
 }
 
 // The i-th remembered vote; returns how many there are, *boot = how many the boot firmware left.
+// A vote by address and value, for giving back exactly what was there.
+extern "C" int opd2515_rpmh_raw_vote(uint32_t addr, uint32_t val) {
+    return rpmhDirectTcs1(&addr, &val, 1u, "raw");
+}
 extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot) {
     if (i < gLastCount) { *addr = gLast[i].addr; *val = gLast[i].val; }
     if (boot) *boot = gLastBoot;
