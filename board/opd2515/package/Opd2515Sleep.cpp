@@ -319,18 +319,72 @@ void tellNextWake(void) {
     gNextTold = gNextWake == 1u && (ctl & 3u) == 1u ? cval : ~0ULL;
     opd2515_rpmh_next_wake(gNextTold);
 }
+// ---- The interrupt controller sleeps too ----
+// Its power goes only when every core's redistributor is marked asleep (GICR_WAKER.ProcessorSleep, answered by ChildrenAsleep). ArmCpu marks
+// them awake at boot and never again otherwise; Linux does it for each core before each deep wait and takes it back after it.
+constexpr uint64_t kGicrPhys = 0x17080000ULL;
+constexpr uint32_t kGicrStride = 0x40000u, kGicrCores = 8u, kWaker = 0x14u, kAsleepAsk = 2u, kAsleepDone = 4u;
+volatile uint8_t *gGicr;
+volatile uint32_t gGicrMode;   // slp gicr: bit 0 = the boot core's, bit 1 = the others'
+uint32_t gGicrMarked, gGicrSeen[kGicrCores], gGicrLate, gGicrRuns;
+volatile uint32_t *waker(uint32_t core) { return reinterpret_cast<volatile uint32_t *>(gGicr + core * kGicrStride + kWaker); }
+bool wakerWait(uint32_t core, uint32_t want) {   // up to 1 ms
+    uint64_t t0 = 0, t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+    do {
+        if ((*waker(core) & kAsleepDone) == want) return true;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    } while (t - t0 < 19200u);
+    return false;
+}
+void gicrSleep(void) {
+    if (!gGicr || gGicrMode == 0u) return;
+    uint64_t zero = 0, mpidr = 0;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const uint32_t me = static_cast<uint32_t>((mpidr & 0xffffffu) | ((mpidr >> 8) & 0xff000000u));
+    __asm__ volatile("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r"(zero) : "memory");
+    for (uint32_t c = 0; c < kGicrCores; ++c) {
+        const bool own = *reinterpret_cast<volatile uint32_t *>(gGicr + c * kGicrStride + 0xcu) == me;
+        if (gGicrMarked & (1u << c)) continue;
+        if (!(gGicrMode & (own ? 1u : 2u))) continue;
+        gGicrSeen[c] = *waker(c);
+        if (gGicrSeen[c] & kAsleepAsk) continue;
+        *waker(c) = gGicrSeen[c] | kAsleepAsk;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gGicrMarked |= 1u << c;
+        if (!wakerWait(c, kAsleepDone)) gGicrLate |= 1u << c;
+    }
+    gGicrRuns++;
+}
+void gicrWake(bool all) {
+    if (!gGicr || gGicrMode == 0u) return;
+    uint64_t one = 1, mpidr = 0;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const uint32_t me = static_cast<uint32_t>((mpidr & 0xffffffu) | ((mpidr >> 8) & 0xff000000u));
+    for (uint32_t c = 0; c < kGicrCores; ++c) {
+        if (!(gGicrMarked & (1u << c))) continue;
+        if (!all && *reinterpret_cast<volatile uint32_t *>(gGicr + c * kGicrStride + 0xcu) != me) continue;
+        *waker(c) = *waker(c) & ~kAsleepAsk;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gGicrMarked &= ~(1u << c);
+        if (!wakerWait(c, 0u)) gGicrLate |= 0x100u << c;
+    }
+    if (!all) __asm__ volatile("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r"(one) : "memory");   // at the end of the sleep ArmCpu does it
+}
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
 int deepWait(void) {
     const uint32_t depth = gDepth;
     if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gOsiOurs) || gDeepRefused >= 64u) return 0;
-    if (depth == 3u) tellNextWake();
+    if (depth == 3u) { tellNextWake(); gicrSleep(); }
     const int32_t rc = psci(0xc4000001u, kStates[depth]);
+    if (depth == 3u) gicrWake(false);
     if (rc == 0) { gDeepWaits = gDeepWaits + 1u; return 1; }
     gDeepLastErr = rc;
     gDeepRefused = gDeepRefused + 1u;
     return 0;
 }
 void restore(void) {
+    gicrWake(true);
     if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
     opd2515_clocks_start();
@@ -715,6 +769,10 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         const uint32_t from = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 0x3f0u;
         for (uint32_t off = from; gStatsVa && off < from + 0x100u && off < kWindow; off += 16u)
             sm8845_usbcon_printf("[slp] +0x%03x: %08x %08x %08x %08x\r\n", off, rd32(gStatsVa, off), rd32(gStatsVa, off + 4u), rd32(gStatsVa, off + 8u), rd32(gStatsVa, off + 12u));
+    } else if (strcmp(what, "gicr") == 0) {
+        if (a[0]) gGicrMode = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 3u;
+        sm8845_usbcon_printf("\r\n[slp] redistributors: mode %u runs=%u late=0x%x still marked=0x%x, found %x %x %x %x %x %x %x %x\r\n", gGicrMode, gGicrRuns, gGicrLate, gGicrMarked,
+                             gGicrSeen[0], gGicrSeen[1], gGicrSeen[2], gGicrSeen[3], gGicrSeen[4], gGicrSeen[5], gGicrSeen[6], gGicrSeen[7]);
     } else if (strcmp(what, "rd") == 0) {
         uint32_t v = 0u;
         const uint32_t off = static_cast<uint32_t>(strtoul(b, nullptr, 0));
@@ -769,6 +827,12 @@ extern "C" void opd2515_sleep_init(void) {
         gStatsVa = mapWindow(kStatsPhys);
         gVxVa = mapWindow(kVxPhys);
         gWdtVa = mapWindow(kWdtPhys, 0);
+        if (IODeviceMemory *mem = IODeviceMemory::withRange(kGicrPhys, kGicrCores * kGicrStride)) {   // both stay for good
+            IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapInhibitCache);
+            gGicr = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+        }
+        uint32_t gicr = 0u;
+        if (PE_parse_boot_argn("opd-sleep-gicr", &gicr, sizeof(gicr))) gGicrMode = gicr & 3u;
         if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
         if (gCmdCall) { sm8845_usbcon_register_cmd(cmdSlp); opd2515_cmd_note(cmdSlp); }
