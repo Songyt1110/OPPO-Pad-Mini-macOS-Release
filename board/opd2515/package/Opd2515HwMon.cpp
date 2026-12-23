@@ -37,6 +37,8 @@ extern "C" {
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 
+extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
+
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 uint64_t sm8845_usbcon_klog_info(uint32_t *out_cap);
@@ -167,6 +169,7 @@ static struct sysctl_oid       gOidBootGuard = {};
 static struct sysctl_oid       gOidSleepStatus = {};
 static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidSleepDepth = {};
+static struct sysctl_oid       gOidScreenWait = {};
 static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
@@ -914,6 +917,19 @@ static int sysctlSleepWakeAfter(struct sysctl_oid *, void *, int, struct sysctl_
     return err;
 }
 
+// Old value: the screen's state (bit 0 off, above it a count of changes). With a new value {state seen last, milliseconds} it first waits for
+// another state, so that a daemon learns of the power key without polling.
+static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t ask[2] = {~0u, 1u}, now = 0u;
+    if (req->newptr != USER_ADDR_NULL) {
+        if (req->newlen != sizeof(ask)) return EINVAL;
+        const int err = SYSCTL_IN(req, ask, sizeof(ask));
+        if (err != 0) return err;
+    }
+    const int err = opd2515_buttons_screen_wait(ask[0], ask[1], &now);
+    return err != 0 ? err : SYSCTL_OUT(req, &now, sizeof(now));
+}
+
 static int sysctlSleepDepth(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_sleep_depth(0, 0u);
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1056,6 +1072,7 @@ static void registerSysctls() {
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "OPD2515 platform sleep counters and last wake reason");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep, for tests: 0 off, 1 hypervisor, 2 SoC");
+    regChild(&gOidScreenWait, "screen_wait", kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");

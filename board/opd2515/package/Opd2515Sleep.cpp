@@ -412,7 +412,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
         if (p->changeFlags & kIOPMSystemCapabilityWillChange) {
             if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
             if (had && !has) goDown();
-            if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && armcpu_sleep_stats.last_reason == kReasonSource)
+            if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm)
                 root->claimSystemWakeEvent(root, kWakeEventSource, "opd2515 power key");
         } else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !had && has) {
             comeUp(stays ? "full wake" : "dark wake");
