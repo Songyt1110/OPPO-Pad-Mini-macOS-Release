@@ -26,6 +26,7 @@
 #include "Opd2515Sleep.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515UfsPark.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 // drivers/ArmCpu/ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
 struct armcpu_sleep_board {
@@ -741,7 +742,7 @@ extern "C" void opd2515_sleep_init(void) {
         gWdtVa = mapWindow(kWdtPhys, 0);
         if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
-        if (gCmdCall) sm8845_usbcon_register_cmd(cmdSlp);
+        if (gCmdCall) { sm8845_usbcon_register_cmd(cmdSlp); opd2515_cmd_note(cmdSlp); }
         uint32_t depth = 0u;
         if (PE_parse_boot_argn("opd-sleep-depth", &depth, sizeof(depth)) && depth <= kDepthMax) gDepth = depth;
     }

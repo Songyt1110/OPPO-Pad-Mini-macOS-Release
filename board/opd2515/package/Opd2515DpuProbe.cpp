@@ -32,6 +32,7 @@
 #include "Opd2515Backlight.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
@@ -1449,6 +1450,7 @@ void opd2515_dpu_probe_init(void) {
         __atomic_store_n(&gIdleRefreshHz, 10u, __ATOMIC_RELEASE);
     }
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
+    opd2515_cmd_note(opd2515DpuUsbconCmd);
     sm8845_usbcon_register_reset_hook(opd2515_dpu_direct_undo);
     uint32_t level = 0;
     if (PE_parse_boot_argn("dpuprobe", &level, sizeof(level)) && level >= 1) {

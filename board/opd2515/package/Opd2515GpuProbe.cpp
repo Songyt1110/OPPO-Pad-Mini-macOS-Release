@@ -23,6 +23,7 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 using namespace opd2515_gen8;
 
@@ -5099,6 +5100,7 @@ void opd2515_gpu_probe(void) {
     unsigned level = 0;
     if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) return;
     sm8845_usbcon_register_cmd(opd2515GpuUsbconCmd);
+    opd2515_cmd_note(opd2515GpuUsbconCmd);
     thread_t thread = nullptr;
     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

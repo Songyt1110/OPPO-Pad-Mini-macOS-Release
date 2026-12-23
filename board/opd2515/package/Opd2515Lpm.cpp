@@ -13,6 +13,7 @@
 #include <kern/thread_call.h>
 #include <stdint.h>
 #include <string.h>
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -187,6 +188,7 @@ extern "C" void opd2515_lpm_init(void) {
     __atomic_store_n(&gLpm.darkLevel, dark <= 3u ? dark : 0u, __ATOMIC_RELEASE);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
+    opd2515_cmd_note(cmdLpm);
 }
 
 extern "C" void opd2515_lpm_set_sleeping(int sleeping) {

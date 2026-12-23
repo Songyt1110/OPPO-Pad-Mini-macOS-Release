@@ -30,6 +30,7 @@ extern "C" {
 #include "Opd2515WifiDiagProto.h"
 #include "qcom/ShengGpr.h"
 #include "qcom/ShengAudioReach.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
@@ -3380,6 +3381,7 @@ extern "C" void opd2515_stage6_init(void) {
     gQmiLock = IOSimpleLockAlloc();
     gWifiMissionLock = IOLockAlloc();
     sm8845_usbcon_register_cmd(cmdS6);
+    opd2515_cmd_note(cmdS6);
     sm8845_usbcon_register_cmd(cmdHotDbg);
     opd2515_fastchg_init();
     opd2515_penchg_init();

@@ -37,6 +37,7 @@
 
 extern "C" {
 #include "GeniSpi.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 }
 
 extern "C" {
@@ -2716,6 +2717,7 @@ extern "C" void opd2515_touch_probe(void) {
 
     if (level >= 2) {
         sm8845_usbcon_register_cmd(opd2515TouchUsbconCmd);
+        opd2515_cmd_note(opd2515TouchUsbconCmd);
         thread_t th = nullptr;
         if (kernel_thread_start(touchBringupThread, nullptr, &th) == KERN_SUCCESS) {
             thread_deallocate(th);

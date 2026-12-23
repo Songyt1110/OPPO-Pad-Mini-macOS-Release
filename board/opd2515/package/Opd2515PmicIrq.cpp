@@ -10,6 +10,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -305,6 +306,7 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     gPdcVa = map(kPdc, 0x2000u, true);
     gChnAll = map(kChn, static_cast<uint64_t>(kChnStride) * kApids, true);
     sm8845_usbcon_register_cmd(cmdPirq);
+    opd2515_cmd_note(cmdPirq);
     if (!gPendVa || !gPdcVa || !gChnAll) return;
     arm(gKey);
     arm(gAlarm);

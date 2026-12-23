@@ -24,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -797,6 +798,7 @@ extern "C" void opd2515_buttons_init(void) {
     if (!gScreenLock) gScreenLock = IOLockAlloc();
     if (!gScreenEventLock) gScreenEventLock = IOLockAlloc();
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
+    opd2515_cmd_note(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(btnAutoInitThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

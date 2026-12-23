@@ -48,6 +48,7 @@ extern "C" {
 #include "Opd2515Dp.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515WifiDiagProto.h"
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -4633,6 +4634,7 @@ extern "C" void opd2515_rproc_init(void) {
     gCmdApiLock = IOLockAlloc();
     if (!gClientLock || !gRpmhLock || !gCmdLock || !gCmdApiLock) return;
     sm8845_usbcon_register_cmd(cmdRproc);
+    opd2515_cmd_note(cmdRproc);
     opd2515_battery_init();
     opd2515_stage6_init();
     opd2515_bt_init();

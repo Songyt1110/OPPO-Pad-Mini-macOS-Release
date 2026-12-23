@@ -170,6 +170,7 @@ static struct sysctl_oid       gOidSleepStatus = {};
 static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidSleepDepth = {};
 static struct sysctl_oid       gOidScreenWait = {};
+static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
@@ -919,6 +920,23 @@ static int sysctlSleepWakeAfter(struct sysctl_oid *, void *, int, struct sysctl_
 
 // Old value: the screen's state (bit 0 off, above it a count of changes). With a new value {state seen last, milliseconds} it first waits for
 // another state, so that a daemon learns of the power key without polling.
+// kern.opd2515.cmd: a console line without the USB cable (root only, for tests on battery). The answer goes to the console log, kern.opd2515.klog.
+static int (*volatile gCmdFns[16])(const char *);
+static volatile uint32_t gCmdFnCount;
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line)) {
+    const uint32_t i = __atomic_fetch_add(&gCmdFnCount, 1u, __ATOMIC_ACQ_REL);
+    if (i < 16u) gCmdFns[i] = fn;
+}
+static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char line[96] = {};
+    if (req->newptr == USER_ADDR_NULL) return SYSCTL_OUT(req, line, 1u);
+    if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
+    const int err = SYSCTL_IN(req, line, req->newlen);
+    if (err != 0) return err;
+    for (uint32_t i = 0; i < 16u; ++i) if (gCmdFns[i] && gCmdFns[i](line) != 0) return 0;
+    return ENOENT;
+}
+
 static int sysctlScreenWait(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint32_t ask[2] = {~0u, 1u}, now = 0u;
     if (req->newptr != USER_ADDR_NULL) {
@@ -1073,6 +1091,7 @@ static void registerSysctls() {
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "OPD2515 platform sleep counters and last wake reason");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep, for tests: 0 off, 1 hypervisor, 2 SoC");
     regChild(&gOidScreenWait, "screen_wait", kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
+    regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: run one console line (tests on battery)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");

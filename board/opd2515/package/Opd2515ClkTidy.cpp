@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -77,6 +78,7 @@ extern "C" void opd2515_clk_tidy_init(void) {
     gVotes = map(kGccVotes, 0x1000u);
     gPcie = map(kGccPcie, 0x2000u);
     sm8845_usbcon_register_cmd(cmdTidy);
+    opd2515_cmd_note(cmdTidy);
     uint32_t off = 0u;
     if (PE_parse_boot_argn("opd-pcie-off", &off, sizeof(off)) && off == 1u) pcieOff();
 }
