@@ -63,6 +63,9 @@ void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
 int opd2515_usb_console_sleep(int rest);
 int opd2515_gpu_sleep_vote(void);
+int opd2515_gpu_park(int on, uint32_t ms);
+void opd2515_gpu_park_line(char *out, uint32_t size);
+void opd2515_gpu_park_slow(uint32_t on);
 void opd2515_crash_plan(uint32_t out[3]);
 int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count);
 int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
@@ -453,6 +456,8 @@ volatile uint32_t gDown;          // the parts are put to rest
 thread_call_t gLateCall;
 constexpr uint32_t kLateMs = 20000u;
 
+uint32_t gGpuPark;   // slp gpu, boot-arg opd-sleep-gpu: the GPU is switched off for a deep sleep
+int gParkRc = 1;
 void goDown(void) {
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
@@ -467,6 +472,7 @@ void goDown(void) {
     opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
     gAudioRc = opd2515_audio_sleep(1);
     IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
+    gParkRc = gGpuPark && gDepth >= 3u ? opd2515_gpu_park(1, 600u) : 1;
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
     if (gLateCall) {
         uint64_t when = 0;
@@ -482,6 +488,7 @@ void comeUp(const char *how) {
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
     gUsbRc[1] = opd2515_usb_console_sleep(0);
+    (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     const bool person = reason == kReasonSource && gPollSays != OpdPmicAlarm;
@@ -584,12 +591,9 @@ void showModes() {
 }
 
 void showBlockers() {   // sys-pm-violators: one line per second, a count per processor that kept the SoC up in it
-    static const char *const kAo[16] = {"APPS", "WPSS", "AUDIO", "AOP", "DEBUG", "GPU", "DISPLAY", "COMPUTE", "TME", "MODEM", "WLAN-RF", "WLAN-BB",
-        "CAM", "PCIE", "MM", "SOCCP"};
     if (!gVxVa) { sm8845_usbcon_printf("[slp] no violator window\r\n"); return; }
     const uint32_t h = rd32(gVxVa, 0u), f = rd32(gVxVa, 4u), type = h & 0xffu, lines = (h >> 8) & 0xffu;
-    const char *const *names = type == 0xaau ? kAo : kDrvNames;
-    const uint32_t n = type == 0xaau ? 16u : 28u;
+    const uint32_t n = 28u;   // both kinds list the 27 requesters (firmware table 0x212ea0; Linux names the deepest state's columns wrongly); TZ, L3 and HYP always count there
     sm8845_usbcon_printf("[slp] blockers: header=0x%08x flags=0x%08x lines=%u\r\n", h, f, lines);
     if ((type != 0xaau && type != 0xccu && type != 0xddu) || lines == 0u) return;
     uint32_t at = 8u;
@@ -600,7 +604,7 @@ void showBlockers() {   // sys-pm-violators: one line per second, a count per pr
         size_t used = static_cast<size_t>(snprintf(line, sizeof(line), "%x:", ts));
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t v = (rd32(gVxVa, at + 4u + (j & ~3u)) >> (8u * (j & 3u))) & 0xffu;
-            if (v != 0u && used + 16u < sizeof(line)) used += static_cast<size_t>(snprintf(line + used, sizeof(line) - used, " %s=%u", names[j], v));
+            if (v != 0u && used + 16u < sizeof(line)) used += static_cast<size_t>(snprintf(line + used, sizeof(line) - used, " %s=%u", kDrvNames[j], v));
         }
         sm8845_usbcon_printf("[slp] %s\r\n", line);
         at += 4u + n;
@@ -691,9 +695,11 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         sm8845_usbcon_printf("\r\n[slp] %s\r\n", s);
         showModes();
     } else if (strcmp(what, "mon") == 0) {
-        const char *m = strcmp(a, "cxpc") == 0 ? "{class: lpm_mon, type: cxpc, dur: 1000, flush: 5, ts_adj: 1}" :
-                        strcmp(a, "aoss") == 0 ? "{class: lpm_mon, type: rbsc, dur: 1000, flush: 5, ts_adj: 1}" :
-                                                 "{class: lpm_mon, type: cxpc, dur: 1000, flush: 1, log_once: 1}";
+        static char m[80];   // slp mon <cxpc|aoss|off> [seconds per line, 1..60]; the deepest state's monitor writes one line only
+        const uint32_t per = b[0] ? static_cast<uint32_t>(strtoul(b, nullptr, 0)) : 5u;
+        const bool on = strcmp(a, "cxpc") == 0 || strcmp(a, "aoss") == 0;
+        snprintf(m, sizeof(m), on ? "{class: lpm_mon, type: %s, dur: 1000, flush: %u, ts_adj: 1}" : "{class: lpm_mon, type: cxpc, dur: 1000, flush: 1, log_once: 1}",
+                 strcmp(a, "aoss") == 0 ? "rbsc" : "cxpc", per >= 1u && per <= 60u ? per : 5u);
         sm8845_usbcon_printf("\r\n[slp] mon %s rc=%d\r\n", a, opd2515_qmp_send(m));
     } else if (strcmp(what, "wdt") == 0) {   // both watchdogs as they are now, nothing changed
         uint64_t r1 = 0, r2 = 0;
@@ -753,6 +759,16 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
             if (!have && opd2515_rpmh_sleep_vote_add(name, 0u, 0x40000000u, 0x60004001u) >= 0) ++added;
         }
         sm8845_usbcon_printf("\r\n[slp] vote sweep: %u added\r\n", added);
+    } else if (strcmp(what, "gpu") == 0) {   // slp gpu [0|1|off|on|slow]: 0/1 = with each deep sleep; off/on = now, by hand; slow = off, 4 s per step
+        int rc = 0;
+        opd2515_gpu_park_slow(strcmp(a, "slow") == 0);
+        if (strcmp(a, "slow") == 0) rc = opd2515_gpu_park(1, 90000u);
+        else if (strcmp(a, "off") == 0) rc = opd2515_gpu_park(1, 1000u);
+        else if (strcmp(a, "on") == 0) rc = opd2515_gpu_park(0, 0u);
+        else if (a[0]) gGpuPark = strtoul(a, nullptr, 0) & 1u;
+        static char line[180];
+        opd2515_gpu_park_line(line, sizeof(line));
+        sm8845_usbcon_printf("\r\n[slp] gpu: with sleep=%u last=%d now=%d %s\r\n", gGpuPark, gParkRc, rc, line);
     } else if (strcmp(what, "peek") == 0) {   // slp peek <physical address> [words]; a protected address restarts the tablet
         const uint64_t phys = strtoul(a, nullptr, 0) & ~3ULL;
         const uint32_t n = b[0] ? static_cast<uint32_t>(strtoul(b, nullptr, 0)) : 4u;
@@ -833,6 +849,8 @@ extern "C" void opd2515_sleep_init(void) {
         }
         uint32_t gicr = 0u;
         if (PE_parse_boot_argn("opd-sleep-gicr", &gicr, sizeof(gicr))) gGicrMode = gicr & 3u;
+        uint32_t park = 0u;
+        if (PE_parse_boot_argn("opd-sleep-gpu", &park, sizeof(park))) gGpuPark = park & 1u;
         if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
         if (gCmdCall) { sm8845_usbcon_register_cmd(cmdSlp); opd2515_cmd_note(cmdSlp); }
@@ -878,4 +896,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
              gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n);
+}
+
+extern "C" uint32_t opd2515_adsp_slept_ms(void) {   // the audio processor's own count
+    uint32_t w[8] = {};
+    if (opd2515_smem_peek(kSubs[1].host, kSubs[1].item, w, 8u) <= 0) return 0u;
+    return static_cast<uint32_t>(ticksMs(w[6] | (static_cast<uint64_t>(w[7]) << 32)));
 }
