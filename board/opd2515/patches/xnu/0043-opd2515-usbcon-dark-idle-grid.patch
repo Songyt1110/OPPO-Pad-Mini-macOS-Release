@@ -1,0 +1,58 @@
+Poll the USB console on the shared dark-idle grid while the display is off.
+
+usbcon_thread() polls every 4 ms even with no cable attached, which alone keeps
+both CPU clusters out of CL5 (minimum residency 9.144 ms). The board drivers set
+the grid 3 s after the display goes off and clear it on wake. Any USB event or
+console traffic returns to fast polling for 2 s.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+index 3bd590c..0ad0fbb 100644
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2112,9 +2112,33 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+     0, 0, sysctl_opd2515_usbcon_reconnect, "I",
+     "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
+ 
++/*
++ * Display-off pacing: the board drivers pass the wakeup grid (0 = display on). While it is set and
++ * the link has been quiet for 2 s, poll on that absolute-time grid instead of every 4 ms, so this
++ * thread wakes together with the board pollers and the CPU clusters can reach CL5.
++ */
++static uint32_t usbcon_dark_grid_ms;
++
++void sm8845_usbcon_set_dark(uint32_t grid_ms);
++void
++sm8845_usbcon_set_dark(uint32_t grid_ms)
++{
++	os_atomic_store(&usbcon_dark_grid_ms, grid_ms > 250u ? 250u : grid_ms, release);
++}
++
++static uint32_t
++usbcon_dark_delay_ms(uint32_t grid)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint32_t d = grid - (uint32_t)((ns / NSEC_PER_MSEC) % grid);
++	return d < 2u ? d + grid : d;
++}
++
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
++	uint64_t last_io_us = 0;
+ 	uint64_t uncfg_since = 0;
+ 	uint64_t susp_since = 0;
+ 	uint64_t last_reconn_us = 0;
+@@ -2226,6 +2250,12 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 				}
+ 			}
+ 		}
++		uint32_t grid = os_atomic_load(&usbcon_dark_grid_ms, acquire);
++		if (n || moved) {
++			last_io_us = now_us();
++		} else if (ms == 4u && grid != 0 && now_us() - last_io_us >= 2000000ULL) {
++			ms = usbcon_dark_delay_ms(grid);
++		}
+ 		delay_for_interval(ms, NSEC_PER_MSEC);
+ 	}
+ 	thread_terminate(current_thread());

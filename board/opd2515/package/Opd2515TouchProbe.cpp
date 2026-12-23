@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "Opd2515TouchProto.h"
+#include "Opd2515TouchIdle.h"
 #include "Opd2515TouchHbp.h"
 #include "Opd2515StylusProto.h"
 
@@ -697,6 +698,8 @@ static volatile uint32_t gPalmRejects      = 0u;
 static volatile uint32_t gEdgeMarginPx     = 56u; // logical L/R bezel guard band (~4.0 mm; corners exempt; 0=off)
 static volatile uint32_t gRecordFramesLeft = 0u;  // `touch record [N]` live HBP frame dumper
 static volatile uint32_t gTargetPeriodUs   = 8333u; // 120.0 Hz OLED-locked cadence (hot-tunable via `touch hz`)
+static volatile uint32_t gIdleHz           = 0u;    // `touch idle <hz>`: slower cadence while untouched, default OFF
+static volatile uint32_t gIdlePaced        = 0u;    // 1 while the slower cadence is in effect
 
 static GoodixSession *gSession = nullptr;
 
@@ -1219,6 +1222,15 @@ static int opd2515TouchUsbconCmd(const char *line) {
             gTargetPeriodUs = 1000000u / static_cast<uint32_t>(val);
         }
         sm8845_usbcon_printf("\r\n[touch] target_us=%u (~%u Hz)\r\n", gTargetPeriodUs, gTargetPeriodUs ? (1000000u / gTargetPeriodUs) : 0u);
+        return 1;
+    }
+    if (strncmp(arg, "idle", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ' || arg[4] == '\t')) {
+        if (strcmp(skipSpaces(arg + 4), "off") == 0) {
+            gIdleHz = 0u;
+        } else if (parseIntArg(arg + 4, &val) && val >= 0 && opd2515_touch::idlePaceHzValid(static_cast<uint32_t>(val))) {
+            gIdleHz = static_cast<uint32_t>(val);
+        }
+        sm8845_usbcon_printf("\r\n[touch] idle_hz=%u (0=off) paced=%u\r\n", gIdleHz, gIdlePaced);
         return 1;
     }
     if (strncmp(arg, "spi_sleep", 9) == 0 && (arg[9] == '\0' || arg[9] == ' ' || arg[9] == '\t')) {
@@ -2113,6 +2125,7 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    uint64_t lastActiveAbs = mach_absolute_time();
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
             IOSleep(200);
@@ -2566,6 +2579,10 @@ void touchBringupThread(void *, wait_result_t) {
         gPalmRejects = s->hbp.stats.palmRejects + s->hbp.stats.palmSatRejects;
         const uint32_t valid = s->hbpOut.count;
         const uint32_t cancelMask = s->hbpOut.cancelMask;
+        if (gStylusFilter.active ||
+            opd2515_touch::idlePaceActive(valid, prevCount, cancelMask, maxPos, maxNeg, thresh)) {
+            lastActiveAbs = captureAbs;
+        }
 
         if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
             gTouchEvents = gTouchEvents + 1;
@@ -2621,7 +2638,11 @@ void touchBringupThread(void *, wait_result_t) {
         }
         // Wake up ~2 ms before the next 120 Hz (8333 us) frame boundary anchored to spiT0 so
         // the 20 us short-header poll catches the very moment GT9966 raises 0x80!
-        uint32_t tgt = gTargetPeriodUs;
+        uint64_t quietNs = 0ULL;
+        if (captureAbs > lastActiveAbs) absolutetime_to_nanoseconds(captureAbs - lastActiveAbs, &quietNs);
+        const uint32_t baseUs = gTargetPeriodUs;
+        uint32_t tgt = opd2515_touch::idlePacePeriodUs(baseUs, gIdleHz, quietNs / 1000000ULL);
+        gIdlePaced = (tgt != baseUs) ? 1u : 0u;
         uint32_t sleepUs = (tgt > 2000u) ? (tgt - 2000u) : 0u;
         if (sleepUs > 0u) {
             uint64_t stepAbs = 0ULL;

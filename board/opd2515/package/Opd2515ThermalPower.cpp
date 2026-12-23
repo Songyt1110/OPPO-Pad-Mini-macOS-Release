@@ -64,12 +64,14 @@ void opd2515_spmi_dump_thermal_ntc_live(void);
 int  opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC, int32_t *outOledDeciC, uint8_t *outValidMask);
 void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
+int  sm8845_ufs_set_auto_h8(uint32_t idle_us);
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
+void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 void opd2515_dpu_set_panel_sleep(int sleep);
 void opd2515_touch_set_sleep(int sleep);
 void opd2515_sensors_set_sleep(int sleeping);
@@ -1078,6 +1080,12 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    {
+        const uint64_t lastInputAbs = touchAbs > hidAbs ? touchAbs : hidAbs;
+        const uint64_t agoMs = lastInputAbs != 0ULL ? absDeltaMs(nowAbs, lastInputAbs) : ~0ULL;
+        opd2515_dpu_idle_tick(static_cast<uint32_t>(absDeltaMs(nowAbs, 0ULL)),
+                              agoMs > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(agoMs), off ? 1 : 0);
+    }
 
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
@@ -1155,11 +1163,13 @@ static void govThreadMain(void *, wait_result_t) {
             IOSleep(250u);
         } else {
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
+            const uint32_t darkMs = opd2515_dark_idle_delay_ms(2u);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, darkMs != 0u ? darkMs : 12u, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
         if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
+        opd2515_dark_idle_tick();
         govTickOnce();
     }
     notifyIopmThermal(0u);
@@ -1933,6 +1943,13 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "batt prop70") == 0)        { opd2515_battery_probe_out_susp_ro(); return 1; }
     if (strcmp(line, "ufs diag") == 0 || strcmp(line, "ufs status") == 0) {
         sm8845_ufs_dump_diag();
+        return 1;
+    }
+    if (strncmp(line, "ufs h8 ", 7) == 0) {
+        const char *p = line + 7;
+        const uint32_t us = (*p >= '0' && *p <= '9') ? parseU32(p) : 0u;
+        const int rc = sm8845_ufs_set_auto_h8(us);
+        sm8845_usbcon_printf("\r\n[ufs] auto-hibernate idle timer %u us: %s (%d)\r\n", us, rc == 0 ? "set" : "refused", rc);
         return 1;
     }
     if (strcmp(line, "ufs bench") == 0) {

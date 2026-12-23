@@ -46,6 +46,7 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -672,6 +673,7 @@ bool gHfiQuiet = false;
 volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 int gGpuDcvsEvt = 0;
+uint32_t gGpuTickRelaxed = 0; // 1 = the housekeeping thread is in a long dark-idle wait
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
@@ -4112,9 +4114,13 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
                         else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
 
-                        const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
+                        uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
+                        // Settled at the lowest step with the bus vote dropped: nothing left to regulate.
+                        const uint32_t darkMs = (waitMs == 16u && gDcvs.idleMs >= 200ULL) ? opd2515_dark_idle_delay_ms(4u) : 0u;
+                        if (darkMs != 0u) waitMs = darkMs;
+                        __atomic_store_n(&gGpuTickRelaxed, darkMs != 0u ? 1u : 0u, __ATOMIC_RELEASE);
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
@@ -4588,6 +4594,9 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
+    if (__atomic_exchange_n(&gGpuTickRelaxed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    }
     // Only wake DCVS immediately if legacy sub-OPP-5 wakeup mode is explicitly requested.
     if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&

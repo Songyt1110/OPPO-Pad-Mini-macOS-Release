@@ -396,6 +396,7 @@ nld_patches = [
         'extern void opd2515_fb_notify_blank_suppressed(void);\n'
         'extern int opd2515_buttons_is_screen_off(void);\n'
         'extern int opd2515_buttons_is_sleep_paced(void);\n'
+        'extern uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);\n'
         'extern bool opd2515_gpu_agx_up(void);\n'
         'extern bool opd2515_dpu_direct_start(void);\n'
         'extern bool opd2515_dpu_flip(uint32_t iova, uint32_t stride);\n'
@@ -521,7 +522,16 @@ nld_patches = [
     ),
     (
         '        native_legacy_vsync_observed(1,vsyncHz);',
-        '        if(!dpout)native_legacy_vsync_observed(1,vsyncHz);',
+        '''        if(!dpout)native_legacy_vsync_observed(1,vsyncHz);
+        // Panel asleep and dark idle on: nobody sees the frames, so tick on the shared wakeup
+        // grid (8 Hz) instead of at the panel rate. The next tick after wake is at full rate again.
+        const uint32_t darkMs=dpout?0u:opd2515_dark_idle_delay_ms(4u);
+        if(darkMs) {
+            uint64_t darkAbs=0;nanoseconds_to_absolutetime(darkMs*1000000ull,&darkAbs);
+            vsyncNext=now+darkAbs;vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+            return;
+        }''',
     ),
     (
         '        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);',
@@ -2097,6 +2107,10 @@ ETH_OUT.mkdir(parents=True, exist_ok=True)
 eth_abi = json.loads(ETH_ABI_PATH.read_text())
 require(eth_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Ethernet fixture of the same collection')
 macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+# Kernel.framework/Headers of the macOS SDK carries TargetConditionals.h; the Linux fakeroot keeps its stand-in in usr/include only.
+_kfw_headers = Path(macsdk) / 'System/Library/Frameworks/Kernel.framework/Headers'
+if sys.platform == 'linux' and _kfw_headers.is_dir() and not (_kfw_headers / 'TargetConditionals.h').exists():
+    shutil.copyfile(Path(sdk) / 'usr/include/TargetConditionals.h', _kfw_headers / 'TargetConditionals.h')
 ionet_candidates = [
     ROOT / '.cache/IONetworkingFamily-188',
     ROOT.parents[4] / '.cache/IONetworkingFamily-188' if len(ROOT.parents) > 4 else ROOT / '.cache/IONetworkingFamily-188',
@@ -2491,6 +2505,10 @@ iohid_inc = HID_OUT / 'include/IOKit'
 iohid_inc.mkdir(parents=True, exist_ok=True)
 if not (iohid_inc / 'hid').exists():
     (iohid_inc / 'hid').symlink_to(iohid_dir.resolve())
+# IOKit/hidsystem comes from the macOS SDK; without one (Linux) use the same feed's copy.
+_hidsystem = iohid_dir.parent / 'IOHIDSystem/IOKit/hidsystem'
+if sys.platform == 'linux' and _hidsystem.is_dir() and not (iohid_inc / 'hidsystem').exists():
+    (iohid_inc / 'hidsystem').symlink_to(_hidsystem.resolve())
 
 touch_hid_src = KITS / 'Opd2515TouchHid.cpp'
 compile_cpp(touch_hid_src, HID_OUT / 'Opd2515TouchHid.o',
@@ -2848,6 +2866,15 @@ ram_block_patches = [
      '  }\n'
      '  pagePool.release();\n'
      '  if(false){'),
+    # One out-of-line body per disk kind: upstream clang inlines both into directReadWrite (544 B frame, limit 512 B).
+    (
+        '  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)\n'
+        '                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n',
+        '  auto runDisk = [&](auto &disk) __attribute__((noinline)) -> uint64_t {\n'
+        '    return directDiskIO(disk, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n'
+        '  };\n'
+        '  *actual = isBig ? runDisk(big) : runDisk(sparse);\n',
+    ),
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:

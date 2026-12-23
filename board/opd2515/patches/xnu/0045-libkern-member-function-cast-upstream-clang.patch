@@ -1,0 +1,103 @@
+Make OSMemberFunctionCast() load the object's own function with upstream clang.
+
+On arm64e a pointer to a virtual member function is the address of a thunk shared by all
+objects. Apple's clang has __builtin_load_member_function_pointer for that; without it
+the fallback returned the thunk, so IOWorkLoop::eventSourcePerformsWork() found that no event
+source overrides checkForWork() and parked them all on the passive chain. The power management
+queues never ran: every IOService stayed in power state 0 and IOMobileFramebuffer dropped all
+frames. The shutdown walk (notifySystemShutdown) skipped every driver for the same reason.
+Compilers that have the builtin are not affected.
+
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -280,6 +280,67 @@
+ #endif
+ }
+ 
++/*
++ * With member function pointer type discrimination a pointer to a virtual
++ * function is the address of a thunk that calls through the object's vtable,
++ * the same thunk for every object. Callers of OSMemberFunctionCast() want the
++ * function of this object (IOWorkLoop compares the two to tell whether an event
++ * source overrides checkForWork()), which Apple's compiler provides with
++ * __builtin_load_member_function_pointer. Without it, read the vtable offset
++ * and the discriminator from the thunk and load the entry here. Anything that
++ * is not exactly such a thunk is returned as it is.
++ */
++OSMetaClassBase::_ptf_t
++OSMetaClassBase::_ptmf2ptf_virtual(const OSMetaClassBase *self,
++    void (OSMetaClassBase::*func)(void))
++{
++	_ptf_t pfn = _ptmf2ptf(self, func);
++
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++	__has_builtin(__builtin_get_vtable_pointer)
++	if (!self || !pfn) {
++		return pfn;
++	}
++
++	const uint32_t *insn = (const uint32_t *)
++	    ptrauth_strip((const void *)pfn, ptrauth_key_function_pointer);
++
++	if (insn[0] != 0xf9400010 ||                    // ldr   x16, [x0]
++	    insn[1] != 0xaa0003f1 ||                    // mov   x17, x0
++	    (insn[2] & 0xffe0001f) != 0xf2e00011 ||     // movk  x17, #vtable, lsl #48
++	    insn[3] != 0xdac11a30 ||                    // autda x16, x17
++	    insn[4] != 0xaa1003f1 ||                    // mov   x17, x16
++	    insn[5] != 0xdac147f1 ||                    // xpacd x17
++	    insn[6] != 0xeb11021f ||                    // cmp   x16, x17
++	    insn[7] != 0x54000040 ||                    // b.eq  +8
++	    (insn[8] & 0xffe0001f) != 0xd4200000 ||     // brk
++	    (insn[9] & 0xffc003e0) != 0x91000200 ||     // add   xA, x16, #offset
++	    (insn[10] & 0xffc003e0) != 0xf9400200) {    // ldr   xT, [x16, #offset]
++		return pfn;
++	}
++
++	const uint32_t entry_reg = insn[9] & 0x1f;
++	const uint32_t func_reg = insn[10] & 0x1f;
++	const uintptr_t offset = ((insn[10] >> 10) & 0xfff) * sizeof(_ptf_t);
++
++	if (((insn[9] >> 10) & 0xfff) != offset ||
++	    insn[11] != (0xaa0003f0 | (entry_reg << 16)) || // mov  x16, xA
++	    (insn[12] & 0xffe0001f) != 0xf2e00010 ||        // movk x16, #disc, lsl #48
++	    insn[13] != (0xd71f0810 | (func_reg << 5))) {   // braa xT, x16
++		return pfn;
++	}
++
++	const uintptr_t disc = (insn[12] >> 5) & 0xffff;
++	_ptf_t *entry = (_ptf_t *)
++	    ((uintptr_t)__builtin_get_vtable_pointer(self) + offset);
++
++	pfn = ptrauth_auth_and_resign(*entry, ptrauth_key_function_pointer,
++	    ptrauth_blend_discriminator(entry, disc), ptrauth_key_function_pointer,
++	    ptrauth_function_pointer_type_discriminator(_ptf_t));
++#endif
++	return pfn;
++}
++
+ #endif /* defined(__arm__) || defined(__arm64__) */
+ /*********************************************************************
+ * These used to be inline in the header but gcc didn't believe us
+diff --git a/libkern/libkern/c++/OSMetaClass.h b/libkern/libkern/c++/OSMetaClass.h
+--- a/libkern/libkern/c++/OSMetaClass.h
++++ b/libkern/libkern/c++/OSMetaClass.h
+@@ -468,6 +468,7 @@
+ #if defined(__arm__) || defined(__arm64__)
+ 
+ 	static _ptf_t _ptmf2ptf(const OSMetaClassBase * self, void (OSMetaClassBase::*func)(void));
++	static _ptf_t _ptmf2ptf_virtual(const OSMetaClassBase * self, void (OSMetaClassBase::*func)(void));
+ 
+ #elif defined(__i386__) || defined(__x86_64__)
+ 
+@@ -543,6 +544,10 @@
+      ((cptrtype) __builtin_load_member_function_pointer(*self, func) ? : \
+       (cptrtype) OSMetaClassBase::                                       \
+ 	  _ptmf2ptf(self, (void (OSMetaClassBase::*)(void)) func))
++#elif __has_feature(ptrauth_member_function_pointer_type_discrimination)
++#define OSMemberFunctionCast(cptrtype, self, func)                       \
++     ((cptrtype) OSMetaClassBase::                                       \
++	  _ptmf2ptf_virtual(self, (void (OSMetaClassBase::*)(void)) func))
+ #else
+ #define OSMemberFunctionCast(cptrtype, self, func)         \
+     (cptrtype) OSMetaClassBase::                           \

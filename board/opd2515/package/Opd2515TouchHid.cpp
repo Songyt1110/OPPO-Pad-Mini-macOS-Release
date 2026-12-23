@@ -46,6 +46,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" {
+uint32_t opd2515_dpu_get_fps(void);
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 extern void opd2515_gov_wake_on_input(uint64_t nowAbs);
 volatile uint64_t opd2515_ui_touch_abs      = 0;
@@ -2040,7 +2041,11 @@ static void execOnePtrAction(const PtrAction &a) {
     } else if (a.op == kPtrDrag) {
         opName = "drag";
         const uint32_t dur = (a.durMs < 16u) ? 200u : (a.durMs > 5000u ? 5000u : a.durMs);
-        const uint32_t steps = (dur / 8u > 1u) ? (dur / 8u) : 2u; // ~120 Hz interpolation
+        // One point per panel refresh, on absolute deadlines: with IOSleep(8) the real spacing was ~9.3 ms, so the
+        // frame statistics of a synthetic drag showed the injector's own beat against the panel as late frames.
+        uint32_t hz = opd2515_dpu_get_fps();
+        if (hz < 60u || hz > 240u) hz = 120u;
+        const uint32_t steps = (dur * hz / 1000u > 1u) ? (dur * hz / 1000u) : 2u;
         int32_t xs[1] = { a.x1 }, ys[1] = { a.y1 }, ids[1] = { 0 };
         if (m && (mode & 2u)) {
             m->sendMouseReport(0u, a.x1, a.y1, 0);
@@ -2048,8 +2053,11 @@ static void execOnePtrAction(const PtrAction &a) {
             m->sendMouseReport(1u, a.x1, a.y1, 0);
         }
         if (t && (mode & 1u)) t->sendTouchFrame(1, xs, ys, ids);
+        const uint64_t startAbs = mach_absolute_time();
         for (uint32_t s = 1u; s <= steps; ++s) {
-            IOSleep(8);
+            uint64_t offAbs = 0ULL;
+            nanoseconds_to_absolutetime(static_cast<uint64_t>(s) * 1000000000ULL / hz, &offAbs);
+            clock_delay_until(startAbs + offAbs);
             xs[0] = a.x1 + static_cast<int32_t>((static_cast<int64_t>(a.x2 - a.x1) * s) / steps);
             ys[0] = a.y1 + static_cast<int32_t>((static_cast<int64_t>(a.y2 - a.y1) * s) / steps);
             if (t && (mode & 1u)) t->sendTouchFrame(1, xs, ys, ids);

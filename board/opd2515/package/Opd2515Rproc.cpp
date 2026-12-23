@@ -3444,9 +3444,14 @@ void rprocThread(void *, wait_result_t) {
         for (unsigned i = 0; i < gClientCount; ++i) pending |= (gClients[i].count != 0);
         const bool dpFast = (__atomic_load_n(&gDpAud.state, __ATOMIC_ACQUIRE) == 2u) ||
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
+        // With the play queue full the next thing to do is announced by the DSP (interrupt), so 5 ms
+        // polling is only needed while something could not be queued.
+        const bool audRun = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+        const uint32_t audMs = (gAud.playStarted && gAud.inFlight >= kAudioInFlight) ? 20u : 5u;
         uint32_t waitMs = hasQueuedCmd ? 0u
-                        : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
-                        : (pending ? 200u : 5000u));
+                        : (dpFast ? 5u
+                        : (audRun ? audMs
+                        : (pending ? 200u : 5000u)));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);

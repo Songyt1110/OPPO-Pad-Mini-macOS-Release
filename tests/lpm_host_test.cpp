@@ -71,9 +71,42 @@ static void testDdrFloorsAnd4cc() {
     CHECK(qtimerTicksToMs(19200000ULL) == 1000ULL);
 }
 
+static void testDarkGrid() {
+    // Pollers started at different times and with different multiples meet on the same grid.
+    for (uint64_t t = 12345u; t < 12345u + 600u; ++t) {
+        for (uint32_t mult = 1u; mult <= 2u; ++mult) {
+            const uint32_t d = darkGridDelayMs(t, mult);
+            CHECK(d >= kDarkMinDelayMs && d <= kDarkGridMs * mult + 1u);
+            CHECK((t + d) % (kDarkGridMs * mult) == 0u);
+        }
+    }
+    CHECK(darkGridDelayMs(59u, 1u) == 31u); // 1 ms before the grid: take the next point, never spin
+    CHECK(darkGridDelayMs(60u, 0u) == 30u);
+    // Every gap must leave room for the CL5 minimum residency.
+    CHECK(kDarkGridMs * 1000u > 3u * kResCl5Us);
+}
+
+static void testDarkMode() {
+    DarkModeState st = {};
+    CHECK(darkModeStep(st, false, 1u, 2u) == -1);
+    CHECK(darkModeStep(st, true, 1u, 2u) == 2);   // enter: C4 -> CL5
+    CHECK(darkModeStep(st, true, 2u, 2u) == -1);  // steady
+    CHECK(darkModeStep(st, false, 2u, 2u) == 1);  // wake: back to C4
+    CHECK(darkModeStep(st, true, 1u, 3u) == 3);
+    CHECK(darkModeStep(st, false, 2u, 3u) == 1);  // kernel stepped SS3 down to CL5
+    CHECK(darkModeStep(st, true, 1u, 3u) == 3);
+    CHECK(darkModeStep(st, false, 0u, 3u) == -1); // USB host took WFI meanwhile: do not touch
+    CHECK(darkModeStep(st, true, 0u, 2u) == -1);  // WFI held by USB host: never raised
+    CHECK(darkModeStep(st, false, 0u, 2u) == -1);
+    CHECK(darkModeStep(st, true, 1u, 1u) == -1);  // grid only
+    CHECK(darkModeStep(st, false, 1u, 0u) == -1);
+}
+
 int main() {
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
-    std::printf("lpm_host_test: ALL PASS (2/2 suites)\n");
+    testDarkGrid();
+    testDarkMode();
+    std::printf("lpm_host_test: ALL PASS (4/4 suites)\n");
     return 0;
 }

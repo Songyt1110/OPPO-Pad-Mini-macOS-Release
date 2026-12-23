@@ -18,6 +18,9 @@ extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 uint32_t opd2515_psci_idle_get_mode(void);
+int  opd2515_psci_idle_set_mode(uint32_t mode);
+int  opd2515_buttons_is_sleep_paced(void);
+void sm8845_usbcon_set_dark(uint32_t grid_ms);
 void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
                                  uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
                                  uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
@@ -38,6 +41,9 @@ struct LpmState {
     thread_call_t     workCall;
     volatile uint32_t pending;
     volatile uint32_t sleeping;
+    volatile uint32_t darkLevel;
+    volatile uint32_t darkEnters;
+    DarkModeState     darkMode; // governor thread only
 };
 
 static LpmState gLpm = {};
@@ -147,12 +153,25 @@ int cmdLpm(const char *line) {
     const char *arg = line + 3;
     if (*arg != '\0' && *arg != ' ') return 0;
     while (*arg == ' ') ++arg;
+    if (strncmp(arg, "dark", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
+        static const char *const kLevels[4] = { "off", "grid", "cl5", "ss3" };
+        const char *v = arg + 4;
+        while (*v == ' ') ++v;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (strcmp(v, kLevels[i]) == 0) __atomic_store_n(&gLpm.darkLevel, i, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[lpm] dark=%s enters=%u now=%u (off|grid|cl5|ss3)\r\n",
+                             kLevels[__atomic_load_n(&gLpm.darkLevel, __ATOMIC_ACQUIRE) & 3u],
+                             __atomic_load_n(&gLpm.darkEnters, __ATOMIC_RELAXED),
+                             opd2515_dark_idle_delay_ms(1u) != 0u ? 1u : 0u);
+        return 1;
+    }
     if (*arg == '\0' || strcmp(arg, "idle") == 0) queueCmd(kCmdIdle);
     else if (strcmp(arg, "stats") == 0)           queueCmd(kCmdStats);
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
     else if (strcmp(arg, "all") == 0)             queueCmd(kCmdIdle | kCmdStats);
     else {
-        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all>\r\n");
+        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all|dark>\r\n");
     }
     return 1;
 }
@@ -163,6 +182,9 @@ extern "C" void opd2515_lpm_init(void) {
     if (gLpm.inited) return;
     gLpm.inited   = true;
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
+    uint32_t dark = 0u;
+    (void)PE_parse_boot_argn("opd-dark", &dark, sizeof(dark));
+    __atomic_store_n(&gLpm.darkLevel, dark <= 3u ? dark : 0u, __ATOMIC_RELEASE);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
 }
@@ -173,4 +195,23 @@ extern "C" void opd2515_lpm_set_sleeping(int sleeping) {
 
 extern "C" int opd2515_lpm_is_sleeping(void) {
     return __atomic_load_n(&gLpm.sleeping, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult) {
+    if (__atomic_load_n(&gLpm.darkLevel, __ATOMIC_ACQUIRE) == 0u || opd2515_buttons_is_sleep_paced() == 0) return 0u;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return darkGridDelayMs(ns / 1000000ULL, mult);
+}
+
+extern "C" void opd2515_dark_idle_tick(void) {
+    const uint32_t level = __atomic_load_n(&gLpm.darkLevel, __ATOMIC_ACQUIRE);
+    const bool want = level != 0u && opd2515_buttons_is_sleep_paced() != 0;
+    const bool was = gLpm.darkMode.active;
+    const int32_t mode = darkModeStep(gLpm.darkMode, want, opd2515_psci_idle_get_mode(), level);
+    if (want != was) {
+        sm8845_usbcon_set_dark(want ? kDarkGridMs * 2u : 0u);
+        if (want) __atomic_fetch_add(&gLpm.darkEnters, 1u, __ATOMIC_RELAXED);
+    }
+    if (mode >= 0) (void)opd2515_psci_idle_set_mode(static_cast<uint32_t>(mode));
 }

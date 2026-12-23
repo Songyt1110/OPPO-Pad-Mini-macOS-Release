@@ -45,6 +45,7 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" void opd2515_camera_set_screen_off(int off);
 extern "C" void opd2515_dp_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
+extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
 
 namespace {
 
@@ -415,7 +416,9 @@ void buttonPollThread(void *, wait_result_t) {
         } else if (lpmSleep) {
             pollMs = 150u; // B5 LPM sleep benchmark backoff
         } else if (screenOff) {
-            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
+            // Responsive enough to catch short ~50-120ms power taps while screen is off
+            const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
+            pollMs = darkMs != 0u ? darkMs : 30u;
         }
         IOSleep(pollMs);
     }

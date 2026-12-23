@@ -596,6 +596,7 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     gSns->frpcRspCtx = ctx;
     gSns->frpcRspRet = ret;
     __atomic_fetch_add(&gSns->frpcRspSeq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gSns->frpcRspSeq)));
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -893,7 +894,15 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
         }
         if (__atomic_load_n(&gSns->frpcStopReq, __ATOMIC_ACQUIRE)) return INT32_MIN;
         if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
-        IOSleep(keepWaitingOnStop ? 5 : 2);
+        // The receive callback wakes this event; the timeout only covers frpcStopReq. The resident
+        // listener (keepWaitingOnStop) used to poll every 5 ms around the clock.
+        const event_t ev = reinterpret_cast<event_t>(const_cast<uint32_t *>(&gSns->frpcRspSeq));
+        assert_wait_timeout(ev, THREAD_UNINT, keepWaitingOnStop ? 250 : 2, NSEC_PER_MSEC);
+        if (__atomic_load_n(&gSns->frpcRspSeq, __ATOMIC_ACQUIRE) != seq) {
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
     }
 }
 

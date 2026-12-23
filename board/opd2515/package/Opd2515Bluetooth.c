@@ -42,6 +42,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
 extern int  opd2515_lpm_is_sleeping(void);
+extern uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
 extern void IODelay(unsigned int microseconds);
 extern void *IOMallocData(vm_size_t size);
 extern void IOFreeData(void *address, vm_size_t size);
@@ -1821,7 +1822,15 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 else if (rfrHeld) waitMs = 2u;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
                 else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
-                else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) waitMs = 15u;
+                else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) {
+                    const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
+                    waitMs = darkMs != 0u ? darkMs : 15u;
+                } else if (gIbs.on && gIbs.rx == 0u) {
+                    /* Chip asleep, our TX still awake (2 s after the last command): received data starts
+                       with a wake byte and the FIFO has flow control, host TX wakes this thread. */
+                    const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
+                    if (darkMs != 0u) waitMs = darkMs;
+                }
                 if (opd2515_lpm_is_sleeping() && !rfrHeld && !hostTxPaused && !deferHostCmd &&
                     !opd_bt_lerdy_waiting(&gEngine) && !opd_bt_lesec_waiting(&gEngine)) {
                     waitMs = 100u;

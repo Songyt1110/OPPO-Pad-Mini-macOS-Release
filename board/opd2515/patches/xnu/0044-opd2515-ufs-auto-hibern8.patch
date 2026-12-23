@@ -1,0 +1,107 @@
+Let the UFS controller park its idle link (auto-hibernate), as stock Android does.
+
+The driver leaves the UniPro/M-PHY link active all the time. The controller reports
+auto-hibernate support (CAP bit 23), and stock Android on this tablet runs it with a
+5000 us idle timer (sysfs auto_hibern8). `ufs h8 <us|off>` sets the timer, boot-arg
+opd-ufs-h8=<us> does it at boot, `ufs diag` shows the controller's own entry/exit
+counters. Off by default; a request timeout turns it off for the rest of the boot.
+
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 1bd4a2c..d8848a3 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -41,6 +41,7 @@ void sm8845_ufs_irq_handler(void *ctx);
+ void sm8845_ufs_enable_irq(int on);
+ void sm8845_ufs_dump_diag(void);
+ void sm8845_ufs_run_bench(void);
++int sm8845_ufs_set_auto_h8(uint32_t idle_us);
+ uint64_t sm8845_ufs_get_io_ops(void);
+ uint32_t sm8845_ufs_get_inflight(void);
+ void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
+@@ -57,6 +58,7 @@ int sm8845_ufs_esp_sync(void);
+ /* UFSHCI standard register offsets */
+ #define REG_CAP             0x00u
+ #define REG_VER             0x08u
++#define REG_AHIT            0x18u       /* auto-hibernate idle timer: [9:0] value, [12:10] scale (10^n us) */
+ #define REG_IS              0x20u
+ #define REG_IE              0x24u
+ #define REG_HCS             0x30u
+@@ -74,6 +76,9 @@ int sm8845_ufs_esp_sync(void);
+ #define REG_UCMDARG2        0x98u
+ #define REG_UCMDARG3        0x9cu
+ #define REG_MEM_CFG         0x300u
++#define REG_HW_H8_ENTER_CNT 0x2700u     /* Qualcomm: hibernate entries/exits done by the controller itself */
++#define REG_HW_H8_EXIT_CNT  0x270cu
++#define CAP_AUTOH8          (1u << 23)
+ 
+ #define IS_UTRCS            (1u << 0)
+ #define IS_UE               (1u << 2)
+@@ -460,6 +465,46 @@ sm8845_ufs_enable_irq(int on)
+ 	__atomic_store_n(&g_irq_enabled, on ? 1u : 0u, __ATOMIC_RELEASE);
+ 	lck_spin_unlock(&g_q_lock);
+ 	(void)ml_set_interrupts_enabled(intr);
++	uint32_t h8_us = 0u;
++	if (on && PE_parse_boot_argn("opd-ufs-h8", &h8_us, sizeof(h8_us)) && h8_us != 0u) {
++		(void)sm8845_ufs_set_auto_h8(h8_us);
++	}
++}
++
++/*
++ * Auto-hibernate: the controller parks the UniPro link after idle_us without a request and brings it back by itself
++ * on the next doorbell (stock Android on this tablet: 5000 us). 0 turns it off. Off by default.
++ */
++static uint32_t g_ah8_us;
++static uint32_t g_ah8_trips;            /* turned off by a request timeout */
++
++int
++sm8845_ufs_set_auto_h8(uint32_t idle_us)
++{
++	uint32_t value = idle_us, scale = 0u, reg, back;
++	if (!g_hc || (rd32(g_hc + REG_CAP) & CAP_AUTOH8) == 0u) {
++		return -1;      /* the controller has no auto-hibernate */
++	}
++	if (idle_us != 0u && (idle_us < 1000u || idle_us > 1000000u)) {
++		return -2;
++	}
++	if (idle_us != 0u && (g_dead || g_ah8_trips != 0u)) {
++		return -3;      /* already failed once on this boot */
++	}
++	while (value > 0x3ffu) {
++		value /= 10u;
++		scale++;
++	}
++	reg = (scale << 10) | value;
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	wr32(g_hc + REG_AHIT, reg);
++	dsb_sy();
++	back = rd32(g_hc + REG_AHIT);
++	__atomic_store_n(&g_ah8_us, back == reg ? idle_us : 0u, __ATOMIC_RELEASE);
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	return back == reg ? 0 : -3;
+ }
+ 
+ static bool
+@@ -647,6 +692,11 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 	}
+ 
+ 	if (!done) {
++		if (__atomic_load_n(&g_ah8_us, __ATOMIC_ACQUIRE) != 0u) {
++			(void)sm8845_ufs_set_auto_h8(0u);
++			g_ah8_trips++;
++			ufs_log("auto-hibernate turned off after a request timeout\n");
++		}
+ 		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
+ 		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+ 		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+@@ -1547,6 +1597,9 @@ sm8845_ufs_dump_diag(void)
+ 	    g_esp_win_set ? 1 : 0, esp_rw ? 1 : 0, esp_rem,
+ 	    __atomic_load_n(&g_esp_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_esp_write_blocks, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&g_esp_sync_ops, __ATOMIC_RELAXED));
++	sm8845_usbcon_printf("[ufs] auto-h8: idle_us=%u AHIT=%#x hw_enter=%u hw_exit=%u trips=%u UECPA=%#x UECDL=%#x\r\n",
++	    __atomic_load_n(&g_ah8_us, __ATOMIC_ACQUIRE), rd32(g_hc + REG_AHIT), rd32(g_hc + REG_HW_H8_ENTER_CNT),
++	    rd32(g_hc + REG_HW_H8_EXIT_CNT), g_ah8_trips, rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+ }
+ 
+ /* Read-only 8-thread concurrent 4K random IOPS + 32 MiB sequential read benchmark */

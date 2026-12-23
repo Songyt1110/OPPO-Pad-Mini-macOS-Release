@@ -126,6 +126,41 @@ static inline uint64_t qtimerTicksToMs(uint64_t ticks) {
     return ticks / 19200ULL;
 }
 
+// ---------------------------------------------------------------------------
+// 5. Dark idle: one shared wakeup grid for all board pollers while the display is off
+// ---------------------------------------------------------------------------
+// CL5 needs >= 9.144 ms with a whole cluster idle. Independent 4/8/12/15/30 ms pollers never
+// leave such a gap, so while the display is off they all sleep until the same absolute-time grid.
+// 30 ms keeps the existing screen-off power-key latency (50-120 ms taps).
+constexpr uint32_t kDarkGridMs     = 30u;
+constexpr uint32_t kDarkMinDelayMs = 2u;
+
+static inline uint32_t darkGridDelayMs(uint64_t nowMs, uint32_t mult) {
+    const uint32_t grid = kDarkGridMs * (mult != 0u ? mult : 1u);
+    const uint32_t d = grid - static_cast<uint32_t>(nowMs % grid);
+    return (d < kDarkMinDelayMs) ? (d + grid) : d;
+}
+
+// Decides the PSCI idle mode on dark-idle entry/exit. Returns the mode to set, or -1 for no change.
+// Only C4 (1) is ever raised: WFI (USB host holds it) and a manually chosen mode are left alone.
+struct DarkModeState {
+    bool active;
+    bool raised;
+};
+
+static inline int32_t darkModeStep(DarkModeState &st, bool want, uint32_t curMode, uint32_t deepMode) {
+    if (want == st.active) return -1;
+    st.active = want;
+    if (want) {
+        st.raised = (curMode == 1u && deepMode >= 2u);
+        return st.raised ? static_cast<int32_t>(deepMode) : -1;
+    }
+    // The kernel may have stepped SS3 down to CL5 after repeated failures; still go back to C4.
+    const bool restore = st.raised && curMode >= 2u;
+    st.raised = false;
+    return restore ? 1 : -1;
+}
+
 } // namespace opd2515_lpm
 
 #endif // OPD2515_LPM_PROTO_H
