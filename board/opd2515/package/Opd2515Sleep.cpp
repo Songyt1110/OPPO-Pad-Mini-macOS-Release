@@ -272,12 +272,53 @@ void drainSample(void) {
     gDrain.n++;
 }
 int drainAverage(uint32_t k) { return gDrain.n ? static_cast<int>(gDrain.sum[k] * 100 / static_cast<int64_t>(gDrain.n)) : 0; }   // 1/100 step
+// ---- Who keeps the main supply (CX) up ----
+// The AOP goes into its deepest state only when the CX rail is asked for less than its lowest working level. Its firmware reads one vote
+// register per requester (28 at 0x4600000 + n * 0x10000, 14 more at 0x47d0000 + n * 0x1000, level in bits 0-4) and the state of the rail
+// at 0x47f00c0 (five levels of 5 bits); the main processor sees them 0x7000000 higher. Reads only, and only after "slp cxwatch 1".
+constexpr uint64_t kCxPhys = 0x0b600000ULL;
+constexpr uint32_t kCxSize = 0x1f1000u, kCxVoters = 42u;
+volatile uint8_t *gCxVa;
+volatile uint32_t gCxOn;
+struct CxSeen { uint32_t n, rail, railMin[5], railMax[5]; uint8_t min[kCxVoters], max[kCxVoters], last[kCxVoters]; };
+CxSeen gCx;
+constexpr const char *kDrvNames[28] = {"TZ", "L3", "HLOS", "HYP", "WPSS", "AUDIO", "AUDIO-C", "AOP", "DEBUG", "GPU", "DCP", "DISP-C", "CDSP",
+    "TME-HW", "TME-SW", "MDM-SW", "MDM-HW", "MDM-C", "WLAN-RF", "WLAN-BB", "CAM0", "CAM1", "CAM2", "PCIE-C", "MM-C", "SOCCP", "DDR-AUX", "ARC-CPRF"};
+uint32_t cxVoter(uint32_t i) { return rd32(gCxVa, i < 28u ? i * 0x10000u : 0x1d0000u + (i - 28u) * 0x1000u) & 0x1fu; }
+void cxSample(void) {
+    if (gCxOn == 0u || !gCxVa) return;
+    gCx.rail = rd32(gCxVa, 0x1f00c0u);
+    for (uint32_t i = 0; i < 5u; ++i) {
+        const uint32_t v = (gCx.rail >> (5u * i)) & 0x1fu;
+        if (gCx.n == 0u || v < gCx.railMin[i]) gCx.railMin[i] = v;
+        if (gCx.n == 0u || v > gCx.railMax[i]) gCx.railMax[i] = v;
+    }
+    for (uint32_t i = 0; i < kCxVoters; ++i) {
+        const uint8_t v = static_cast<uint8_t>(cxVoter(i));
+        if (gCx.n == 0u || v < gCx.min[i]) gCx.min[i] = v;
+        if (gCx.n == 0u || v > gCx.max[i]) gCx.max[i] = v;
+        gCx.last[i] = v;
+    }
+    gCx.n++;
+}
+__attribute__((noinline)) void showCx(void) {
+    sm8845_usbcon_printf("\r\n[slp] cx votes: watch=%u readings=%u, in the last sleep min..max\r\n", gCxOn, gCx.n);
+    if (!gCxVa) return;
+    const uint32_t now = rd32(gCxVa, 0x1f00c0u);
+    for (uint32_t i = 0; i < 5u; ++i)
+        sm8845_usbcon_printf("[slp] cx rail field %u: %u..%u, now %u\r\n", i, gCx.railMin[i], gCx.railMax[i], (now >> (5u * i)) & 0x1fu);
+    for (uint32_t i = 0; i < kCxVoters; ++i) {
+        const uint32_t v = cxVoter(i);
+        if (v != 0u || gCx.max[i] != 0u) sm8845_usbcon_printf("[slp] cx voter %u %s: %u..%u, now %u\r\n", i, i < 28u ? kDrvNames[i] : "(second group)", gCx.min[i], gCx.max[i], v);
+    }
+}
 void prepare(void) {
     guardArm();
     gPollSays = 0;
     gPollNo = 0u;
     gSampleCount = 0u;
     gDrain = Drain();
+    gCx = CxSeen();
     gGpuRc = opd2515_gpu_sleep_vote();
     gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
@@ -328,6 +369,7 @@ int shouldWake(uint32_t intid) {
 int poll(void) {
     gPollNo = gPollNo + 1u;
     drainSample();
+    cxSample();
     if (gPollNo * gPollMs >= 8000u) opd2515_pmic_snap(1);
     if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
     const int says = opd2515_buttons_sleep_poll();
@@ -506,8 +548,6 @@ void showModes() {
     }
 }
 
-constexpr const char *kDrvNames[28] = {"TZ", "L3", "HLOS", "HYP", "WPSS", "AUDIO", "AUDIO-C", "AOP", "DEBUG", "GPU", "DCP", "DISP-C", "CDSP",
-    "TME-HW", "TME-SW", "MDM-SW", "MDM-HW", "MDM-C", "WLAN-RF", "WLAN-BB", "CAM0", "CAM1", "CAM2", "PCIE-C", "MM-C", "SOCCP", "DDR-AUX", "ARC-CPRF"};
 void showBlockers() {   // sys-pm-violators: one line per second, a count per processor that kept the SoC up in it
     static const char *const kAo[16] = {"APPS", "WPSS", "AUDIO", "AOP", "DEBUG", "GPU", "DISPLAY", "COMPUTE", "TME", "MODEM", "WLAN-RF", "WLAN-BB",
         "CAM", "PCIE", "MM", "SOCCP"};
@@ -657,6 +697,15 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "alarm") == 0) {   // slp alarm [seconds]: the PMIC's clock ends the next sleeps, 0 = off
         if (a[0]) gAlarmS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         sm8845_usbcon_printf("\r\n[slp] alarm: %u s, last rc=%d\r\n", gAlarmS, gAlarmRc);
+    } else if (strcmp(what, "cxwatch") == 0) {   // slp cxwatch [0|1]
+        if (a[0] == '1' && !gCxVa) {
+            IODeviceMemory *mem = IODeviceMemory::withRange(kCxPhys, kCxSize);
+            IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
+            if (map) gCxVa = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());   // stays
+            if (mem) mem->release();
+        }
+        if (a[0]) gCxOn = a[0] == '1' ? 1u : 0u;
+        showCx();
     } else if (strcmp(what, "sample") == 0) {   // slp sample [0|1]
         if (a[0]) gSampleOn = a[0] == '1' ? 1u : 0u;
         showSamples();
