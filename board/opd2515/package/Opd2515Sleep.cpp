@@ -71,6 +71,8 @@ uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep
 uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i);
 int  opd2515_rpmh_sleep_votes_write(void);
 void opd2515_rpmh_sleep_votes_drop(void);
+void opd2515_clocks_stop(int ufs);
+void opd2515_clocks_start(void);
 void opd2515_rpmh_next_wake(uint64_t ticks);
 uint64_t opd2515_rpmh_next_wake_get(void);
 int  opd2515_rpmh_read(const char *name, uint32_t off, uint32_t *out);
@@ -301,7 +303,10 @@ void prepare(void) {
             do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while (t - t0 < 1920u);   // 100 us
         }
         gOsiOurs = gOsiRc == 0;
-        if (gOsiOurs && gDepth == 3u && rest && (gUfsRc[0] == 0 || gUfsGroups == 0u)) gVotesRc = opd2515_rpmh_sleep_votes_write();
+        if (gOsiOurs && gDepth == 3u && rest && (gUfsRc[0] == 0 || gUfsGroups == 0u)) {
+            opd2515_clocks_stop(gUfsRc[0] == 0);
+            gVotesRc = opd2515_rpmh_sleep_votes_write();
+        }
     }
 }
 // The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
@@ -328,6 +333,7 @@ int deepWait(void) {
 void restore(void) {
     if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
+    opd2515_clocks_start();
     if (gOsiOurs) { (void)psci(0x8400000fu, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
     gUfsRc[1] = opd2515_ufs_unpark();
     gUfsLink = opd2515_ufs_link();
@@ -718,6 +724,10 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         opd2515_rpmh_sleep_votes_clear();
         gVotesByHand = strcmp(b, "auto") == 0 ? 0u : 1u;
         sm8845_usbcon_printf("\r\n[slp] votes cleared%s\r\n", gVotesByHand ? "" : ", filled in at the next sleep");
+    } else if (strcmp(what, "vote") == 0 && strcmp(a, "fill") == 0) {   // the built-in votes now, to add others by hand
+        gVotesByHand = 0u;
+        fillVotes();
+        sm8845_usbcon_printf("\r\n[slp] %u votes\r\n", opd2515_rpmh_sleep_vote_get(~0u, nullptr, nullptr, nullptr));
     } else if (strcmp(what, "vote") == 0 && a[0] != '\0' && c[0] != '\0') {
         // slp vote <name>[+4|+8] <sleep> <wake>
         uint32_t off = 0u;

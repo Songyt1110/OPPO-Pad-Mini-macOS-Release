@@ -59,8 +59,37 @@ void pcieBack() {
     for (uint32_t i = 0; i < 4u; ++i) wr(gVotes, kPcieClocks[i].off, rd(gVotes, kPcieClocks[i].off) | (gWas[i] & kPcieClocks[i].mask));
     gState = 0;
 }
+
+// ---- What else runs on in a sleep ----
+// Every reference clock, clock branch and PLL left on keeps the crystal busy, and with it the whole chip out of its deepest state. Android
+// leaves none on. Here they stop as the last step before the sleep votes, on the boot core with interrupts masked, and come back first.
+constexpr uint64_t kTcsrRef = 0x01fd5000ULL, kGccAll = 0x00100000ULL;
+enum : uint32_t { kRefPcie = 1u, kRefUsb3 = 2u, kRefUfs = 4u, kRefUsb2 = 8u, kUsbClocks = 16u, kPlls = 32u, kSerial = 64u, kAxi = 128u };
+struct Stop { uint32_t group; bool tcsr; uint32_t off, mask; };
+constexpr Stop kStops[] = {   // in this order; the way back is the reverse
+    {kUsbClocks, false, 0x39070u, 1u}, {kUsbClocks, false, 0x39068u, 1u}, {kUsbClocks, false, 0x3906cu, 1u}, {kUsbClocks, false, 0x3902cu, 1u},
+    {kUsbClocks, false, 0x39028u, 1u}, {kUsbClocks, false, 0x39094u, 1u}, {kUsbClocks, false, 0x39090u, 1u}, {kUsbClocks, false, 0x39018u, 1u},
+    {kAxi, false, 0x27008u, 1u}, {kAxi, false, 0x2701cu, 1u}, {kAxi, false, 0x71010u, 1u},
+    {kSerial, false, 0x52008u, (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 26)},
+    {kSerial, false, 0x52010u, 0xfu | (1u << 10) | (1u << 16)},
+    {kRefPcie, true, 0x44u, 1u}, {kRefUsb3, true, 0x4cu, 1u}, {kRefUsb2, true, 0x5cu, 1u}, {kRefUfs, true, 0x54u, 1u},
+    {kPlls, false, 0x52020u, (1u << 0) | (1u << 4)},   // gpll0, gpll4
+};
+constexpr uint32_t kStopCount = sizeof(kStops) / sizeof(kStops[0]);
+volatile uint8_t *gTcsr, *gGccAll;
+volatile uint32_t gStopMask;   // tidy sleep <mask>
+uint32_t gStopped, gStopWas[kStopCount], gStopRuns, gLockWait;
+int cmdStop(const char *line) {
+    if (strncmp(line, "tidy sleep", 10) != 0) return 0;
+    if (line[10] == ' ') gStopMask = static_cast<uint32_t>(strtoul(line + 11, nullptr, 0)) & 0xffu;
+    sm8845_usbcon_printf("\r\n[tidy] stopped in sleep: mask 0x%x runs=%u lock wait=%u ticks | refs %u %u %u %u plls 0x%x 0x%x votes 0x%x\r\n", gStopMask, gStopRuns, gLockWait,
+                         gTcsr ? rd(gTcsr, 0x44u) : 9u, gTcsr ? rd(gTcsr, 0x4cu) : 9u, gTcsr ? rd(gTcsr, 0x54u) : 9u, gTcsr ? rd(gTcsr, 0x5cu) : 9u,
+                         gGccAll ? rd(gGccAll, 0u) : 0u, gGccAll ? rd(gGccAll, 0x4000u) : 0u, gGccAll ? rd(gGccAll, 0x52020u) : 0u);
+    return 1;
+}
 int cmdTidy(const char *line) {   // tidy [pcie on|off]
     if (!line || strncmp(line, "tidy", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
+    if (cmdStop(line)) return 1;
     if (strcmp(line, "tidy pcie off") == 0) pcieOff();
     if (strcmp(line, "tidy pcie on") == 0) pcieBack();
     if (!gVotes || !gPcie) { sm8845_usbcon_printf("\r\n[tidy] not mapped\r\n"); return 1; }
@@ -71,12 +100,45 @@ int cmdTidy(const char *line) {   // tidy [pcie on|off]
 }
 }  // namespace
 
+// Boot core, interrupts masked, the other cores off. ufs = the storage controller is parked, so its clocks may go too.
+extern "C" void opd2515_clocks_stop(int ufs) {
+    gStopped = 0u;
+    if (!gTcsr || !gGccAll) return;
+    const uint32_t want = ufs ? gStopMask : gStopMask & ~(static_cast<uint32_t>(kRefUfs) | static_cast<uint32_t>(kPlls));
+    for (uint32_t i = 0; i < kStopCount; ++i) {
+        if (!(want & kStops[i].group)) continue;
+        volatile uint8_t *base = kStops[i].tcsr ? gTcsr : gGccAll;
+        gStopWas[i] = rd(base, kStops[i].off);
+        wr(base, kStops[i].off, gStopWas[i] & ~kStops[i].mask);
+    }
+    gStopped = want;
+    if (want) gStopRuns++;
+}
+extern "C" void opd2515_clocks_start(void) {
+    if (gStopped == 0u) return;
+    for (uint32_t i = kStopCount; i-- > 0u;) {
+        if (!(gStopped & kStops[i].group)) continue;
+        volatile uint8_t *base = kStops[i].tcsr ? gTcsr : gGccAll;
+        wr(base, kStops[i].off, rd(base, kStops[i].off) | (gStopWas[i] & kStops[i].mask));
+        if (kStops[i].group != kPlls) continue;
+        uint64_t t0 = 0, t = 0;   // both PLLs locked again (bit 31) before anything runs from them
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+        do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while (t - t0 < 19200u && !(rd(gGccAll, 0u) & rd(gGccAll, 0x4000u) & 0x80000000u));
+        gLockWait = static_cast<uint32_t>(t - t0);
+    }
+    gStopped = 0u;
+}
+
 extern "C" void opd2515_clk_tidy_init(void) {
     static bool once = false;
     if (once) return;
     once = true;
     gVotes = map(kGccVotes, 0x1000u);
     gPcie = map(kGccPcie, 0x2000u);
+    gTcsr = map(kTcsrRef, 0x1000u);
+    gGccAll = map(kGccAll, 0x80000u);
+    uint32_t stop = 0u;
+    if (PE_parse_boot_argn("opd-sleep-clocks", &stop, sizeof(stop))) gStopMask = stop & 0xffu;
     sm8845_usbcon_register_cmd(cmdTidy);
     opd2515_cmd_note(cmdTidy);
     uint32_t off = 0u;
