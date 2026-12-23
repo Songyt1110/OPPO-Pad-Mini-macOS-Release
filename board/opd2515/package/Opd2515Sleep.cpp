@@ -252,11 +252,29 @@ __attribute__((noinline)) void takeSample(void) {
     gSampleCount = gSampleCount + 1u;
 }
 
+// The battery's current while asleep, as the gauge measured it by itself. The first seconds still belong to the way down.
+struct Drain { int64_t sum; int32_t min, max, last; uint32_t n, changes, uv; int32_t rc; };
+Drain gDrain;
+constexpr uint32_t kDrainFromMs = 6000u;
+void drainSample(void) {
+    if (gPollNo * gPollMs < kDrainFromMs) return;
+    int32_t ua = 0;
+    gDrain.rc = opd2515_pmic_battery(&ua, &gDrain.uv);
+    if (gDrain.rc != 0) return;
+    if (gDrain.n == 0u || ua != gDrain.last) gDrain.changes++;
+    if (gDrain.n == 0u || ua < gDrain.min) gDrain.min = ua;
+    if (gDrain.n == 0u || ua > gDrain.max) gDrain.max = ua;
+    gDrain.last = ua;
+    gDrain.sum += ua;
+    gDrain.n++;
+}
+int drainAverage(void) { return gDrain.n ? static_cast<int>(gDrain.sum / static_cast<int64_t>(gDrain.n)) : 0; }
 void prepare(void) {
     guardArm();
     gPollSays = 0;
     gPollNo = 0u;
     gSampleCount = 0u;
+    gDrain = Drain();
     gGpuRc = opd2515_gpu_sleep_vote();
     gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
@@ -306,6 +324,7 @@ int shouldWake(uint32_t intid) {
 }
 int poll(void) {
     gPollNo = gPollNo + 1u;
+    drainSample();
     if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
     const int says = opd2515_buttons_sleep_poll();
     if (says != 0) gPollSays = says;
@@ -628,6 +647,8 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (a[0]) gPollFixed = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         if (gPollFixed != 0u && (gPollFixed < 10u || gPollFixed > 10000u)) gPollFixed = 0u;
         sm8845_usbcon_printf("\r\n[slp] poll: last sleep %u ms, fixed %u, key interrupt %s\r\n", gPollMs, gPollFixed, opd2515_pmic_irq_armed() ? "on" : "off");
+    } else if (strcmp(what, "drain") == 0) {   // the battery in the last sleep
+        sm8845_usbcon_printf("\r\n[slp] drain: average %d uA (%d..%d), %u readings, %u different, %u uV, rc=%d\r\n", drainAverage(), gDrain.min, gDrain.max, gDrain.n, gDrain.changes, gDrain.uv, gDrain.rc);
     } else if (strcmp(what, "alarm") == 0) {   // slp alarm [seconds]: the PMIC's clock ends the next sleeps, 0 = off
         if (a[0]) gAlarmS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         sm8845_usbcon_printf("\r\n[slp] alarm: %u s, last rc=%d\r\n", gAlarmS, gAlarmRc);
@@ -689,7 +710,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | drain | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }
@@ -753,10 +774,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u ibat=%duA/%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
              gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
-             gModeAfter[2].count - gModeBefore[2].count);
+             gModeAfter[2].count - gModeBefore[2].count, drainAverage(), gDrain.n);
 }

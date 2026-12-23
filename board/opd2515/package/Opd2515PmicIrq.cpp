@@ -34,6 +34,9 @@ Source gKey = {"power key", 0x013u, 0x80u, 0xc0u, false, -1, 0u, nullptr, nullpt
 Source gVol = {"volume down", 0u, 0x01u, 0x01u, true, -1, 0u, nullptr, nullptr, 1, 0u};   // a PMIC GPIO, low while pressed
 Source gAlarm = {"clock alarm", 0x062u, 0x02u, 0x02u, false, -1, 0u, nullptr, nullptr, 1, 0u};
 Source gClock = {"clock", 0x061u, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};   // only read
+// The battery gauge (QBG) in the charger PMIC, SID 7. It measures by itself, also while the chip sleeps, and keeps the average of its last
+// burst (Linux qti-qbg.c: QBG_MAIN_LAST_BURST_AVG_ACC0 at 0xa0, _ACC2 at 0xa4). Only read, through our observer channel: SOCCP owns it.
+Source gGauge = {"gauge", 0x74fu, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};
 volatile uint8_t *gPendVa, *gPdcVa, *gChnAll;
 volatile uint32_t gArmed, gIrqs, gForeign, gForeignLast, gIdle, gStorm;
 volatile int32_t gAttachRc = 1;
@@ -77,9 +80,21 @@ int read8(volatile uint8_t *obs, uint8_t reg, uint8_t *value) {
     return rc;
 }
 
+int readBytes(volatile uint8_t *obs, uint8_t reg, uint32_t n, uint8_t *out) {   // up to 8 at once
+    if (!obs || n == 0u || n > 8u) return -1;
+    wr(obs, 0x00u, (1u << 27) | (static_cast<uint32_t>(reg) << 4) | (n - 1u));
+    const int rc = waitDone(obs);
+    if (rc != 0) return rc;
+    const uint32_t v[2] = {rd(obs, 0x18u), n > 4u ? rd(obs, 0x1cu) : 0u};
+    for (uint32_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(v[i / 4u] >> (8u * (i % 4u)));
+    return 0;
+}
+
 // The arbiter's rule: the interrupts of a peripheral go to the owner of the highest channel that is marked as interrupt owner.
 void find(Source *const *list, uint32_t count) {
-    volatile uint8_t *m = map(kChnMap, 0x8000u, false), *o = map(kOwner, 0x8000u, false);
+    static volatile uint8_t *m, *o;
+    if (!m) m = map(kChnMap, 0x8000u, false);
+    if (!o) o = map(kOwner, 0x8000u, false);
     if (!m || !o) return;
     for (uint32_t apid = 0; apid < kApids; ++apid) {
         const uint32_t v = rd(m, apid * 4u);
@@ -185,6 +200,29 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
     if (!line || strncmp(line, "pirq", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (strncmp(line, "pirq alarm ", 11) == 0)
         sm8845_usbcon_printf("\r\n[pirq] alarm rc=%d\r\n", opd2515_pmic_alarm(static_cast<uint32_t>(strtoul(line + 11, nullptr, 0))));
+    if (strncmp(line, "pirq rd ", 8) == 0) {   // pirq rd <sid * 256 + peripheral> <register>: 8 bytes, read only
+        char *end = nullptr;
+        static Source any = {"any", 0u, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};
+        static volatile uint8_t *obsAll;
+        Source *const one[1] = {&any};
+        any.ppid = static_cast<uint32_t>(strtoul(line + 8, &end, 0)) & 0xfffu;
+        any.apid = -1;
+        const uint8_t reg = static_cast<uint8_t>(strtoul(end, nullptr, 0));
+        find(one, 1u);
+        if (!obsAll) obsAll = map(kObs, static_cast<uint64_t>(kObsStride) * kApids, true);
+        uint8_t b[8] = {};
+        const int r = any.apid >= 0 && obsAll ? readBytes(obsAll + kObsStride * static_cast<uint32_t>(any.apid), reg, 8u, b) : -2;
+        sm8845_usbcon_printf("\r\n[pirq] ppid 0x%03x apid %d owner %u reg 0x%02x rc=%d: %02x %02x %02x %02x %02x %02x %02x %02x\r\n", any.ppid, any.apid, any.owner, reg, r,
+                             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        return 1;
+    }
+    if (strcmp(line, "pirq batt") == 0) {
+        int32_t ua = 0;
+        uint32_t uv = 0;
+        const int r = opd2515_pmic_battery(&ua, &uv);
+        sm8845_usbcon_printf("\r\n[pirq] gauge apid=%d owner=%u rc=%d: %d uA %u uV\r\n", gGauge.apid, gGauge.owner, r, ua, uv);
+        return 1;
+    }
     uint8_t rt = 0;
     const int rc = read8(gKey.obs, kRtSts, &rt);
     sm8845_usbcon_printf("\r\n[pirq] armed=%u line rc=%d storm=%u irqs=%u foreign=%u (last apid %u) pdc=0x%x cfg=0x%x was 0x%x\r\n", gArmed, gAttachRc, gStorm, gIrqs,
@@ -206,8 +244,9 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     once = true;
     gKeyDown = keyDown;
     gVol.ppid = volDownPpid & 0xfffu;
-    Source *const list[4] = {&gKey, &gAlarm, &gClock, &gVol};
-    find(list, gVol.ppid ? 4u : 3u);
+    Source *const list[5] = {&gKey, &gAlarm, &gClock, &gGauge, &gVol};
+    find(list, gVol.ppid ? 5u : 4u);
+    if (gGauge.apid >= 0) gGauge.obs = map(kObs + kObsStride * static_cast<uint32_t>(gGauge.apid), kObsStride, true);
     if (gClock.apid >= 0) gClock.obs = map(kObs + kObsStride * static_cast<uint32_t>(gClock.apid), kObsStride, true);
     gPendVa = map(kPending, 0x1000u, false);
     gPdcVa = map(kPdc, 0x2000u, true);
@@ -241,6 +280,15 @@ extern "C" int opd2515_pmic_irq_should_wake(void) {
     if (take(gAlarm) & gAlarm.bit) { alarmOff(); return OpdPmicAlarm; }
     dropForeign();
     return OpdPmicNone;
+}
+
+extern "C" int opd2515_pmic_battery(int32_t *microamps, uint32_t *microvolts) {
+    uint8_t b[6] = {};
+    const int rc = gGauge.apid >= 0 ? readBytes(gGauge.obs, 0xa0u, 6u, b) : -2;
+    if (rc != 0) return rc;
+    *microvolts = static_cast<uint32_t>((static_cast<uint64_t>(b[0] | (b[1] << 8)) * 19463u) / 100u);
+    *microamps = static_cast<int32_t>((static_cast<int64_t>(static_cast<int16_t>(b[4] | (b[5] << 8))) * 6103) / 100);
+    return 0;
 }
 
 extern "C" int opd2515_pmic_alarm(uint32_t seconds) {
