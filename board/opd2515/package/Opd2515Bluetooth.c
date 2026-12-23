@@ -38,6 +38,7 @@
 
 #include "Opd2515Rproc.h"
 #include "Opd2515BtProto.h"
+extern void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
@@ -2124,7 +2125,7 @@ void opd2515_bt_init(void) {
         gScoNvmTag28 = (scoNvmArg != 0u);
     }
 
-    sm8845_usbcon_register_cmd(cmd_bt);
+    sm8845_usbcon_register_cmd(cmd_bt); opd2515_cmd_note(cmd_bt);
 
     uint32_t btArg = 0u;
     (void)PE_parse_boot_argn("bt", &btArg, sizeof(btArg));
