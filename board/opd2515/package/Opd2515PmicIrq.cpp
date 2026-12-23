@@ -173,6 +173,40 @@ void onIrq(void *) {
     }
 }
 
+// Every peripheral of every PMIC on the bus, for finding what stays powered in a sleep. PMIC5 regulators: 0x04 type, 0x05 subtype,
+// 0x08 status (bit 7 ready), 0x40/0x41 voltage, 0x45 mode, 0x46 enable (bit 7). Only read.
+struct Rail { uint16_t ppid, apid; uint8_t type, sub, seen, st[2], ctl[2][8]; };
+constexpr uint32_t kRails = 1200u;
+Rail *gRails;
+volatile uint32_t gRailCount, gSnapSleep, gSnapErrs;
+volatile uint8_t *gObsAll;
+bool railsFind() {
+    if (gRailCount) return true;
+    if (!gObsAll) gObsAll = map(kObs, static_cast<uint64_t>(kObsStride) * kApids, true);
+    volatile uint8_t *m = map(kChnMap, 0x8000u, false);
+    if (!gRails) gRails = static_cast<Rail *>(IOMallocData(sizeof(Rail) * kRails));
+    if (!m || !gObsAll || !gRails) return false;
+    bzero(gRails, sizeof(Rail) * kRails);
+    uint32_t n = 0;
+    for (uint32_t apid = 0; apid < kApids && n < kRails; ++apid) {
+        const uint32_t v = rd(m, apid * 4u);
+        if (v == 0u || v == 0xffffffffu) continue;
+        const uint16_t ppid = static_cast<uint16_t>(v & 0xfffu);
+        bool twice = false;
+        for (uint32_t i = 0; i < n && !twice; ++i) twice = gRails[i].ppid == ppid;
+        uint8_t b[8] = {};
+        if (twice || readBytes(gObsAll + kObsStride * apid, 0x00u, 8u, b) != 0) continue;
+        gRails[n].ppid = ppid;
+        gRails[n].apid = static_cast<uint16_t>(apid);
+        gRails[n].type = b[4];
+        gRails[n].sub = b[5];
+        ++n;
+    }
+    gRailCount = n;
+    return n != 0u;
+}
+bool isSupply(const Rail &r) { return r.type == 0x03u || r.type == 0x04u || r.type == 0x1cu || r.type == 0x1bu || r.type == 0x1du || r.type == 0x22u || r.type == 0x24u; }
+
 void attachThread(void *, wait_result_t) {
     for (unsigned tries = 0; tries < 240u; ++tries) {   // the interrupt controller's driver may start later
         gAttachRc = armcpu_spi_attach(OPD_PMIC_INTID, false, onIrq, nullptr, nullptr, nullptr);
@@ -215,6 +249,24 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
         const int r = any.apid >= 0 && obsAll ? readBytes(obsAll + kObsStride * static_cast<uint32_t>(any.apid), reg, 8u, b) : -2;
         sm8845_usbcon_printf("\r\n[pirq] ppid 0x%03x apid %d owner %u reg 0x%02x rc=%d: %02x %02x %02x %02x %02x %02x %02x %02x\r\n", any.ppid, any.apid, any.owner, reg, r,
                              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        return 1;
+    }
+    if (strncmp(line, "pirq rails", 10) == 0) {   // pirq rails [all]: the list, or every peripheral with its type; "sleep" = also in the next sleep
+        if (!railsFind()) { sm8845_usbcon_printf("\r\n[pirq] no rails\r\n"); return 1; }
+        if (strcmp(line + 10, " all") == 0) {
+            for (uint32_t i = 0; i < gRailCount; ++i) sm8845_usbcon_printf("%s%03x:%02x.%02x", i % 10u ? " " : "\r\n[all] ", gRails[i].ppid, gRails[i].type, gRails[i].sub);
+            sm8845_usbcon_printf("\r\n[pirq] %u peripherals\r\n", gRailCount);
+            return 1;
+        }
+        if (strcmp(line + 10, " sleep") == 0) { gSnapSleep = 1u; sm8845_usbcon_printf("\r\n[pirq] rails: next sleep\r\n"); return 1; }
+        if (strcmp(line + 10, " show") != 0) opd2515_pmic_snap(0);
+        for (uint32_t i = 0; i < gRailCount; ++i) {
+            const Rail &r = gRails[i];
+            if (!isSupply(r) || r.seen == 0u) continue;
+            sm8845_usbcon_printf("[rail] %03x %02x.%02x awake st=%02x v=%02x%02x mode=%02x en=%02x | asleep st=%02x v=%02x%02x mode=%02x en=%02x%s\r\n", r.ppid, r.type, r.sub, r.st[0], r.ctl[0][1],
+                                 r.ctl[0][0], r.ctl[0][5], r.ctl[0][6], r.st[1], r.ctl[1][1], r.ctl[1][0], r.ctl[1][5], r.ctl[1][6], r.seen & 2u ? "" : " (not taken)");
+        }
+        sm8845_usbcon_printf("[pirq] rails done, errors %u\r\n", gSnapErrs);
         return 1;
     }
     if (strcmp(line, "pirq batt") == 0) {
@@ -293,6 +345,18 @@ extern "C" int opd2515_pmic_battery(int32_t raw[3], uint32_t *microvolts) {
     raw[1] = static_cast<int16_t>(c[0] | (c[1] << 8));
     raw[2] = static_cast<int16_t>(c[2] | (c[3] << 8));
     return 0;
+}
+
+extern "C" void opd2515_pmic_snap(int asleep) {
+    const uint32_t k = asleep ? 1u : 0u;
+    if (asleep) { if (!gSnapSleep) return; gSnapSleep = 0u; }
+    for (uint32_t i = 0; i < gRailCount; ++i) {
+        Rail &r = gRails[i];
+        if (!isSupply(r)) continue;
+        volatile uint8_t *obs = gObsAll + kObsStride * r.apid;
+        if (read8(obs, 0x08u, &r.st[k]) != 0 || readBytes(obs, 0x40u, 8u, r.ctl[k]) != 0) { gSnapErrs = gSnapErrs + 1u; continue; }
+        r.seen |= static_cast<uint8_t>(1u << k);
+    }
 }
 
 extern "C" int opd2515_pmic_alarm(uint32_t seconds) {

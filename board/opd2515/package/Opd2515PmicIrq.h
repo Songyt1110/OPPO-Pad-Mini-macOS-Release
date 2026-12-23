@@ -12,6 +12,7 @@ int  opd2515_pmic_keys_armed(void);             // every one of the three keys r
 int  opd2515_pmic_irq_armed(void);              // the power key raises an interrupt
 int  opd2515_pmic_irq_should_wake(void);        // asleep, boot core alone: OpdPmic...
 int  opd2515_pmic_battery(int32_t raw[3], uint32_t *microvolts);   // the gauge's last currents, about 1 mA each, > 0 out of the battery; also asleep
+void opd2515_pmic_snap(int asleep);              // state of every supply, once awake and once asleep, for "pirq rails"
 int  opd2515_pmic_alarm(uint32_t seconds);      // the PMIC's clock alarm in so many seconds, 0 = off
 #ifdef __cplusplus
 }

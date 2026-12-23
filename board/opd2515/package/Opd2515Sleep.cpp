@@ -327,6 +327,7 @@ int shouldWake(uint32_t intid) {
 int poll(void) {
     gPollNo = gPollNo + 1u;
     drainSample();
+    if (gPollNo * gPollMs >= 8000u) opd2515_pmic_snap(1);
     if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
     const int says = opd2515_buttons_sleep_poll();
     if (says != 0) gPollSays = says;
