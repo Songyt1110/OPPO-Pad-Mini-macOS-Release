@@ -20,7 +20,7 @@ int armcpu_spi_mask(uint32_t intid, bool masked);
 
 namespace {
 
-constexpr uint64_t kCore = 0x0c400000ULL, kChnMap = 0x0c403000ULL, kOwner = 0x0c42a000ULL, kObs = 0x0c4c0000ULL, kChn = 0x0c900000ULL;
+constexpr uint64_t kChnMap = 0x0c403000ULL, kOwner = 0x0c42a000ULL, kObs = 0x0c4c0000ULL, kChn = 0x0c900000ULL;
 constexpr uint64_t kPending = 0x0c8c0000ULL, kPdc = 0x0b220000ULL;
 constexpr uint32_t kObsStride = 0x20u, kChnStride = 0x200u, kApids = 2048u;
 constexpr uint32_t kAccEnable = 0x100u, kIrqStatus = 0x104u, kIrqClear = 0x108u;
