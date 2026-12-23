@@ -325,6 +325,28 @@ const char *wokeBy(uint32_t reason) {
     return reason == 3u ? "interrupt storm" : "nothing";
 }
 
+// ---- The bus votes of a deep sleep ----
+// Everything the main processor asks of the buses is given back while it sleeps, and asked for again by the power controller itself as it
+// wakes. Left out, one vote alone keeps the memory running. After the wake: what was asked for before (memory, display and storage paths),
+// the smallest vote elsewhere. No vote at all after the wake crashed on SN4/MM1/IP0/CO0.
+constexpr uint32_t kVoteNone = 0x40000000u, kVoteLow = 0x60004001u, kVoteHigh = 0x675edd7bu;
+struct BusVote { const char *name; uint32_t wake; };
+constexpr BusVote kBusVotes[] = {
+    {"MC0", 0x63fd4ff5u}, {"SH0", 0x63e80fa0u}, {"SN4", kVoteLow}, {"MM1", kVoteLow}, {"IP0", kVoteLow}, {"CO0", kVoteLow}, {"MM0", kVoteHigh},
+    {"QUP0", kVoteLow}, {"QUP1", kVoteLow}, {"QUP2", kVoteLow}, {"QUP3", kVoteLow}, {"SN2", kVoteHigh}, {"SN3", kVoteHigh}, {"SN0", kVoteHigh},
+    {"CN1", kVoteLow}, {"CN0", kVoteLow}, {"SH1", kVoteLow}, {"ACV", kVoteNone}};
+volatile uint32_t gVotesByHand;   // the console changed the table
+void fillVotes(void) {
+    uint32_t addr = 0, s = 0, w = 0;
+    if (gDepth != 3u || gVotesByHand || opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w) != 0u) return;
+    for (const BusVote &v : kBusVotes) {
+        if (opd2515_rpmh_sleep_vote_add(v.name, 0u, kVoteNone, v.wake) >= 0) continue;
+        opd2515_rpmh_sleep_votes_clear();   // all or nothing
+        IOLog("opd2515 sleep: no bus vote for %s, the memory stays on\n", v.name);
+        return;
+    }
+}
+
 // ---- Before and after a sleep ----
 // The root domain tells its priority clients about every change of what the system can do. "CPU" goes away for a real sleep and comes
 // back with any wake, also with one that leaves the screen dark and sends no "has powered on"; the older messages miss those.
@@ -336,6 +358,7 @@ void goDown(void) {
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gEntriesBefore = armcpu_sleep_stats.entries;
+    fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     (void)armcpu_sleep_register_poll(poll, gPollMs);
     gDeepWaits = 0u;
@@ -648,10 +671,12 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         sm8845_usbcon_printf("\r\n[slp] rd %s+0x%x = 0x%08x rc=%d\r\n", a, off, v, rc);
     } else if (strcmp(what, "vote") == 0 && strcmp(a, "clear") == 0) {
         opd2515_rpmh_sleep_votes_clear();
-        sm8845_usbcon_printf("\r\n[slp] votes cleared\r\n");
+        gVotesByHand = strcmp(b, "auto") == 0 ? 0u : 1u;
+        sm8845_usbcon_printf("\r\n[slp] votes cleared%s\r\n", gVotesByHand ? "" : ", filled in at the next sleep");
     } else if (strcmp(what, "vote") == 0 && a[0] != '\0' && c[0] != '\0') {
         // slp vote <name>[+4|+8] <sleep> <wake>
         uint32_t off = 0u;
+        gVotesByHand = 1u;
         for (char *p = a; *p; ++p) if (*p == '+') { *p = '\0'; off = static_cast<uint32_t>(strtoul(p + 1, nullptr, 0)); break; }
         const int rc = opd2515_rpmh_sleep_vote_add(a, off, static_cast<uint32_t>(strtoul(b, nullptr, 0)), static_cast<uint32_t>(strtoul(c, nullptr, 0)));
         sm8845_usbcon_printf("\r\n[slp] vote %s+%u sleep=%s wake=%s slot=%d\r\n", a, off, b, c, rc);
