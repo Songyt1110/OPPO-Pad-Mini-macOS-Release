@@ -60,6 +60,7 @@ int  opd2515_qmp_send_asleep(const char *msg, uint32_t us);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
 int opd2515_usb_console_sleep(int rest);
+int opd2515_gpu_sleep_vote(void);
 void opd2515_crash_plan(uint32_t out[3]);
 int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count);
 int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
@@ -102,6 +103,7 @@ volatile int32_t gUfsRc[2] = {1, 1};
 volatile uint32_t gUfsLink;
 volatile uint32_t gUsbRest;     // the serial console's USB device is stopped for the sleep
 volatile int32_t gUsbRc[2];
+volatile int32_t gGpuRc = 1;     // the GPU's vote for memory bandwidth: 0 given back, 1 was gone already
 volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
@@ -250,6 +252,7 @@ void prepare(void) {
     gPollSays = 0;
     gPollNo = 0u;
     gSampleCount = 0u;
+    gGpuRc = opd2515_gpu_sleep_vote();
     const bool rest = othersRest();
     opd2515_buttons_sleep_begin();
     readModes(gModeBefore);
@@ -703,10 +706,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
-             gOsiRc, gVotesRc, gRestMs, gRestAwake, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count);
 }

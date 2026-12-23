@@ -1582,6 +1582,8 @@ bool hfiReceive(unsigned q, uint32_t seq, uint32_t *error, uint32_t *outM2 = nul
     return answered;
 }
 
+bool gHfiNoThreads = false;   // the system falls asleep: one core, interrupts off, nothing may wait
+
 bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint32_t *outM2 = nullptr, uint32_t *outM3 = nullptr) {
     volatile HfiQueueHeader *h = hfiQ(0);
     volatile uint32_t *data = hfiData(0);
@@ -1607,7 +1609,7 @@ bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint3
     W_G(GMU_HOST2GMU_INTR_SET, 1);
 
     for (int i = 0; i < 1050 && !answered; ++i) {
-        if (i < 50 && gHfiQuiet) IODelay(20);
+        if (gHfiNoThreads || (i < 50 && gHfiQuiet)) IODelay(20);
         else IOSleep(1);
         const bool irq = (rdG(GMU_GMU2HOST_INTR_INFO) & 1u) != 0u;
         if (irq) W_G(GMU_GMU2HOST_INTR_CLR, 1);
@@ -4263,6 +4265,25 @@ void spaceFreeResources(GpuSpace &s) {
 }  // namespace
 
 extern "C" {
+
+// The last step before a system sleep (boot core alone, interrupts off). The last frame before the screen goes off raises the GPU's vote
+// for memory bandwidth; the tick that takes it back after 80 ms never comes, and the vote alone kept the memory running all night.
+// 0 = given back, 1 = nothing to do, negative = kept. The next submission votes as usual (gGpuMinbwActive).
+int opd2515_gpu_sleep_vote(void) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || !gGpu || !gmuReadable()) return 1;
+    if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) return 1;
+    if (__atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE) != (gFenceView ? gFenceView[kFenceOff / 4u] : 0u)) return -16;
+    if (gHfiLock) {
+        if (!IOLockTryLock(gHfiLock)) return -35;
+        IOLockUnlock(gHfiLock);
+    }
+    const uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gIfpcSavedOpp, cur >= 1u && cur < gNumGpu ? cur : 1u, __ATOMIC_RELEASE);
+    gHfiNoThreads = true;
+    const bool ok = gpuVoteOpp(1u, true, true);
+    gHfiNoThreads = false;
+    return ok ? 0 : -5;
+}
 
 bool opd2515_gpu_agx_up(void) {
     return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) &&
