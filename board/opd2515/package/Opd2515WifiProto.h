@@ -60,6 +60,8 @@ constexpr uint16_t kHtcMsgReady           = 0x0001u;
 constexpr uint16_t kHtcMsgConnectSvc      = 0x0002u;
 constexpr uint16_t kHtcMsgConnectSvcResp  = 0x0003u;
 constexpr uint16_t kHtcMsgSetupCompleteEx = 0x0005u;
+constexpr uint16_t kHtcMsgSuspendDone     = 0x0006u; // HTC_MSG_SEND_SUSPEND_COMPLETE
+constexpr uint16_t kHtcMsgSuspendRefused  = 0x0007u; // HTC_MSG_NACK_SUSPEND
 constexpr uint16_t kHtcSvcWmiControl      = 0x0100u;
 constexpr uint16_t kHtcSvcHttData         = 0x0300u;
 
@@ -103,6 +105,9 @@ constexpr uint32_t kWmiCmdPdevSetBaseMacaddr  = 0x0000400du; // send_set_base_ma
 constexpr uint32_t kWmiCmdPdevGetTemp         = 0x00004010u; // send_get_temperature_cmd_tlv @ 0x0edc5c
 constexpr uint32_t kWmiCmdPdevSetHwMode       = 0x0000401eu; // send_pdev_set_hw_mode_cmd_tlv @ 0xea6f4
 constexpr uint32_t kWmiCmdPdevSetAntennaMode  = 0x00004020u; // wma_send_pdev_set_antenna_mode @ 0x388600
+constexpr uint32_t kWmiCmdPdevSuspend         = 0x00011001u; // WMI_GRP_SUSPEND
+constexpr uint32_t kWmiCmdPdevResume          = 0x00011002u;
+constexpr uint32_t kWmiEvtPdevResume          = 0x00011001u;
 constexpr uint32_t kWmiCmdWowHostWakeup       = 0x00013005u; // send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74
 constexpr uint32_t kWmiCmdRequestStats        = 0x00016001u; // send_stats_request_cmd_tlv @ 0x438c54
 constexpr uint32_t kWmiCmdCoexConfig          = 0x00029003u; // send_coex_config_cmd_tlv @ 0x0f542c
@@ -190,6 +195,8 @@ constexpr uint16_t kTlvPeerAssocFixed         = 0x0065u;
 constexpr uint16_t kTlvVhtRateSet             = 0x0066u;
 constexpr uint16_t kTlvStaPsModeFixed         = 0x006cu;
 constexpr uint16_t kTlvStaPsParamFixed        = 0x006du;
+constexpr uint16_t kTlvPdevSuspendFixed       = 0x0073u;
+constexpr uint16_t kTlvPdevResumeFixed        = 0x0074u;
 constexpr uint16_t kTlvWowHostWakeupFixed     = 0x0078u;
 constexpr uint16_t kTlvStaKeepaliveFixed      = 0x007fu;
 constexpr uint16_t kTlvStaKeepaliveArpResp    = 0x0080u;
@@ -1052,6 +1059,17 @@ inline uint32_t buildWmiPdevSetAntennaModeCmd(uint8_t out[0x0c], uint32_t pdevId
 }
 
 // ---- 20. WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID (0x13005, send_host_wakeup_ind_to_fw_cmd_tlv @ 0x48ba74, 8 B) ----
+inline uint32_t buildWmiPdevSuspendCmd(uint8_t out[0x0c], uint32_t pdevId) {   // wmi_pdev_suspend_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevSuspendFixed, 0x08u));
+    wrLe32(out + 0x04u, pdevId);
+    wrLe32(out + 0x08u, 0u);   // WMI_PDEV_SUSPEND
+    return 0x0cu;
+}
+inline uint32_t buildWmiPdevResumeCmd(uint8_t out[0x08], uint32_t pdevId) {     // wmi_pdev_resume_cmd_fixed_param
+    wrLe32(out + 0x00u, makeTlvHdr(kTlvPdevResumeFixed, 0x04u));
+    wrLe32(out + 0x04u, pdevId);
+    return 0x08u;
+}
 inline uint32_t buildWmiWowHostWakeupCmd(uint8_t out[0x08], bool enableStats = false) {
     wrLe32(out + 0x00u, makeTlvHdr(kTlvWowHostWakeupFixed, 0x04u)); // 0x00780004
     wrLe32(out + 0x04u, enableStats ? 1u : 0u);
