@@ -23,6 +23,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/errno.h>
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
