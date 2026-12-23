@@ -253,22 +253,24 @@ __attribute__((noinline)) void takeSample(void) {
 }
 
 // The battery's current while asleep, as the gauge measured it by itself. The first seconds still belong to the way down.
-struct Drain { int64_t sum; int32_t min, max, last; uint32_t n, changes, uv; int32_t rc; };
+struct Drain { int64_t sum[3]; int32_t min[3], max[3], last[3]; uint32_t n, changes, uv; int32_t rc; };
 Drain gDrain;
 constexpr uint32_t kDrainFromMs = 6000u;
 void drainSample(void) {
     if (gPollNo * gPollMs < kDrainFromMs) return;
-    int32_t ua = 0;
-    gDrain.rc = opd2515_pmic_battery(&ua, &gDrain.uv);
+    int32_t now[3] = {};
+    gDrain.rc = opd2515_pmic_battery(now, &gDrain.uv);
     if (gDrain.rc != 0) return;
-    if (gDrain.n == 0u || ua != gDrain.last) gDrain.changes++;
-    if (gDrain.n == 0u || ua < gDrain.min) gDrain.min = ua;
-    if (gDrain.n == 0u || ua > gDrain.max) gDrain.max = ua;
-    gDrain.last = ua;
-    gDrain.sum += ua;
+    if (gDrain.n == 0u || now[0] != gDrain.last[0] || now[1] != gDrain.last[1] || now[2] != gDrain.last[2]) gDrain.changes++;
+    for (uint32_t k = 0; k < 3u; ++k) {
+        if (gDrain.n == 0u || now[k] < gDrain.min[k]) gDrain.min[k] = now[k];
+        if (gDrain.n == 0u || now[k] > gDrain.max[k]) gDrain.max[k] = now[k];
+        gDrain.last[k] = now[k];
+        gDrain.sum[k] += now[k];
+    }
     gDrain.n++;
 }
-int drainAverage(void) { return gDrain.n ? static_cast<int>(gDrain.sum / static_cast<int64_t>(gDrain.n)) : 0; }
+int drainAverage(uint32_t k) { return gDrain.n ? static_cast<int>(gDrain.sum[k] * 100 / static_cast<int64_t>(gDrain.n)) : 0; }   // 1/100 step
 void prepare(void) {
     guardArm();
     gPollSays = 0;
@@ -607,7 +609,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     const char *r = word(gCmd, what, sizeof(what));
     r = word(r, a, sizeof(a)); r = word(r, b, sizeof(b)); r = word(r, c, sizeof(c)); (void)word(r, d, sizeof(d));
     if (what[0] == '\0') {
-        static char s[512];
+        static char s[640];
         opd2515_sleep_format_status(s, sizeof(s));
         sm8845_usbcon_printf("\r\n[slp] %s\r\n", s);
         showModes();
@@ -648,7 +650,8 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (gPollFixed != 0u && (gPollFixed < 10u || gPollFixed > 10000u)) gPollFixed = 0u;
         sm8845_usbcon_printf("\r\n[slp] poll: last sleep %u ms, fixed %u, key interrupt %s\r\n", gPollMs, gPollFixed, opd2515_pmic_irq_armed() ? "on" : "off");
     } else if (strcmp(what, "drain") == 0) {   // the battery in the last sleep
-        sm8845_usbcon_printf("\r\n[slp] drain: average %d uA (%d..%d), %u readings, %u different, %u uV, rc=%d\r\n", drainAverage(), gDrain.min, gDrain.max, gDrain.n, gDrain.changes, gDrain.uv, gDrain.rc);
+        sm8845_usbcon_printf("\r\n[slp] drain: %u readings, %u different, %u uV, rc=%d\r\n", gDrain.n, gDrain.changes, gDrain.uv, gDrain.rc);
+        for (uint32_t k = 0; k < 3u; ++k) sm8845_usbcon_printf("[slp] drain %u: average %d/100 steps (%d..%d)\r\n", k, drainAverage(k), gDrain.min[k], gDrain.max[k]);
     } else if (strcmp(what, "alarm") == 0) {   // slp alarm [seconds]: the PMIC's clock ends the next sleeps, 0 = off
         if (a[0]) gAlarmS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         sm8845_usbcon_printf("\r\n[slp] alarm: %u s, last rc=%d\r\n", gAlarmS, gAlarmRc);
@@ -774,10 +777,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u ibat=%duA/%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
              gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
-             gModeAfter[2].count - gModeBefore[2].count, drainAverage(), gDrain.n);
+             gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n);
 }

@@ -35,7 +35,8 @@ Source gVol = {"volume down", 0u, 0x01u, 0x01u, true, -1, 0u, nullptr, nullptr, 
 Source gAlarm = {"clock alarm", 0x062u, 0x02u, 0x02u, false, -1, 0u, nullptr, nullptr, 1, 0u};
 Source gClock = {"clock", 0x061u, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};   // only read
 // The battery gauge (QBG) in the charger PMIC, SID 7. It measures by itself, also while the chip sleeps, and keeps the average of its last
-// burst (Linux qti-qbg.c: QBG_MAIN_LAST_BURST_AVG_ACC0 at 0xa0, _ACC2 at 0xa4). Only read, through our observer channel: SOCCP owns it.
+// bursts (Linux qti-qbg.c has an older version of it). Found by comparing with what SOCCP reports: voltage at 0xc0 with its current at 0xc4,
+// voltage at 0xb0 with currents at 0xb4 and 0xb6; 0.19463 mV and roughly 0.98 mA (+-15 %) a step. Only read, SOCCP owns it.
 Source gGauge = {"gauge", 0x74fu, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};
 volatile uint8_t *gPendVa, *gPdcVa, *gChnAll;
 volatile uint32_t gArmed, gIrqs, gForeign, gForeignLast, gIdle, gStorm;
@@ -217,10 +218,10 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
         return 1;
     }
     if (strcmp(line, "pirq batt") == 0) {
-        int32_t ua = 0;
+        int32_t i[3] = {};
         uint32_t uv = 0;
-        const int r = opd2515_pmic_battery(&ua, &uv);
-        sm8845_usbcon_printf("\r\n[pirq] gauge apid=%d owner=%u rc=%d: %d uA %u uV\r\n", gGauge.apid, gGauge.owner, r, ua, uv);
+        const int r = opd2515_pmic_battery(i, &uv);
+        sm8845_usbcon_printf("\r\n[pirq] gauge apid=%d owner=%u rc=%d: out of the battery %d %d %d steps, %u uV\r\n", gGauge.apid, gGauge.owner, r, i[0], i[1], i[2], uv);
         return 1;
     }
     uint8_t rt = 0;
@@ -282,12 +283,15 @@ extern "C" int opd2515_pmic_irq_should_wake(void) {
     return OpdPmicNone;
 }
 
-extern "C" int opd2515_pmic_battery(int32_t *microamps, uint32_t *microvolts) {
-    uint8_t b[6] = {};
-    const int rc = gGauge.apid >= 0 ? readBytes(gGauge.obs, 0xa0u, 6u, b) : -2;
+extern "C" int opd2515_pmic_battery(int32_t raw[3], uint32_t *microvolts) {
+    uint8_t b[6] = {}, c[4] = {};
+    int rc = gGauge.apid >= 0 ? readBytes(gGauge.obs, 0xc0u, 6u, b) : -2;
+    if (rc == 0) rc = readBytes(gGauge.obs, 0xb4u, 4u, c);
     if (rc != 0) return rc;
     *microvolts = static_cast<uint32_t>((static_cast<uint64_t>(b[0] | (b[1] << 8)) * 19463u) / 100u);
-    *microamps = static_cast<int32_t>((static_cast<int64_t>(static_cast<int16_t>(b[4] | (b[5] << 8))) * 6103) / 100);
+    raw[0] = static_cast<int16_t>(b[4] | (b[5] << 8));
+    raw[1] = static_cast<int16_t>(c[0] | (c[1] << 8));
+    raw[2] = static_cast<int16_t>(c[2] | (c[3] << 8));
     return 0;
 }
 
