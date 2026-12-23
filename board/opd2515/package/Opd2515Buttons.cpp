@@ -45,6 +45,7 @@ extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" void opd2515_camera_set_screen_off(int off);
 extern "C" void opd2515_dp_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
+extern "C" void opd2515_pmic_irq_init(void);
 extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
 
 namespace {
@@ -675,6 +676,7 @@ void btnAutoInitThread(void *, wait_result_t) {
     IOLog("OPD2515-BTN: SPMI v8.0 RO scan: ver=0x%08x maxApids=%u valid=%u PON=APID%d VOLDOWN=APID%d\n",
           gBtn.spmiVer, gBtn.maxApids, gBtn.validApids, gBtn.ponApid, gBtn.volDownApid);
     unsigned autoStart = 0;
+    if (gBtn.ponApid >= 0) opd2515_pmic_irq_init();
     if (PE_parse_boot_argn("buttons", &autoStart, sizeof(autoStart)) && autoStart != 0 &&
         (gBtn.ponApid >= 0 || gBtn.volDownApid >= 0)) {
         startPolling();

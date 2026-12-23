@@ -4465,6 +4465,7 @@ extern "C" void opd2515_wpss_smp2p_dump(void) {
     }
 }
 
+extern "C" void opd2515_clk_tidy_init(void);
 extern "C" int opd2515_qmp_send(const char *msg) {
     if (!msg || !msg[0]) return -22;
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
@@ -4644,6 +4645,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_lpm_init();
     opd2515_boot_guard_init();
     opd2515_sleep_init();
+    opd2515_clk_tidy_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

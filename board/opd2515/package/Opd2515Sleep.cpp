@@ -24,6 +24,7 @@
 #include <string.h>
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
+#include "Opd2515PmicIrq.h"
 #include "Opd2515UfsPark.h"
 
 // drivers/ArmCpu/ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
@@ -79,7 +80,8 @@ void opd2515_buttons_wake_by_power(void);
 
 namespace {
 
-constexpr uint32_t kPollMs = 100u;
+constexpr uint32_t kPollMs = 100u;       // the key is polled this often while its interrupt is not there,
+constexpr uint32_t kPollLazyMs = 2000u;  // and this often when it is: then only a key that is held down for long
 constexpr uint32_t kReasonSource = 1u, kReasonTimer = 2u;   // enum armcpu_wake_reason
 constexpr IOOptionBits kWakeEventSource = 0x1;              // kIOPMWakeEventSource (IOPMPrivate.h)
 
@@ -88,7 +90,10 @@ volatile uint32_t gWillSleep;    // notifications seen
 volatile uint32_t gPoweredOn;
 volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
-volatile int32_t  gPollSays;     // last nonzero answer of the key poll: 1 key, 2 the key could not be read
+volatile int32_t  gPollSays;     // what ended the wait: 1 key, 2 the key could not be read, 3 the clock alarm
+volatile uint32_t gPollMs = kPollMs, gPollFixed;   // now, and set by hand (0 = automatic)
+volatile uint32_t gAlarmS;       // wake by the PMIC's clock alarm after so many seconds (tests)
+volatile int32_t  gAlarmRc = 1;
 
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
@@ -221,7 +226,7 @@ bool othersRest(void) {
 struct Sample { uint32_t poll, awake; int32_t rc[2]; uint32_t ddr[28], cx[12]; };
 Sample gSamples[4];
 volatile uint32_t gSampleOn, gSampleCount, gPollNo;
-constexpr uint32_t kSampleAt[4] = {5u, 20u, 50u, 100u};
+constexpr uint32_t kSampleAt[4] = {500u, 2000u, 5000u, 10000u};
 uint32_t answerAt(void) {   // the AOP answers behind its table of memory modes
     for (uint32_t off = 0x40u; gStatsVa && off < 0x200u; off += 4u) {
         if (rd32(gStatsVa, off) != 0xa1157a75u) continue;
@@ -234,7 +239,7 @@ __attribute__((noinline)) void takeSample(void) {
     Sample &s = gSamples[gSampleCount];
     const uint32_t at = answerAt();
     if (at == 0u) return;
-    s.poll = gPollNo;
+    s.poll = gPollNo * gPollMs;
     s.awake = subsAwake(7u);
     s.rc[0] = opd2515_qmp_send_asleep("{class: ddr, res: drvs_ddr_votes}", 20000u);
     uint64_t t0 = nowTicks();
@@ -253,6 +258,7 @@ void prepare(void) {
     gPollNo = 0u;
     gSampleCount = 0u;
     gGpuRc = opd2515_gpu_sleep_vote();
+    gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
     opd2515_buttons_sleep_begin();
     readModes(gModeBefore);
@@ -283,6 +289,7 @@ int deepWait(void) {
     return 0;
 }
 void restore(void) {
+    if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
     if (gOsiOurs) { (void)psci(0x8400000fu, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
     gUfsRc[1] = opd2515_ufs_unpark();
@@ -291,15 +298,20 @@ void restore(void) {
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again (kIOMessageSystemHasPoweredOn)
 }
-int shouldWake(uint32_t) { return 0; }   // no wake interrupts yet: the key is polled
+const uint32_t kWakeLines[] = {OPD_PMIC_INTID};
+int shouldWake(uint32_t intid) {
+    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : 0;
+    if (says != 0) gPollSays = says;
+    return says;
+}
 int poll(void) {
     gPollNo = gPollNo + 1u;
-    if (gSampleOn && gSampleCount < 4u && gPollNo >= kSampleAt[gSampleCount]) takeSample();
+    if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
     const int says = opd2515_buttons_sleep_poll();
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, nullptr, 0u, guardPing, kGuardPingS};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 1u, guardPing, kGuardPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -309,7 +321,7 @@ uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach t
 
 const char *wokeBy(uint32_t reason) {
     if (reason == kReasonTimer) return "timer";
-    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : "key read errors";
+    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : (gPollSays == 3 ? "clock alarm" : "key read errors");
     return reason == 3u ? "interrupt storm" : "nothing";
 }
 
@@ -324,6 +336,8 @@ void goDown(void) {
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gEntriesBefore = armcpu_sleep_stats.entries;
+    gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
+    (void)armcpu_sleep_register_poll(poll, gPollMs);
     gDeepWaits = 0u;
     gDeepRefused = 0u;
     gDeepLastErr = 0;
@@ -348,10 +362,11 @@ void comeUp(const char *how) {
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
+    const bool person = reason == kReasonSource && gPollSays != OpdPmicAlarm;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
-    if (slept && root) root->requestUserActive(root, reason == kReasonSource ? "opd2515 power key" : "opd2515 wake timer");
-    if (slept && reason == kReasonSource) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    if (slept && root) root->requestUserActive(root, person ? "opd2515 power key" : "opd2515 wake timer");
+    if (slept && person) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
@@ -475,7 +490,7 @@ void showSamples() {
     sm8845_usbcon_printf("\r\n[slp] samples in sleep: on=%u taken=%u | before: rest wait %u ms, still awake 0x%x (1 wpss, 2 adsp)\r\n", gSampleOn, gSampleCount, gRestMs, gRestAwake);
     for (uint32_t k = 0; k < gSampleCount && k < 4u; ++k) {
         const Sample &s = gSamples[k];
-        sm8845_usbcon_printf("[slp] sample at %u ms: awake=0x%x rc=%d/%d\r\n", s.poll * kPollMs, s.awake, s.rc[0], s.rc[1]);
+        sm8845_usbcon_printf("[slp] sample at %u ms: awake=0x%x rc=%d/%d\r\n", s.poll, s.awake, s.rc[0], s.rc[1]);
         for (uint32_t i = 0; i < 28u; ++i) {
             const uint32_t v = s.ddr[i];
             if (v != 0u && v != 0xdeaddeadu && v != 0xffffdeadu)
@@ -586,6 +601,13 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         showBlockers();
     } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
         showVotes(what[0] == 'c');
+    } else if (strcmp(what, "poll") == 0) {    // slp poll [ms]: how often the key is looked at while asleep, 0 = automatic
+        if (a[0]) gPollFixed = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+        if (gPollFixed != 0u && (gPollFixed < 10u || gPollFixed > 10000u)) gPollFixed = 0u;
+        sm8845_usbcon_printf("\r\n[slp] poll: last sleep %u ms, fixed %u, key interrupt %s\r\n", gPollMs, gPollFixed, opd2515_pmic_irq_armed() ? "on" : "off");
+    } else if (strcmp(what, "alarm") == 0) {   // slp alarm [seconds]: the PMIC's clock ends the next sleeps, 0 = off
+        if (a[0]) gAlarmS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+        sm8845_usbcon_printf("\r\n[slp] alarm: %u s, last rc=%d\r\n", gAlarmS, gAlarmRc);
     } else if (strcmp(what, "sample") == 0) {   // slp sample [0|1]
         if (a[0]) gSampleOn = a[0] == '1' ? 1u : 0u;
         showSamples();
@@ -642,7 +664,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }
