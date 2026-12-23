@@ -504,7 +504,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("\r\n[slp] vote sweep: %u added\r\n", added);
     } else if (strcmp(what, "peek") == 0) {   // slp peek <physical address> [words]; a protected address restarts the tablet
-        const uint64_t phys = strtoull(a, nullptr, 0) & ~3ULL;
+        const uint64_t phys = strtoul(a, nullptr, 0) & ~3ULL;
         const uint32_t n = b[0] ? static_cast<uint32_t>(strtoul(b, nullptr, 0)) : 4u;
         IODeviceMemory *mem = phys && n && n <= 256u ? IODeviceMemory::withRange(phys & ~0xfffULL, 0x2000u) : nullptr;
         IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
