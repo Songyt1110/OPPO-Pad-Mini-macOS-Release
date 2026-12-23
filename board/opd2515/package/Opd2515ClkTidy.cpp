@@ -87,9 +87,25 @@ int cmdStop(const char *line) {
                          gGccAll ? rd(gGccAll, 0u) : 0u, gGccAll ? rd(gGccAll, 0x4000u) : 0u, gGccAll ? rd(gGccAll, 0x52020u) : 0u);
     return 1;
 }
+// The PCIe power state manager (0x1d07000). Until its power control override is set, the PCIe voter never tells the always-on processor that it needs
+// nothing, and the chip's main supply (CX) never goes off in a sleep. Qualcomm's driver writes these two words when it loads, with or without a PCIe
+// device: pci-msm.c, "If the override is not done then CX Power Collapse won't happen", pci-msm-drv.pcie_sm_regs=0x1D07000,0x1040,0x1048,0x3000,0x1.
+constexpr uint64_t kPcieSm = 0x01d08000ULL;
+constexpr uint32_t kSmPwrCtrl = 0x40u, kSmPwrMask = 0x48u;
+volatile uint8_t *gPcieSm;
+void pcieIdle(uint32_t on) {
+    if (!gPcieSm) return;
+    wr(gPcieSm, kSmPwrCtrl, on);
+    wr(gPcieSm, kSmPwrMask, on);
+}
 int cmdTidy(const char *line) {   // tidy [pcie on|off]
     if (!line || strncmp(line, "tidy", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (cmdStop(line)) return 1;
+    if (strncmp(line, "tidy sm", 7) == 0) {   // tidy sm [0|1]
+        if (line[7] == ' ') pcieIdle(line[8] == '1' ? 1u : 0u);
+        sm8845_usbcon_printf("\r\n[tidy] pcie state manager: ctrl=0x%x mask=0x%x\r\n", gPcieSm ? rd(gPcieSm, kSmPwrCtrl) : 9u, gPcieSm ? rd(gPcieSm, kSmPwrMask) : 9u);
+        return 1;
+    }
     if (strcmp(line, "tidy pcie off") == 0) pcieOff();
     if (strcmp(line, "tidy pcie on") == 0) pcieBack();
     if (!gVotes || !gPcie) { sm8845_usbcon_printf("\r\n[tidy] not mapped\r\n"); return 1; }
@@ -137,10 +153,14 @@ extern "C" void opd2515_clk_tidy_init(void) {
     gPcie = map(kGccPcie, 0x2000u);
     gTcsr = map(kTcsrRef, 0x1000u);
     gGccAll = map(kGccAll, 0x80000u);
+    gPcieSm = map(kPcieSm, 0x1000u);
     uint32_t stop = 0u;
     if (PE_parse_boot_argn("opd-sleep-clocks", &stop, sizeof(stop))) gStopMask = stop & 0xffu;
     sm8845_usbcon_register_cmd(cmdTidy);
     opd2515_cmd_note(cmdTidy);
+    uint32_t sm = 1u;
+    PE_parse_boot_argn("opd-pcie-sm", &sm, sizeof(sm));
+    if (sm != 0u) pcieIdle(1u);
     uint32_t off = 0u;
     if (PE_parse_boot_argn("opd-pcie-off", &off, sizeof(off)) && off == 1u) pcieOff();
 }

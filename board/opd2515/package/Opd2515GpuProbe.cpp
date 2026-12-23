@@ -1205,10 +1205,12 @@ void smmuContextOff() {
 int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *answer) {
     if (gScmLock) IOLockLock(gScmLock);
     uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d;
-    int waits = 0;
+    int waits = 0, busy = 0;
     int32_t ret = -1;
 
-    for (int i = 0; i < 100; ++i) {
+    // Every interrupt of this core comes back as "interrupted, go on". Checking a firmware signature takes ~20 ms, and at boot that was more than the
+    // 100 rounds allowed here before: the GPU then stayed off and WindowServer aborted in a loop. Linux has no limit at all.
+    for (int i = 0; i < 1000000; ++i) {
         register uint64_t x0 __asm__("x0") = (i == 0 || f != fn) ? f : 1ULL;
         register uint64_t x1 __asm__("x1") = ai;
         register uint64_t x2 __asm__("x2") = xa;
@@ -1252,6 +1254,19 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             xb = xc = xd = 0;
             session = 0;
             i = 0;
+            continue;
+        }
+        if (static_cast<int64_t>(x0) == -12 && busy < 40) {   // the secure world works for somebody else (the remote processors have their own lock)
+            ++busy;
+            IOSleep(25);
+            f = fn;
+            ai = arginfo;
+            xa = a;
+            xb = b;
+            xc = c;
+            xd = d;
+            session = 0;
+            i = -1;
             continue;
         }
         if (answer) *answer = x1;
@@ -3422,8 +3437,12 @@ bool zapLoad() {
 
     uint64_t answer = ~0ULL;
     // QCOM_SCM_PAS_INIT_IMAGE (svc 2 cmd 1, arginfo = 2 | (2<<6): arg0=VAL, arg1=RW_PTR)
-    int32_t r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
-                        2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    int32_t r = -1;
+    for (uint32_t tries = 0; tries < 3u && (r != 0 || answer != 0); ++tries) {
+        if (tries != 0u) IOSleep(50);
+        r = scmCall((1ULL << 30) | (2ULL << 24) | (2ULL << 8) | 1ULL,
+                    2ULL | (2ULL << 6), kPasGpu, metaPa, 0, 0, &answer);
+    }
     IOLog("OPD2515-GPU: zap TZ PAS_INIT_IMAGE(13, pa=0x%llx, %u B) ret=%d ans=0x%llx\n",
           (unsigned long long)metaPa, metaSize, r, (unsigned long long)answer);
     if (r != 0 || answer != 0) {

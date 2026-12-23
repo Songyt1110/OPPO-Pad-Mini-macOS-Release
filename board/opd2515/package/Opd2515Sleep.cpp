@@ -72,6 +72,8 @@ int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep,
 void opd2515_rpmh_sleep_votes_clear(void);
 uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake);
 uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i);
+uint32_t opd2515_rpmh_sleep_votes_wake_as_before(void);
+uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot);
 int  opd2515_rpmh_sleep_votes_write(void);
 void opd2515_rpmh_sleep_votes_drop(void);
 void opd2515_clocks_stop(int ufs);
@@ -106,7 +108,7 @@ volatile int32_t  gAlarmRc = 1;
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
 constexpr uint32_t kDepthMax = 3u;
-volatile uint32_t gDepth = 0u;
+volatile uint32_t gDepth = kDepthMax;
 volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
 bool gOsiOurs = false;
@@ -437,16 +439,28 @@ constexpr BusVote kBusVotes[] = {
     {"MC0", 0x63fd4ff5u}, {"SH0", 0x63e80fa0u}, {"SN4", kVoteLow}, {"MM1", kVoteLow}, {"IP0", kVoteLow}, {"CO0", kVoteLow}, {"MM0", kVoteHigh},
     {"QUP0", kVoteLow}, {"QUP1", kVoteLow}, {"QUP2", kVoteLow}, {"QUP3", kVoteLow}, {"SN2", kVoteHigh}, {"SN3", kVoteHigh}, {"SN0", kVoteHigh},
     {"CN1", kVoteLow}, {"CN0", kVoteLow}, {"SH1", kVoteLow}, {"ACV", kVoteNone}};
+// Measured 2026-12-23 (GPU off, PCIe state manager off): with the bus nodes alone 43 mA and never in the deepest state; with every rail
+// at 0 as well 26 mA and every wait in the deepest state. mmcx.lvl and cx.lvl are the ones that decide, mx/mxc save 9 mA. The values
+// after the wake are those from before the sleep where they are known (opd2515_rpmh_sleep_votes_wake_as_before), else these.
+struct RailVote { const char *name; uint32_t off, sleep, wake; };
+constexpr RailVote kRailVotes[] = {
+    {"SN1", 0u, kVoteNone, kVoteLow}, {"SN5", 0u, kVoteNone, kVoteLow}, {"CE0", 0u, kVoteNone, kVoteNone}, {"LP0", 0u, kVoteNone, kVoteNone},
+    {"C1A_E0", 4u, 0u, 1u}, {"C8A_E0", 4u, 0u, 1u}, {"C11A_E0", 4u, 0u, 1u},   // clock buffers
+    {"xo.lvl", 0u, 0u, 3u}, {"mx.lvl", 0u, 0u, 7u}, {"mxc.lvl", 0u, 0u, 7u}, {"cx.lvl", 0u, 0u, 6u}, {"mmcx.lvl", 0u, 0u, 6u}};
 volatile uint32_t gVotesByHand;   // the console changed the table
 void fillVotes(void) {
-    uint32_t addr = 0, s = 0, w = 0;
-    if (gDepth != 3u || gVotesByHand || opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w) != 0u) return;
+    if (gDepth != 3u || gVotesByHand) return;
+    opd2515_rpmh_sleep_votes_clear();
     for (const BusVote &v : kBusVotes) {
         if (opd2515_rpmh_sleep_vote_add(v.name, 0u, kVoteNone, v.wake) >= 0) continue;
         opd2515_rpmh_sleep_votes_clear();   // all or nothing
         IOLog("opd2515 sleep: no bus vote for %s, the memory stays on\n", v.name);
         return;
     }
+    for (const RailVote &v : kRailVotes) {
+        if (opd2515_rpmh_sleep_vote_add(v.name, v.off, v.sleep, v.wake) < 0) IOLog("opd2515 sleep: no vote for %s\n", v.name);
+    }
+    (void)opd2515_rpmh_sleep_votes_wake_as_before();
 }
 
 // ---- Before and after a sleep ----
@@ -456,7 +470,7 @@ volatile uint32_t gDown;          // the parts are put to rest
 thread_call_t gLateCall;
 constexpr uint32_t kLateMs = 20000u;
 
-uint32_t gGpuPark;   // slp gpu, boot-arg opd-sleep-gpu: the GPU is switched off for a deep sleep
+uint32_t gGpuPark = 1u;   // slp gpu, boot-arg opd-sleep-gpu=0 against it: the GPU is switched off for a deep sleep
 int gParkRc = 1;
 void goDown(void) {
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
@@ -809,6 +823,14 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         for (char *p = a; *p; ++p) if (*p == '+') { *p = '\0'; off = static_cast<uint32_t>(strtoul(p + 1, nullptr, 0)); break; }
         const int rc = opd2515_rpmh_sleep_vote_add(a, off, static_cast<uint32_t>(strtoul(b, nullptr, 0)), static_cast<uint32_t>(strtoul(c, nullptr, 0)));
         sm8845_usbcon_printf("\r\n[slp] vote %s+%u sleep=%s wake=%s slot=%d\r\n", a, off, b, c, rc);
+    } else if (strcmp(what, "last") == 0) {   // what this processor asked for last
+        uint32_t addr = 0, v = 0, boot = 0;
+        const uint32_t n = opd2515_rpmh_last_vote(~0u, &addr, &v, &boot);
+        for (uint32_t i = 0; i < n; ++i) {
+            (void)opd2515_rpmh_last_vote(i, &addr, &v, nullptr);
+            sm8845_usbcon_printf("[slp] last 0x%05x = 0x%08x%s\r\n", addr, v, i < boot ? " (seen at boot)" : "");
+        }
+        sm8845_usbcon_printf("[slp] %u last votes, %u from the boot firmware\r\n", n, boot);
     } else if (strcmp(what, "votes") == 0) {
         uint32_t addr = 0, s = 0, w = 0;
         const uint32_t n = opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w);
@@ -818,7 +840,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | drain | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | drain | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes | last]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }

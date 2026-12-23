@@ -429,6 +429,34 @@ void rscIrqHandler(void *) {
     wakeWorker(kEvRsc);
 }
 
+// ---- What this processor asked the power controller for last ----
+// RPMh keeps the last vote of every processor. A finished request leaves its address and value in the command registers, so the votes of
+// the boot firmware that are still in force can be read once, before the first request of ours. The wake set of a sleep puts back exactly
+// these values (idea: yzddmr6/onepluspad-2pro-macos, "withdraw boot-chain and unused HLOS BCMs in the sleep set"). Written under gRpmhLock.
+struct RpmhLast { uint32_t addr, val; };
+RpmhLast gLast[64];
+uint32_t gLastCount, gLastBoot;   // all / those still from the boot firmware's list
+void noteVote(uint32_t addr, uint32_t val) {
+    const uint32_t kind = addr >> 16;
+    if (kind != 3u && kind != 5u) return;   // rails and bus nodes; not the regulators and clocks
+    uint32_t i = 0u;
+    while (i < gLastCount && gLast[i].addr != addr) ++i;
+    if (i >= sizeof(gLast) / sizeof(gLast[0])) return;
+    gLast[i] = { addr, val };
+    if (i == gLastCount) gLastCount = i + 1u;
+}
+void noteBootVotes() {
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            const uint32_t at = kRscTcsOff + l.tcs_stride * t + l.cmd_stride * c;
+            noteVote(mmioRd32(gRscW.va, at + l.cmd_addr), mmioRd32(gRscW.va, at + l.cmd_data));
+        }
+    }
+    gLastBoot = gLastCount;
+    for (uint32_t i = 0u; i < gLastBoot; ++i) IOLog("opd2515 rpmh: boot vote @0x%x = 0x%x\n", gLast[i].addr, gLast[i].val);
+}
+
 bool ensureMapped() {
     if (gMapped) return true;
     if (!gSmemW.open(kSmemPhys, kSmemSize) ||
@@ -441,6 +469,7 @@ bool ensureMapped() {
     }
     gSmem = { gSmemW.va, static_cast<uint32_t>(kSmemSize) };
     gRscLayout = qcom_rsc_layout(mmioRd32(gRscW.va, 0));
+    noteBootVotes();
     gMapped = true;
     return true;
 }
@@ -3855,6 +3884,7 @@ static int rpmhDirectTcs1Locked(const uint32_t *addrs, const uint32_t *vals, uns
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addrs, vals, count, writes, 24);
     if (!n) return -22;
+    for (unsigned i = 0; i < count; ++i) noteVote(addrs[i], vals[i]);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4058,6 +4088,7 @@ extern "C" int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet) 
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &cmd, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    noteVote(addr, cmd);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4106,6 +4137,7 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &idx, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    noteVote(addr, idx);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -4149,6 +4181,32 @@ extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint3
     }
     IOLockUnlock(gRpmhLock);
     return room ? static_cast<int>(i) : -28;
+}
+
+// The i-th remembered vote; returns how many there are, *boot = how many the boot firmware left.
+extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot) {
+    if (i < gLastCount) { *addr = gLast[i].addr; *val = gLast[i].val; }
+    if (boot) *boot = gLastBoot;
+    return gLastCount;
+}
+
+// Every entry of the sleep table wakes with what was asked for last, where that is known. A bus node whose last word was "no vote" keeps
+// the value of the table: SN4, MM1, IP0 and CO0 without any vote after the wake ended in a crash.
+extern "C" uint32_t opd2515_rpmh_sleep_votes_wake_as_before(void) {
+    uint32_t known = 0u;
+    if (!gRpmhLock) return 0u;
+    IOLockLock(gRpmhLock);
+    for (uint32_t i = 0u; i < gSleepVoteCount; ++i) {
+        for (uint32_t k = 0u; k < gLastCount; ++k) {
+            if (gLast[k].addr != gSleepVotes[i].addr) continue;
+            const bool bus = (gLast[k].addr >> 16) == 5u;
+            if (bus && (gLast[k].val & kBcmValid) == 0u) continue;
+            gSleepVotes[i].wake = bus ? gLast[k].val | kBcmCommit : gLast[k].val;
+            ++known;
+        }
+    }
+    IOLockUnlock(gRpmhLock);
+    return known;
 }
 
 extern "C" void opd2515_rpmh_sleep_votes_clear(void) {
