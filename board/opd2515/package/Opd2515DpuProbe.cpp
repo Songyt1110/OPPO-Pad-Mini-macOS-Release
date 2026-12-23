@@ -761,6 +761,9 @@ void runDsiDcsRead() {
     dsiMap->release();
 }
 
+// The warning before the screen goes off by itself (opd-sleepd): a fifth of the brightness, the setting itself stays.
+static volatile uint32_t gBlDim;
+
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
     // The power button uses zero to blank the OLED on the original driver.
@@ -785,19 +788,21 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     // BOE XN254 inverted DBV DCS Long Write (0x39), 3 bytes: [0x51, hi, lo]
     // 6G DMA long packet format: word0 = [wc_lo=3, wc_hi=0, dt=0x39, flags=0xc0(last|long)]
     //                            word1 = [0x51, hi, lo, 0x00]
-    uint32_t hi = (level >> 8) & 0xffu;
-    uint32_t lo = level & 0xffu;
+    const bool dim = level != 0u && !allowHbm && __atomic_load_n(&gBlDim, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t shown = dim ? (level > 5u ? level / 5u : 1u) : level;
+    uint32_t hi = (shown >> 8) & 0xffu;
+    uint32_t lo = shown & 0xffu;
     uint32_t pktWords[2] = {
         0xc0390003u,
         0x51u | (hi << 8) | (lo << 16),
     };
     sm8845_usbcon_printf("\r\n[dpu] %s: sending BOE XN254 DCS 0x51 level=%u (0x%02x %02x)\r\n",
-                         allowHbm ? "hbm" : "bl", level, hi, lo);
+                         allowHbm ? "hbm" : "bl", shown, hi, lo);
     const bool sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, allowHbm ? "DCS_HBM(0x51)" : "DCS_BL(0x51)");
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
-    if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
+    if (sent && level && !allowHbm && !dim && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
         opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
 }
 
@@ -1040,6 +1045,11 @@ int opd2515DpuUsbconCmd(const char *line) {
         if (pct > 100) pct = 100;
         __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELAXED);
         launchWorker(kMaskBlSet);
+        return 1;
+    }
+    if (strcmp(arg, "dim 1") == 0 || strcmp(arg, "dim 0") == 0) {
+        __atomic_store_n(&gBlDim, arg[4] == '1' ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!opd2515_buttons_is_screen_off()) launchWorker(kMaskBlSet);
         return 1;
     }
     if (strncmp(arg, "hbm ", 4) == 0) {
@@ -1437,6 +1447,7 @@ int opd2515_dpu_get_backlight_pct(void) {
 
 void opd2515_dpu_set_panel_sleep(int sleep) {
     if (!sleep) (void)opd2515_dpu_power_back();   // in case the wake has not done it yet
+    __atomic_store_n(&gBlDim, 0u, __ATOMIC_RELEASE);
     runDsiPanelSleep(sleep != 0);
 }
 

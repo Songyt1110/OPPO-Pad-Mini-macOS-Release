@@ -5,6 +5,9 @@
 // itself. This daemon waits inside the kernel (kern.opd2515.screen_wait, no polling) for the screen to change, looks who holds a power
 // assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem.
 //
+// It also turns the screen off when nobody touched the tablet for as long as System Settings > Lock Screen says ("Turn display off when
+// inactive", pmset displaysleep; 0 = never), after 8 s at a fifth of the brightness. A program that keeps the display on (a film) is respected.
+//
 //   opd-sleepd [-g seconds] [-r seconds] [-a] [-n]
 //     -g  grace after the screen went off or after a wake with the screen still off (10)     -r  look again this often while something is busy (30)
 //     -a  also on external power (without it only on battery)                                -n  only say what would happen
@@ -54,8 +57,36 @@ static int onBattery(void) {
     return battery;
 }
 
-// The first process that needs the system awake, as text; 0 = nobody. powerd's own assertion for the "lit" display does not count.
-static int busy(char *who, size_t size) {
+static int console(const char *line) { return sysctlbyname("kern.opd2515.cmd", NULL, NULL, (void *)(uintptr_t)line, strlen(line)); }
+
+static double upSeconds(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
+
+// Seconds since the last touch, key or pointer movement; -1 = unknown.
+static double idleSeconds(void) {
+    static io_service_t hid;
+    if (!hid) hid = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOHIDSystem"));
+    CFNumberRef v = hid ? IORegistryEntryCreateCFProperty(hid, CFSTR("HIDIdleTime"), NULL, 0) : NULL;
+    int64_t ns = -1;
+    if (v) { CFNumberGetValue(v, kCFNumberSInt64Type, &ns); CFRelease(v); }
+    return ns < 0 ? -1.0 : (double)ns / 1e9;
+}
+
+// "Turn display off when inactive" of the power source in use, in seconds; 0 = never.
+extern CFDictionaryRef IOPMCopyActivePMPreferences(void);
+static double displayLimit(void) {
+    int minutes = 0;
+    CFDictionaryRef all = IOPMCopyActivePMPreferences();
+    if (!all) return 0;
+    CFDictionaryRef one = CFDictionaryGetValue(all, onBattery() ? CFSTR(kIOPMBatteryPowerKey) : CFSTR(kIOPMACPowerKey));
+    CFNumberRef v = one ? CFDictionaryGetValue(one, CFSTR("Display Sleep Timer")) : NULL;
+    if (v) CFNumberGetValue(v, kCFNumberIntType, &minutes);
+    CFRelease(all);
+    return minutes > 0 ? minutes * 60.0 : 0;
+}
+
+// The first process that needs the system (display = 0) or the display (1) awake, as text; 0 = nobody. powerd's own assertion for the
+// "lit" display does not count.
+static int busy(int display, char *who, size_t size) {
     CFDictionaryRef all = NULL;
     if (IOPMCopyAssertionsByProcess(&all) != kIOReturnSuccess) { strlcpy(who, "no answer from powerd", size); return 1; }
     if (!all) return 0;
@@ -73,7 +104,8 @@ static int busy(char *who, size_t size) {
             int on = 0;
             if (level) CFNumberGetValue(level, kCFNumberIntType, &on);
             if (!type || !on) continue;
-            if (!CFEqual(type, CFSTR("PreventUserIdleSystemSleep")) && !CFEqual(type, CFSTR("NoIdleSleepAssertion")) && !CFEqual(type, CFSTR("PreventSystemSleep"))) continue;
+            if (display ? !CFEqual(type, CFSTR("PreventUserIdleDisplaySleep")) && !CFEqual(type, CFSTR("NoDisplaySleepAssertion"))
+                        : !CFEqual(type, CFSTR("PreventUserIdleSystemSleep")) && !CFEqual(type, CFSTR("NoIdleSleepAssertion")) && !CFEqual(type, CFSTR("PreventSystemSleep"))) continue;
             char proc[64] = "?", text[128] = "";
             proc_name(pid, proc, sizeof(proc));
             if (name) CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
@@ -86,6 +118,33 @@ static int busy(char *who, size_t size) {
     free(lists);
     CFRelease(all);
     return found;
+}
+
+// Returns when the screen's state changed, by whoever, or after a minute or so.
+static int lit(uint32_t *state, double since, int dry) {
+    const uint32_t was = *state;
+    const double limit = displayLimit();
+    double idle = idleSeconds(), on = upSeconds() - since;
+    if (idle > on) idle = on;   // lit without a touch: count from there
+    if (limit <= 0 || idle < 0 || idle < limit - 8) {
+        double ms = limit <= 0 || idle < 0 ? 60000 : (limit - 8 - idle) * 1000 + 50;
+        return screenWait(was, (uint32_t)(ms < 60000 ? ms : 60000), state);
+    }
+    char who[224];
+    if (busy(1, who, sizeof(who))) { say("screen stays on", who); return screenWait(was, 15000, state); }
+    if (dry) { say("screen would go off", ""); return screenWait(was, 15000, state); }
+    console("dpu dim 1");
+    const double start = upSeconds();
+    while (*state == was && upSeconds() - start < 8) {
+        const int rc = screenWait(was, 200, state);
+        if (rc != 0 && errno != EINTR) { console("dpu dim 0"); return rc; }
+        const double now = idleSeconds();
+        if (now >= 0 && now < upSeconds() - start) { console("dpu dim 0"); return 0; }   // somebody is there
+    }
+    if (*state != was) { console("dpu dim 0"); return 0; }
+    say("screen off", "nobody there");
+    console("btn tap");
+    return screenWait(was, 5000, state);
 }
 
 int main(int argc, char **argv) {
@@ -104,20 +163,23 @@ int main(int argc, char **argv) {
     io_connect_t pm = IOPMFindPowerManagement(MACH_PORT_NULL);
     if (!pm) { fprintf(stderr, "no power management\n"); return 1; }
     say("started", dry ? "dry run" : "");
+    double since = upSeconds();
     for (;;) {
-        if (!(state & 1u)) {   // lit: wait for as long as it takes
-            if (screenWait(state, 0, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
+        if (!(state & 1u)) {
+            const uint32_t was = state;
+            if (lit(&state, since, dry) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
+            if (state != was) since = upSeconds();
             continue;
         }
         const uint32_t dark = state;
         uint32_t wait = grace;
         while (state == dark) {
             if (screenWait(dark, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
-            if (state != dark) break;
+            if (state != dark) { since = upSeconds(); break; }
             char who[224];
             wait = again;
             if (!ac && !onBattery()) { say("stays awake", "external power"); continue; }
-            if (busy(who, sizeof(who))) { say("stays awake", who); continue; }
+            if (busy(0, who, sizeof(who))) { say("stays awake", who); continue; }
             if (dry) { say("would sleep", ""); continue; }
             say("sleep", "");
             const IOReturn rc = IOPMSleepSystem(pm);

@@ -145,6 +145,8 @@ constexpr uint32_t kGuardMs = 30000u, kGuardPingS = 10u;
 volatile uint32_t gGuard = 1u, gGuardArmed;
 volatile uint32_t gHang;          // slp hang: 1 = the next sleep is never pinged, 2 = it also stands still at its first look at the key (tests of the guard)
 volatile int32_t gGuardRc;
+uint64_t gGuardAt[6][2];
+volatile uint32_t gGuardSeen;
 volatile uint8_t *gWdtVa;
 
 void wdtWr(uint32_t off, uint32_t v) {
@@ -293,6 +295,7 @@ void prepare(void) {
     guardArm();
     gPollSays = 0;
     gPollNo = 0u;
+    gGuardSeen = 0u;
     gSampleCount = 0u;
     gDrain = Drain();
     gGpuRc = opd2515_gpu_sleep_vote();
@@ -413,7 +416,12 @@ int shouldWake(uint32_t intid) {
 }
 int poll(void) {
     gPollNo = gPollNo + 1u;
-    while (gHang == 2u && gGuardArmed != 0u) {}
+    if (gHang != 0u && gGuardSeen < 6u) {   // does the hypervisor's watchdog count while the tablet sleeps?
+        (void)smcCall(kVwdtStatus, 0, 0, &gGuardAt[gGuardSeen][0], &gGuardAt[gGuardSeen][1]);
+        gGuardSeen = gGuardSeen + 1u;
+    }
+    const uint64_t t0 = nowTicks();   // awake and stuck; after 60 s this test gives up, nobody may be there to hold the power key
+    while (gHang == 2u && gGuardArmed != 0u && nowTicks() - t0 < 19200000ULL * 60u) {}
     drainSample();
     if (gPollNo * gPollMs >= 8000u) opd2515_pmic_snap(1);
     if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
@@ -778,6 +786,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "hang") == 0) {
         if (a[0]) gHang = static_cast<uint32_t>(strtoul(a, nullptr, 0)) % 3u;
         sm8845_usbcon_printf("\r\n[slp] hang=%u guard=%u: %s\r\n", gHang, gGuard, gHang && gGuard ? "the next sleep ends in a restart" : "normal");
+        for (uint32_t i = 0; i < gGuardSeen; ++i) sm8845_usbcon_printf("[slp] hang: watchdog at look %u: ctl=0x%llx since ping %llu ms\r\n", i + 1u, gGuardAt[i][0], gGuardAt[i][1]);
     } else if (strcmp(what, "vx") == 0) {
         showBlockers();
     } else if (strcmp(what, "ps") == 0) {
