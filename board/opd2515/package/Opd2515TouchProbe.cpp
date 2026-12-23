@@ -84,6 +84,10 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+// The controller itself sleeps while the panel is off, as on Android (goodix_enter_sleep: command 0x84, a reset ends it). Before, it was
+// only not read any more and kept scanning. Console: touch chipsleep [0|1].
+static volatile uint32_t gChipSleepOn = 1;
+static volatile uint32_t gChipAsleep = 0, gChipSleeps = 0, gChipWakes = 0, gChipWakeFails = 0, gChipWakeMs = 0;
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
 }
@@ -1415,6 +1419,12 @@ static int opd2515TouchUsbconCmd(const char *line) {
         }
         return 1;
     }
+    if (strncmp(arg, "chipsleep", 9) == 0 && (arg[9] == '\0' || arg[9] == ' ')) {   // touch chipsleep [0|1]
+        if (arg[9] == ' ' && (arg[10] == '0' || arg[10] == '1')) gChipSleepOn = arg[10] == '1' ? 1u : 0u;
+        sm8845_usbcon_printf("\r\n[touch] controller sleeps with the panel: on=%u asleep=%u sleeps=%u wakes=%u failed=%u last wake %u ms\r\n", gChipSleepOn, gChipAsleep,
+                             gChipSleeps, gChipWakes, gChipWakeFails, gChipWakeMs);
+        return 1;
+    }
     if (strcmp(arg, "reset") == 0) {
         if (!gTouchReady) {
             sm8845_usbcon_printf("\r\n[touch] GT9966 not ready yet\r\n");
@@ -1659,6 +1669,48 @@ bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t le
         return false;
     }
     return true;
+}
+
+__attribute__((noinline))
+static bool goodixReset(GoodixSession &s, uint8_t rbuf[4]) {
+    const uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA };
+    s.tlmmRst.wr32(0x04, 0u);
+    IOSleep(10);
+    s.tlmmRst.wr32(0x04, 2u);
+    IOSleep(5);
+    bool confirmed = false;
+    for (unsigned tries = 0; tries < 5 && !confirmed; ++tries) {
+        goodixSpiWrite(s, kGoodixBootOptAddr, wbuf, 4);
+        IOSleep(1);
+        confirmed = goodixSpiRead(s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0;
+        if (!confirmed) IOSleep(2);
+    }
+    IOSleep(120);
+    return confirmed;
+}
+
+// Touch thread only. The controller answers with its ic_info again after the reset, so a wake is only good when that can be read.
+__attribute__((noinline))
+static void goodixChipSleep(GoodixSession &s, bool sleep) {
+    if (sleep) {
+        const uint8_t pkt[6] = {0x00, 0x00, 0x04, 0x84, 0x88, 0x00};   // no answer to wait for
+        if (!s.cmdAddr || !goodixSpiWrite(s, s.cmdAddr, pkt, sizeof(pkt))) return;
+        gChipAsleep = 1u;
+        gChipSleeps = gChipSleeps + 1u;
+        return;
+    }
+    const uint64_t t0 = mach_absolute_time();
+    uint8_t rbuf[4] = {}, info[8] = {};
+    bool ok = false;
+    for (unsigned tries = 0; tries < 3u && !ok; ++tries) {
+        ok = goodixReset(s, rbuf) && goodixSpiRead(s, s.cmdAddr, info, sizeof(info), s.dummyLen);
+        if (!ok) gChipWakeFails = gChipWakeFails + 1u;
+    }
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    gChipWakeMs = static_cast<uint32_t>(ns / 1000000u);
+    gChipWakes = gChipWakes + 1u;
+    gChipAsleep = 0u;
 }
 
 __attribute__((noinline))
@@ -2129,9 +2181,11 @@ void touchBringupThread(void *, wait_result_t) {
     uint64_t lastActiveAbs = mach_absolute_time();
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            if ((gChipSleepOn != 0u) != (gChipAsleep != 0u)) goodixChipSleep(*s, gChipSleepOn != 0u);
             IOSleep(200);
             continue;
         }
+        if (gChipAsleep != 0u) goodixChipSleep(*s, false);
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
 
@@ -2203,22 +2257,8 @@ void touchBringupThread(void *, wait_result_t) {
                     pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                     ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
             } else if (act == kActReset) {
-                s->tlmmRst.wr32(0x04, 0u);
-                IOSleep(10);
-                s->tlmmRst.wr32(0x04, 2u);
-                IOSleep(5);
-                uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA }, rbuf[4] = {};
-                bool confirmed = false;
-                for (unsigned tries = 0; tries < 5; ++tries) {
-                    goodixSpiWrite(*s, kGoodixBootOptAddr, wbuf, 4);
-                    IOSleep(1);
-                    if (goodixSpiRead(*s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0) {
-                        confirmed = true;
-                        break;
-                    }
-                    IOSleep(2);
-                }
-                IOSleep(120);
+                uint8_t rbuf[4] = {};
+                const bool confirmed = goodixReset(*s, rbuf);
                 sm8845_usbcon_printf("\r\n[touch] reset done: confirm=%u rx=%02x%02x%02x%02x irq=0x%x rst=0x%x\r\n",
                                      confirmed ? 1u : 0u, rbuf[0], rbuf[1], rbuf[2], rbuf[3],
                                      s->tlmmIrq.rd32(0x04), s->tlmmRst.rd32(0x04));
