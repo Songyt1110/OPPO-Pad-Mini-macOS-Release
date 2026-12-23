@@ -24,6 +24,7 @@
 #include <string.h>
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
+#include "Opd2515UfsPark.h"
 
 // drivers/ArmCpu/ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
 struct armcpu_sleep_board {
@@ -95,6 +96,9 @@ volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
 bool gOsiOurs = false;
 volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8 | flags
+volatile uint32_t gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux, gUfsHold;   // what is stopped in the storage controller; hold = no restart when it is lost
+volatile int32_t gUfsRc[2] = {1, 1};
+volatile uint32_t gUfsLink;
 volatile uint32_t gUsbRest;     // the serial console's USB device is stopped for the sleep
 volatile int32_t gUsbRc[2];
 volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
@@ -186,6 +190,7 @@ void prepare(void) {
     gPollSays = 0;
     opd2515_buttons_sleep_begin();
     readModes(gModeBefore);
+    gUfsRc[0] = gUfsGroups ? opd2515_ufs_park(gUfsGroups) : 1;
     gVotesRc = 0;
     gOsiRc = 1;
     if (gDepth >= 2u) {
@@ -198,7 +203,7 @@ void prepare(void) {
             do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while (t - t0 < 1920u);   // 100 us
         }
         gOsiOurs = gOsiRc == 0;
-        if (gOsiOurs && gDepth == 3u) gVotesRc = opd2515_rpmh_sleep_votes_write();
+        if (gOsiOurs && gDepth == 3u && (gUfsRc[0] == 0 || gUfsGroups == 0u)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     }
 }
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
@@ -214,6 +219,9 @@ int deepWait(void) {
 void restore(void) {
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
     if (gOsiOurs) { (void)psci(0x8400000fu, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
+    gUfsRc[1] = opd2515_ufs_unpark();
+    gUfsLink = opd2515_ufs_link();
+    if ((gUfsRc[1] < 0 || (gUfsLink != 0u && (gUfsLink & 0xbu) != 0xbu)) && gUfsHold == 0u) (void)psci(0x84000009u, 0u);   // no disk: a restart beats a dead system
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again (kIOMessageSystemHasPoweredOn)
 }
@@ -476,6 +484,10 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "usb") == 0) {
         if (a[0]) gUsbRest = a[0] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[slp] usb console rests in sleep: %u, last stop=%d start=%d\r\n", gUsbRest, gUsbRc[0], gUsbRc[1]);
+    } else if (strcmp(what, "ufs") == 0) {   // slp ufs [groups] [hold]
+        if (a[0]) { gUfsGroups = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & kUfsParkAll; gUfsHold = strcmp(b, "hold") == 0 ? 1u : 0u; }
+        sm8845_usbcon_printf("\r\n[slp] ufs groups=0x%x hold=%u last park=%d unpark=%d link=0x%x now=0x%x\r\n", gUfsGroups, gUfsHold, gUfsRc[0], gUfsRc[1], gUfsLink,
+                             opd2515_ufs_link());
     } else if (strcmp(what, "crash") == 0) {
         uint32_t p[3] = {};
         opd2515_crash_plan(p);
@@ -542,7 +554,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sweep [from to] | peek <phys> [words] | raw <off> | wdt | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }
@@ -567,6 +579,7 @@ extern "C" void opd2515_sleep_init(void) {
         gStatsVa = mapWindow(kStatsPhys);
         gVxVa = mapWindow(kVxPhys);
         gWdtVa = mapWindow(kWdtPhys, 0);
+        if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
         if (gCmdCall) sm8845_usbcon_register_cmd(cmdSlp);
         uint32_t depth = 0u;
@@ -605,10 +618,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d ufs=%d/%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
-             gOsiRc, gVotesRc, gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gOsiRc, gVotesRc, gUfsRc[0], gUfsRc[1], gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count);
 }
