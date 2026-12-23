@@ -73,6 +73,14 @@ void     opd2515_gpu_agx_stat(void *line);
 void     opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx);
 void     opd2515_gpu_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
 void     opd2515_gpu_disarm_display_watch(void);
+extern volatile uint32_t opd2515_gpu_queue_limit, opd2515_gpu_render_fence, opd2515_gpu_held, opd2515_gpu_fence_early, opd2515_gpu_job_us;
+extern volatile uint64_t opd2515_gpu_render_at;
+uint32_t opd2515_gpu_frame_fence(uint32_t now, uint32_t seen);
+void     opd2515_gpu_note_frame(uint64_t at);
+void     opd2515_gpu_wake_on_input(void);
+bool     opd2515_gpu_at_limit(void);
+void     opd2515_gpu_frame_turn(uint64_t job);
+uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_agx_usbcon_dump(void);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
@@ -4715,6 +4723,53 @@ int opd2515_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size) {
     return 0;
 }
 
+// The compositor's share of the one queue: see AGXDeviceUserClient::holdBack().
+volatile uint32_t opd2515_gpu_queue_limit = 8u, opd2515_gpu_render_fence, opd2515_gpu_held, opd2515_gpu_fence_early = 1u, opd2515_gpu_job_us;
+volatile uint64_t opd2515_gpu_render_at;
+// The job a frame has to wait for: the last one handed over when the frame was, and the compositor's own last one. Not what others
+// have queued since. seen = 0: the frame's hand-over was missed, then everything up to now.
+uint32_t opd2515_gpu_frame_fence(uint32_t now, uint32_t seen) {
+    const uint32_t own = __atomic_load_n(&opd2515_gpu_render_fence, __ATOMIC_ACQUIRE);
+    if (opd2515_gpu_fence_early == 0u || seen == 0u || static_cast<int32_t>(now - seen) < 0) return now;
+    return own != 0u && static_cast<int32_t>(own - seen) > 0 && static_cast<int32_t>(now - own) >= 0 ? own : seen;
+}
+
+// The compositor hands over a frame every refresh while something moves. Its next jobs come within one such period.
+volatile uint64_t gFrameAt, gFramePeriod;
+volatile uint32_t gFrameTurns, gFrameAsked;
+void opd2515_gpu_note_frame(uint64_t at) {
+    static uint64_t most;   // 21 ms: slower than about 48 frames/s is no animation
+    if (most == 0u) nanoseconds_to_absolutetime(21ULL * NSEC_PER_MSEC, &most);
+    const uint64_t gap = at - gFrameAt;
+    uint64_t period = 0ULL;   // of the panel, not of the frames: those are late when this is needed most
+    if (gap < most) nanoseconds_to_absolutetime(NSEC_PER_SEC / opd2515_dpu_get_fps(), &period);
+    gFramePeriod = period;
+    __atomic_store_n(&gFrameAt, at, __ATOMIC_RELEASE);
+    thread_wakeup(const_cast<uint64_t *>(&gFrameAt));
+}
+// Does the GPU run as fast as it may (now or within the last 200 ms)? Below that more work gets a higher clock, and nobody has to wait.
+bool opd2515_gpu_at_limit(void) {
+    static volatile uint64_t topAt;
+    const uint64_t now = mach_absolute_time();
+    uint32_t top = gDcvs.maxOpp < gDcvs.thermalCapOpp ? gDcvs.maxOpp : gDcvs.thermalCapOpp;
+    if (top > 1u) --top;
+    if (__atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) >= top) { topAt = now; return true; }
+    uint64_t hold = 0ULL;
+    nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &hold);
+    return topAt != 0ULL && now - topAt < hold;
+}
+// Returns at once when a job of this length still fits in front of the compositor's next frame; else when that frame has been handed over.
+// Also for jobs longer than a frame: then at least one frame gets through before each. A frame that is late already comes first too, or one miss leads to the next.
+void opd2515_gpu_frame_turn(uint64_t job) {
+    const uint64_t at = __atomic_load_n(&gFrameAt, __ATOMIC_ACQUIRE), period = gFramePeriod, now = mach_absolute_time(), last = 2u * period + period / 4u;
+    gFrameAsked = gFrameAsked + 1u;
+    if (period == 0ULL || job == 0ULL || job > 4u * period || now - at >= last || now + job + period / 6u < at + period) return;
+    assert_wait_deadline(const_cast<uint64_t *>(&gFrameAt), THREAD_UNINT, at + last);
+    if (__atomic_load_n(&gFrameAt, __ATOMIC_ACQUIRE) != at) clear_wait(current_thread(), THREAD_AWAKENED);
+    else gFrameTurns = gFrameTurns + 1u;
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence) {
     if (!opd2515_gpu_agx_up() || !gSubmitLock || !gSpaceLock || !ib || !dwords || !fence || n == 0 || n > 128u) {
         return -1;
@@ -4823,6 +4878,13 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     }
     *fence = f;
     return 0;
+}
+
+// A finger or a key: the clock goes up now, not at the governor's next look (up to 16 ms, longer when it rests).
+void opd2515_gpu_wake_on_input(void) {
+    if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
+        (__atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) < 5u || __atomic_load_n(&gGpuMinbwActive, __ATOMIC_RELAXED) != 0u))
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
 void opd2515_gpu_register_display_wake(void (*cb)(void *ctx), void *ctx) {
@@ -5286,6 +5348,16 @@ static int opd2515GpuUsbconCmd(const char *line) {
         }
         sm8845_usbcon_printf("\r\n[gpu] idle_util=%u%% (50..90%%)\r\n",
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(line, "gpu queue", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {   // gpu queue [0..8] [fence 0|1]
+        const char *p = line + 9;
+        while (*p == ' ') ++p;
+        if (*p >= '0' && *p <= '8') opd2515_gpu_queue_limit = static_cast<uint32_t>(*p++ - '0');
+        while (*p == ' ') ++p;
+        if (strcmp(p, "fence 0") == 0 || strcmp(p, "fence 1") == 0) opd2515_gpu_fence_early = static_cast<uint32_t>(p[6] - '0');
+        sm8845_usbcon_printf("\r\n[gpu] queue: limit=%u (0 none, 1..7 jobs, 8 by length) held=%u behind a frame=%u of %u, last job %u us | frame fence at hand-over=%u\r\n",
+                             opd2515_gpu_queue_limit, opd2515_gpu_held, gFrameTurns, gFrameAsked, opd2515_gpu_job_us, opd2515_gpu_fence_early);
         return 1;
     }
     sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");

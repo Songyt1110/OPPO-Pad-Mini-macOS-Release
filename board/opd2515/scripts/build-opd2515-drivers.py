@@ -1831,6 +1831,38 @@ nld_patches = [
         '        return kIOReturnSuccess;\n'
         '    }',
     ),
+    # A frame waits for what was in the GPU's queue when it was handed over (and for the compositor's own last job), not for the jobs
+    # other programs have queued since.
+    (
+        '    uint64_t validatedAtMach[8];',
+        '    uint32_t validatedFence[8];   // no initializer, as above: the last GPU job when the request was validated\n'
+        '    uint32_t validatedFenceOf(const OriginalLegacySwapRequest *request) const {\n'
+        '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedFence[i];\n'
+        '        return 0;\n'
+        '    }\n'
+        '    uint64_t validatedAtMach[8];',
+    ),
+    (
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;',
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        uint32_t fence=0,done=0;\n'
+        '        if(!&native_adreno_fences || !native_adreno_fences(&fence,&done))fence=0;\n'
+        '        if(!dpout)opd2515_gpu_note_frame(mt);\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;validatedFence[i]=fence;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;validatedFence[0]=fence;',
+    ),
+    (
+        '            fenceTarget=submitted;fenceCaptured=true;',
+        '            fenceTarget=opd2515_gpu_frame_fence(submitted,validatedFenceOf(request));fenceCaptured=true;',
+    ),
+    (
+        'extern volatile uint32_t opd2515_ui_vrr_en;\n',
+        'extern volatile uint32_t opd2515_ui_vrr_en;\n'
+        'extern uint32_t opd2515_gpu_frame_fence(uint32_t now,uint32_t seen);\n'
+        'extern void opd2515_gpu_note_frame(uint64_t at);\n',
+    ),
 ]
 nld_patched = nld_orig
 for old, new in nld_patches:

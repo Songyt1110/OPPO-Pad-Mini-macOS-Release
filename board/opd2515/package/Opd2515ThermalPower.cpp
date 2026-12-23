@@ -519,6 +519,8 @@ static DdrBcmState gDdr = {
 
 static void ufsPreReadDdrBoost(void);
 static volatile uint32_t gIoFloorKhz = 1700000u;   // freq io <kHz>, 0 = off
+static volatile uint32_t gFrameFloorKhz = 1862400u;
+extern "C" void opd2515_gpu_wake_on_input(void);
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
@@ -1144,6 +1146,13 @@ static void govTickOnce() {
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
+            // Pictures in motion: the compositor's thread lives on the prime cores. Below 1.5 GHz there it misses frames (measured: 1.0 GHz 45,
+            // 1.15 GHz 8, 1.9 GHz 3, 2.7 GHz 1.5 late frames a second); the other cluster's clock does not matter.
+            if (d == 1u && fastSwapActive && !off && gFrameFloorKhz != 0u && p < 2u && gGov.shutdown.latchedReason == 0u) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gFrameFloorKhz);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -1173,6 +1182,7 @@ extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
         return;
     }
     __atomic_store_n(&gGovLastInputWakeAbs, nowAbs, __ATOMIC_RELAXED);
+    opd2515_gpu_wake_on_input();
     thread_wakeup(reinterpret_cast<event_t>(&gGovWakeEvt));
 }
 
@@ -1951,6 +1961,12 @@ static int parseStage7Cmd(const char *line) {
         uint32_t d = parseU32(p);
         uint32_t idx = parseU32(p);
         dispatchStage7(kCmdFreqSet, d, idx);
+        return 1;
+    }
+    if (strncmp(line, "freq frame ", 11) == 0) {   // kHz, 0 = no floor
+        const char *p = line + 11;
+        gFrameFloorKhz = parseU32(p);
+        sm8845_usbcon_printf("\r\n[freq] prime floor while pictures move: %u kHz\r\n", gFrameFloorKhz);
         return 1;
     }
     if (strncmp(line, "freq io ", 8) == 0) {

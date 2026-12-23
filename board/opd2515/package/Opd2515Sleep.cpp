@@ -94,7 +94,7 @@ void opd2515_buttons_wake_by_power(void);
 namespace {
 
 constexpr uint32_t kPollMs = 100u;       // the key is polled this often while its interrupt is not there,
-constexpr uint32_t kPollLazyMs = 2000u;  // and this often when it is: then only a key that is held down for long
+constexpr uint32_t kPollLazyMs = 10000u; // and this often when it is: then only a key that is held down for long (together with the watchdog's ping)
 constexpr uint32_t kReasonSource = 1u, kReasonTimer = 2u;   // enum armcpu_wake_reason
 constexpr IOOptionBits kWakeEventSource = 0x1;              // kIOPMWakeEventSource (IOPMPrivate.h)
 
@@ -142,7 +142,8 @@ constexpr uint32_t kVwdtControl = 0x86000005u, kVwdtStatus = 0x86000006u, kVwdtP
 constexpr uint64_t kWdtPhys = 0x17600000ULL;                       // qcom,wdt@17600000, Linux qcom_soc_wdt.c
 constexpr uint32_t kWdtRst = 0x04u, kWdtEn = 0x08u, kWdtSts = 0x0cu, kWdtBark = 0x10u, kWdtBite = 0x14u, kWdtHz = 32765u;
 constexpr uint32_t kGuardMs = 30000u, kGuardPingS = 10u;
-volatile uint32_t gGuard, gGuardArmed;
+volatile uint32_t gGuard = 1u, gGuardArmed;
+volatile uint32_t gHang;          // slp hang: 1 = the next sleep is never pinged, 2 = it also stands still at its first look at the key (tests of the guard)
 volatile int32_t gGuardRc;
 volatile uint8_t *gWdtVa;
 
@@ -150,6 +151,7 @@ void wdtWr(uint32_t off, uint32_t v) {
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(gWdtVa + off) : "memory");
 }
 void guardPing(void) {
+    if (gHang != 0u && gSleeping) return;
     if (gGuardArmed == 1u) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
     else if (gGuardArmed == 2u) wdtWr(kWdtRst, 1u);
 }
@@ -411,6 +413,7 @@ int shouldWake(uint32_t intid) {
 }
 int poll(void) {
     gPollNo = gPollNo + 1u;
+    while (gHang == 2u && gGuardArmed != 0u) {}
     drainSample();
     if (gPollNo * gPollMs >= 8000u) opd2515_pmic_snap(1);
     if (gSampleOn && gSampleCount < 4u && gPollNo * gPollMs >= kSampleAt[gSampleCount]) takeSample();
@@ -772,6 +775,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
             const int32_t r1 = smcCall(kVwdtSetTime, 3000, 3000, nullptr, nullptr), r2 = smcCall(kVwdtControl, 3, 0, nullptr, nullptr);
             sm8845_usbcon_printf("[slp] watchdog bites in 3 s (rc=%d %d)\r\n", r1, r2);
         }
+    } else if (strcmp(what, "hang") == 0) {
+        if (a[0]) gHang = static_cast<uint32_t>(strtoul(a, nullptr, 0)) % 3u;
+        sm8845_usbcon_printf("\r\n[slp] hang=%u guard=%u: %s\r\n", gHang, gGuard, gHang && gGuard ? "the next sleep ends in a restart" : "normal");
     } else if (strcmp(what, "vx") == 0) {
         showBlockers();
     } else if (strcmp(what, "ps") == 0) {

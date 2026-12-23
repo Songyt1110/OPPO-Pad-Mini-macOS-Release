@@ -385,6 +385,12 @@ unsigned int ml_phys_read_word(vm_offset_t paddr);
 void ml_phys_write_word(vm_offset_t paddr, unsigned int data);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
+extern volatile uint32_t opd2515_gpu_queue_limit;                      /* jobs one program may have in the queue: 0 any number, 1..7, 8 by their length */
+extern volatile uint32_t opd2515_gpu_render_fence, opd2515_gpu_held;   /* the compositor's last job; submissions held back */
+extern volatile uint64_t opd2515_gpu_render_at;
+void opd2515_gpu_frame_turn(uint64_t job);
+bool opd2515_gpu_at_limit(void);
+extern volatile uint32_t opd2515_gpu_job_us;
 void opd2515_gpu_agx_stat(void * line);
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t * max_len);     /* KFP, KFIX: the physical aperture (sptm pmap.h) */
 boolean_t pmap_valid_address(uint64_t addr);
@@ -1352,6 +1358,9 @@ class AGXDeviceUserClient : public IOUserClient
 	uint32_t cap_, count_;          /* slots, live objects; a CPU-map token is a slot's index + 1 */
 	uint64_t next_;                 /* the next handle */
 	uint32_t last_;                 /* this connection's last fence */
+	/* OPD2515 holdBack(): 1 the compositor, 2 anybody else; its latest jobs and when they were handed over; how long one takes */
+	uint32_t role_, mine_[8], mineAt_;
+	uint64_t mineWhen_[8], jobAbs_, jobSeen_;
 	uint32_t made_, imports_, submits_;     /* buffers made (of them imported), submissions: the line at its end */
 	uint64_t ibs_;
 	uint64_t look_;                 /* absolute time its submissions spent looking at its buffers' page attributes */
@@ -1404,6 +1413,7 @@ class AGXDeviceUserClient : public IOUserClient
 	AGXDeviceUserClient * link_;
 	IOReturn run(uint32_t method, const void * in, uint32_t inSize, void * out, uint32_t * outSize);
 	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
+	IOReturn holdBack(bool waited);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
 	void unmapAll(bool wait);
@@ -1412,6 +1422,29 @@ class AGXDeviceUserClient : public IOUserClient
 	void dropViews(IOMemoryDescriptor * memory);
 	uint64_t maxBytes(void);
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
+	/* OPD2515: the end of a job somebody waited for: how long it took. What came in between counts as well (the compositor's jobs), so
+	 * shorter readings weigh more. Outside lock_; two waiters at once may lose one reading. */
+	void noteJob(uint32_t f)
+	{
+		const uint64_t now = mach_absolute_time(), seen = jobSeen_;
+
+		for (uint32_t i = 0; i < 8; i++) {
+			if (mine_[i] != f || f == 0) {      /* (not its own, or handed over long ago) */
+				continue;
+			}
+			const uint64_t when = mineWhen_[i] > seen ? mineWhen_[i] : seen, took = now > when ? now - when : 1, was = jobAbs_;
+
+			if (when == 0 || took > 24ull * 200000) {       /* 200 ms: not one job */
+				break;
+			}
+			jobAbs_ = was == 0 ? took : took < was ? was - (was - took) / 4 : was + (took - was) / 32;
+			if (role_ == 2) {
+				opd2515_gpu_job_us = (uint32_t)(jobAbs_ / 24);
+			}
+			break;
+		}
+		jobSeen_ = now;
+	}
 	/* render1: one fence wait of the client's (outside lock_: atomics) */
 	void noteWait(uint64_t abs)
 	{
@@ -2327,6 +2360,77 @@ AGXDeviceUserClient::run(uint32_t method, const void * in, uint32_t inSize, void
  * The methods over the GPU half (in and out are exact records, checked). Answers as Adreno740's NativeAdrenoUserClient
  * (a8fa18f .cpp:203-784) and as Turnip's darwin backend reads them (UniXNU 9248bdac patches/mesa/turnip-darwin-kmd.patch).
  */
+/*
+ * OPD2515: the GPU works through one queue for everybody, and nothing here can interrupt a job. A program that hands over many long
+ * jobs at once puts the compositor's next frame behind all of them (measured: 8 jobs of 11 ms, 119 -> 43 frames/s on the desktop). So
+ * while the compositor draws and the GPU cannot go any faster, everybody else waits here for the oldest of its own jobs once it has
+ * enough in the queue: 1 when they are
+ * 1.5 ms or longer, else 4. Called and left with lock_ held; it is given up while waiting, as for a submission's wait_fence.
+ */
+IOReturn
+AGXDeviceUserClient::holdBack(bool waited)
+{
+	const uint32_t most = __atomic_load_n(&opd2515_gpu_queue_limit, __ATOMIC_RELAXED);
+	uint64_t recent = 0, mid = 0;
+
+	if (role_ == 0) {
+		role_ = agx_is_render_server(name_, sizeof(name_)) ? 1 : 2;
+	}
+	if (role_ == 1 || most == 0 || !opd2515_gpu_at_limit()) {
+		return kIOReturnSuccess;
+	}
+	nanoseconds_to_absolutetime(100000000ull, &recent);
+	nanoseconds_to_absolutetime(1500000ull, &mid);
+	for (uint32_t tries = 0; tries < 8; tries++) {
+		const uint64_t drew = __atomic_load_n(&opd2515_gpu_render_at, __ATOMIC_ACQUIRE);
+		const uint32_t limit = most < 8 ? most : jobAbs_ >= mid ? 1 : jobAbs_ == 0 ? 2 : 4;
+		uint32_t n = 0, first = 0;
+		const uint64_t now = mach_absolute_time();
+
+		if (drew == 0 || now - drew > recent) {
+			break;
+		}
+		for (uint32_t i = 0; i < 8; i++) {
+			if (mine_[i] == 0) {
+				continue;
+			}
+			if (gpu_->done(mine_[i])) {
+				mine_[i] = 0;
+				continue;
+			}
+			if (n++ == 0 || (int32_t)(mine_[i] - mine_[first]) < 0) {
+				first = i;
+			}
+		}
+		if (n < limit) {
+			if (n == 0 && limit == 1 && most == 8 && waited) {
+				/* a long job that would run into the compositor's next frame starts right behind that frame instead */
+				IOLockUnlock(lock_);
+				opd2515_gpu_frame_turn(jobAbs_);
+				IOLockLock(lock_);
+				if (closed_ || stopped_) {
+					return kIOReturnNotReady;
+				}
+			}
+			break;
+		}
+		const uint32_t f = mine_[first];
+		__atomic_fetch_add(&opd2515_gpu_held, 1u, __ATOMIC_RELAXED);
+		waited = true;
+		IOLockUnlock(lock_);
+		const int k = gpu_->wait(f, 500);
+		IOLockLock(lock_);
+		if (closed_ || stopped_) {
+			return kIOReturnNotReady;
+		}
+		if (k != 0) {
+			break;          /* a very slow GPU: the submission goes on as before */
+		}
+		noteJob(f);
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn
 AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AGXSubmitView * view)
 {
@@ -2612,6 +2716,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			if (k != 0) {
 				return gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
 			}
+			noteJob(f);
 		}
 		if (impinval_) {
 			/* KINV: the fence is done: the writable imports' lines before the client reads them (A740 wait -> release) */
@@ -3004,6 +3109,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		const AGXSubmitView * s = view;
 		uint32_t fence = 0;
 		int k;
+		bool waited = false;    /* OPD2515: another job of its own was still running */
 
 		if (s == NULL) {
 			/* method 5's record (KFP: methods 19 and 21 come with their view, AGXDeviceUserClient::manifest) */
@@ -3030,6 +3136,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				break;
 			}
 			if (!gpu_->done(wf)) {
+				waited = true;
 				uint32_t ms = s->wait_timeout_ns == 0 ? 0 : s->wait_timeout_ns >= 0xffffffffull * 1000000 ? 0xffffffffu :
 				    (uint32_t)((s->wait_timeout_ns + 999999) / 1000000);
 
@@ -3039,6 +3146,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 
 					k = gpu_->wait(wf, ms);
 					noteWait(mach_absolute_time() - began);         /* render1 */
+					if (k == 0) {
+						noteJob(wf);
+					}
 				}
 				IOLockLock(lock_);
 				if (closed_ || stopped_) {
@@ -3064,6 +3174,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			}
 		}
 		if (r != kIOReturnSuccess) {
+			break;
+		}
+		if ((r = holdBack(waited)) != kIOReturnSuccess) {
 			break;
 		}
 		{
@@ -3203,6 +3316,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			break;
 		}
 		last_ = fence;
+		mineWhen_[mineAt_ & 7] = mach_absolute_time();
+		__atomic_store_n(&mine_[mineAt_++ & 7], fence, __ATOMIC_RELEASE);
+		if (role_ == 1) {
+			__atomic_store_n(&opd2515_gpu_render_fence, fence, __ATOMIC_RELEASE);
+			__atomic_store_n(&opd2515_gpu_render_at, mach_absolute_time(), __ATOMIC_RELEASE);
+		}
 		if (impinval_ && invN_ != 0) {
 			/* KINV: its completion walks the list (the ring full: the oldest goes, a later fence's walk covers it) */
 			if (ipN_ == kInvPend) {

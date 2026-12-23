@@ -14,6 +14,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -608,6 +609,21 @@ class Opd2515Battery : public IOPMPowerSource {
         OSSafeReleaseNULL(sym);
     }
 
+    // A computer's port gives about 2 W: near the end the battery empties although the cable is in. Then macOS is told that it runs on the
+    // battery, so that it warns and sleeps in time.
+    uint64_t weakSince = 0;
+    bool weak = false;
+    bool weakSupply(bool plugged, int pct, int ma) {
+        const uint64_t now = mach_absolute_time();
+        if (!plugged || pct > 12 || ma > 30) { weakSince = 0; weak = false; return false; }
+        if (pct > 10 || ma > -100) { weakSince = 0; return weak; }
+        if (weakSince == 0) weakSince = now;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now - weakSince, &ns);
+        if (ns > 30ULL * NSEC_PER_SEC) weak = true;
+        return weak;
+    }
+
     void finishCycle() {
         cycles++;
         const auto has = [&](unsigned idx) -> bool { return ((validMask >> idx) & 1u) != 0; };
@@ -620,7 +636,8 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
-        const bool ext      = !ownBus && has(10) && vals[10] != 0;
+        const bool plugged  = !ownBus && has(10) && vals[10] != 0;
+        const bool ext      = plugged && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
         const bool full     = has(0) && vals[0] == 4;
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
@@ -631,10 +648,16 @@ class Opd2515Battery : public IOPMPowerSource {
         setBatteryInstalled(present);
         setExternalConnected(ext);
         setExternalChargeCapable(ext);
-        setFlag("AppleRawExternalConnected", ext);
+        setFlag("AppleRawExternalConnected", plugged);
         setIsCharging(charging);
         setFlag("FullyCharged", full);
-        setAtCriticalLevel(!ext && pct <= 5);
+        setAtWarnLevel(!ext && pct <= 10);
+        setAtCriticalLevel(!ext && pct <= 2);
+        // powerd only warns; the sleep that saves the open documents has to be asked for by the battery's driver, again at every reading
+        // (somebody who wakes the tablet has until the next one).
+        if (!ext && has(2) && pct <= 2 && cycles > 3u && mv > 0 && mv < 3700) {   // the voltage agrees
+            if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);
+        }
         setCurrentCapacity(static_cast<unsigned>(pct));
         setMaxCapacity(100u);
         if (mv > 0) setVoltage(static_cast<unsigned>(mv));
