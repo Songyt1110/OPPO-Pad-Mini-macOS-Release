@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPPO Pad Mini (OPD2515): the boot loader leaves the PCIe controller powered and clocked. This tablet has nothing on PCIe (the live device
 // tree disables it, Wi-Fi sits on the system bus), and Android switches it off as unused. Same here: our votes for its clocks go, then its
-// two power domains (gcc-alor.c: shared vote registers 0x52000.., collapse votes 0x5214c). Boot-arg opd-pcie-off=0 leaves it alone.
+// two power domains (gcc-alor.c: shared vote registers 0x52000.., collapse votes 0x5214c). Off by default until measured: boot-arg opd-pcie-off=1, or "tidy pcie off".
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
