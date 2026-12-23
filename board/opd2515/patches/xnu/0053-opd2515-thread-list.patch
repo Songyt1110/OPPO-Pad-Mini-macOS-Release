@@ -1,0 +1,64 @@
+A list of every thread and what it waits for, for the USB console (slp ps).
+
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -2051,3 +2051,59 @@
+ 	recount_processor_usage(&p->pr_recount, &usage, &idle);
+ 	return idle;
+ }
++
++/*
++ * Every thread with what it waits for and the callers that led there, for the USB console ("slp ps") when user space stands still.
++ * The same struct in the driver package, Opd2515Ps.cpp. Returns the number of rows, ~0 when the list is locked for good.
++ */
++struct opd_ps_row {
++	int32_t  pid;
++	uint32_t state, hint, idle_ms;
++	uint64_t tid, event, cont, bt[10];
++	char     name[20];
++};
++extern const char *proc_best_name(struct proc *p);
++extern int machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound, int nframes, uint32_t *thread_trace_flags);
++uint32_t opd_ps_collect(struct opd_ps_row *rows, uint32_t max);
++uint32_t
++opd_ps_collect(struct opd_ps_row *rows, uint32_t max)
++{
++	uint32_t n = 0;
++	thread_t t;
++	for (unsigned k = 0; !lck_mtx_try_lock(&tasks_threads_lock); ++k) {
++		if (k > 200u) {
++			return ~0u;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	const uint64_t now = mach_absolute_time();
++	queue_iterate(&threads, t, thread_t, threads) {
++		if (n == max) {
++			break;
++		}
++		struct opd_ps_row *r = &rows[n++];
++		bzero(r, sizeof(*r));
++		task_t task = get_threadtask(t);
++		r->pid = task ? task_pid(task) : -1;
++		struct proc *p = task ? (struct proc *)get_bsdtask_info(task) : NULL;
++		strlcpy(r->name, p ? proc_best_name(p) : "?", sizeof(r->name));
++		spl_t s = splsched();
++		thread_lock(t);
++		uint64_t ns = 0;
++		r->tid = t->thread_id;
++		r->state = (uint32_t)t->state;
++		r->hint = (uint32_t)t->block_hint;
++		absolutetime_to_nanoseconds(now > t->last_run_time ? now - t->last_run_time : 0, &ns);
++		r->idle_ms = (uint32_t)(ns / NSEC_PER_MSEC);
++		r->event = t->wait_event ? VM_KERNEL_UNSLIDE_OR_PERM(t->wait_event) : 0;
++		r->cont = t->continuation ? VM_KERNEL_UNSLIDE(t->continuation) : 0;
++		if ((t->state & (TH_WAIT | TH_RUN)) == TH_WAIT && t->kernel_stack != 0) {
++			uint32_t flags = 0;
++			(void)machine_trace_thread64(t, (char *)r->bt, (char *)(r->bt + 10), 10, &flags);
++		}
++		thread_unlock(t);
++		splx(s);
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	return n;
++}

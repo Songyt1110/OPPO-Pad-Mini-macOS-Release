@@ -12,6 +12,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include "Opd2515UfsPark.h"
 
+extern "C" void sm8845_ufs_coherent_check(void);   // kernel patch 0054
+
 namespace {
 
 constexpr uint64_t kHcPhys = 0x01d84000ULL, kGccPhys = 0x00177000ULL;
@@ -140,6 +142,7 @@ extern "C" int opd2515_ufs_unpark(void) {
     }
     waitUs(5u);
     gParked = false;
+    sm8845_ufs_coherent_check();                                      // the link still sleeps: no transfer can come before this
     if (gGroups & kUfsParkRefClk) {
         wr(gHc, kCfg1, rd(gHc, kCfg1) | kDevRefClk);
         (void)rd(gHc, kCfg1);

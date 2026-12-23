@@ -472,6 +472,29 @@ void fillVotes(void) {
     (void)opd2515_rpmh_sleep_votes_wake_as_before();
 }
 
+// ---- slp ps: every thread and what it waits for (kernel patch 0053), for the case that the kernel lives and user space stands still ----
+struct PsRow { int32_t pid; uint32_t state, hint, idleMs; uint64_t tid, event, cont, bt[10]; char name[20]; };
+extern "C" uint32_t opd_ps_collect(PsRow *rows, uint32_t max);
+void psList(void) {
+    constexpr uint32_t kMost = 2600u;
+    static PsRow *rows;
+    if (!rows) rows = static_cast<PsRow *>(IOMallocData(kMost * sizeof(PsRow)));
+    if (!rows) return;
+    const uint32_t n = opd_ps_collect(rows, kMost);
+    if (n == ~0u) { sm8845_usbcon_printf("\r\n[ps] the thread list is locked\r\n"); return; }
+    sm8845_usbcon_printf("\r\n[ps] %u threads: pid name tid state hint idle-ms event cont | callers\r\n", n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const PsRow &r = rows[i];
+        char bt[10 * 11 + 1];
+        size_t at = 0;
+        bt[0] = 0;
+        for (uint32_t k = 0; k < 10u && r.bt[k] && at < sizeof(bt); ++k) at += static_cast<size_t>(snprintf(bt + at, sizeof(bt) - at, " %llx", r.bt[k] & 0xffffffffffULL));
+        sm8845_usbcon_printf("[ps] %d %s %llx %x %u %u %llx %llx |%s\r\n", r.pid, r.name, r.tid, r.state, r.hint, r.idleMs, r.event, r.cont & 0xffffffffffULL, bt);
+        if ((i & 7u) == 7u) IOSleep(6);
+    }
+    sm8845_usbcon_printf("[ps] end\r\n");
+}
+
 // ---- Before and after a sleep ----
 // The root domain tells its priority clients about every change of what the system can do. "CPU" goes away for a real sleep and comes
 // back with any wake, also with one that leaves the screen dark and sends no "has powered on"; the older messages miss those.
@@ -751,6 +774,8 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
     } else if (strcmp(what, "vx") == 0) {
         showBlockers();
+    } else if (strcmp(what, "ps") == 0) {
+        psList();
     } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
         showVotes(what[0] == 'c');
     } else if (strcmp(what, "poll") == 0) {    // slp poll [ms]: how often the key is looked at while asleep, 0 = automatic

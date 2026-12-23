@@ -1,0 +1,607 @@
+UFS: transfers straight to and from the caller's memory (kern.opd_ufs_direct), and the controller in the coherence domain after a proof by
+reads (kern.opd_ufs_coherent). A small read is waited for awake only while few are under way.
+
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -236,9 +236,15 @@
+         return true;
+     }
+ 
+-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
+-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
+-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
++    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
++        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
++        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
++        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
++            return false;
++        }
++        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
++               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
++               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
+     }
+ 
+     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -112,6 +112,8 @@
+ 	bool write;
+ 	bool nop;
+ 	bool query;
++	uint32_t own;           /* slot number + 1 when the caller holds the slot itself */
++	vm_offset_t direct;     /* the transfer goes straight to or from this memory, not through the slot's buffer */
+ };
+ 
+ struct sm8845_ufs_run {             /* the same in the driver package, Opd2515RootWindows.cpp */
+@@ -180,6 +182,12 @@
+ int opd_ufs_read_pipe = 4;          /* kern.opd_ufs_read_pipe: commands one read may have in flight (1 = one after the other) */
+ int opd_ufs_write_pipe = 4;         /* kern.opd_ufs_write_pipe: the same for a write */
+ int opd_ufs_spin_us = 80;           /* kern.opd_ufs_spin_us: a small read (32 KB at most) is waited for awake this long, it takes 60 to 80 us */
++int opd_ufs_wb;                     /* kern.opd_ufs_wb: the flash's fast write buffer: 1 on, 0 off, < 0 refused */
++int opd_ufs_direct = 1;             /* kern.opd_ufs_direct: transfers go straight to and from the caller's memory */
++int opd_ufs_coherent;               /* kern.opd_ufs_coherent: 1, 2 = through the processors' caches, < 0 = where switching it on failed */
++uint32_t opd_ufs_coherent_lost;     /* times the translation unit had lost its settings in a sleep */
++static bool g_coh_probe;            /* the proof is running: no cache maintenance */
++static bool g_coh_probe_cmd;        /* memory holds another command than the caches */
+ uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
+ extern void opd2515_psci_idle_note_io(void);    /* osfmk/arm64/cpu.c: no deep core idle while a request is on its way */
+ 
+@@ -222,6 +230,17 @@
+ 	dsb_sy();
+ }
+ 
++/* Around a transfer. With the controller in the coherence domain only the order matters. */
++static inline void
++dma_sync(vm_offset_t va, size_t len)
++{
++	if (opd_ufs_coherent > 0 || g_coh_probe) {
++		dsb_sy();
++	} else {
++		cache_sync(va, len);
++	}
++}
++
+ static void
+ put_be32(uint8_t *p, uint32_t v)
+ {
+@@ -296,6 +315,25 @@
+ 	c->query = true;
+ }
+ 
++static const char *run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us);
++
++/* op: 3 read attribute, 5 read flag, 6 set flag, 7 clear flag; *value gets the answer */
++static const char *
++ufs_query(uint8_t op, uint8_t idn, uint32_t *value)
++{
++	struct ufs_cmd c;
++	uint8_t resp[64];
++	bzero(resp, sizeof(resp));
++	make_query_read_attr(&c, idn);
++	c.upiu[5] = op >= 6u ? 0x81 : 0x01;
++	c.upiu[12] = op;
++	const char *err = run_cmd_slot(&c, NULL, NULL, resp, 1000000ULL);
++	if (value != NULL) {
++		*value = err == NULL ? be32(resp + 20) : 0xffffffffu;
++	}
++	return err;
++}
++
+ static void
+ make_cmd(struct ufs_cmd *c, uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
+ {
+@@ -562,6 +600,38 @@
+ 	}
+ }
+ 
++/* Whole pages of wired kernel memory can be handed to the controller as they are. */
++static vm_offset_t
++ufs_direct_memory(const void *p, uint32_t len)
++{
++	const vm_offset_t va = (vm_offset_t)p;
++	if (opd_ufs_direct == 0 || va == 0 || (va & PAGE_MASK) != 0 || (len & PAGE_MASK) != 0) {
++		return 0;
++	}
++	for (uint32_t at = 0u; at < len; at += PAGE_SIZE) {
++		if (kvtophys(va + at) == 0ULL) {
++			return 0;
++		}
++	}
++	return va;
++}
++
++/* The controller forgets a request that was not answered: its memory belongs to somebody else from now on. */
++static void
++ufs_forget(uint32_t slot)
++{
++	wr32(g_hc + REG_UTRLCLR, ~(1u << slot));
++	dsb_sy();
++	for (uint64_t t0 = now_us(); (rd32(g_hc + REG_UTRLDBR) & (1u << slot)) != 0u;) {
++		if (now_us() - t0 > 1000000ULL) {
++			g_dead = true;
++			ufs_log("slot %u cannot be cleared, storage stopped\n", slot);
++			return;
++		}
++		__asm__ volatile ("yield" ::: "memory");
++	}
++}
++
+ static void
+ ufs_release_slot(uint32_t slot, bool timed_out)
+ {
+@@ -599,7 +669,9 @@
+ 	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
+ 		return "UTRL not ready";
+ 	}
+-	if (busy != NULL) {
++	if (c->own != 0u) {
++		slot = c->own - 1u;
++	} else if (busy != NULL) {
+ 		*busy = !ufs_try_slot(&slot);
+ 		if (*busy) {
+ 			return NULL;
+@@ -610,18 +682,18 @@
+ 
+ 	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+-	vm_offset_t buf  = g_slots[slot].buf_va;
++	vm_offset_t buf  = c->direct ? c->direct : g_slots[slot].buf_va;
+ 
+ 	if (c->read || c->write) {
+ 		prdt = (c->length + PAGE_SIZE - 1u) / PAGE_SIZE;
+ 		if (c->length == 0u || c->length > BUF_SIZE || prdt > PRDT_MAX) {
+-			ufs_release_slot(slot, false);
++			if (c->own == 0u) ufs_release_slot(slot, false);
+ 			return "transfer length exceeds buffer";
+ 		}
+-		if (c->write && src != NULL) {
++		if (c->write && src != NULL && !c->direct) {
+ 			memcpy((void *)buf, src, c->length);
+ 		}
+-		cache_sync(buf, c->length);
++		dma_sync(buf, c->length);
+ 	}
+ 
+ 	bzero((void *)(ucd + UCD_CMD), 32);
+@@ -651,16 +723,26 @@
+ 	memcpy(check, (const void *)(ucd + UCD_CMD), 32);
+ 	pol = current_policy();
+ 	if (!opd_ufs_permitted(check, rd32(utrd + 0u), slot, &pol)) {
+-		ufs_release_slot(slot, false);
++		if (c->own == 0u) ufs_release_slot(slot, false);
+ 		return "REFUSED by read-only whitelist";
+ 	}
+ 
+-	cache_sync(ucd, PAGE_SIZE);
++	if (g_coh_probe_cmd) {          /* memory says "block 0", the caches say "block 1" */
++		volatile uint8_t *lba = (volatile uint8_t *)(ucd + UCD_CMD + 16 + 9);
++		const uint8_t want = *lba;
++		*lba = 0;
++		cache_sync(ucd, PAGE_SIZE);
++		*lba = want;
++	}
++	dma_sync(ucd, PAGE_SIZE);
+ 
+ 	/* Mark slot in-flight and ring UTRLDBR bit for this slot */
+ 	{
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
++		if (c->own != 0u) {
++			g_q.done_mask &= ~(1u << slot);
++		}
+ 		(void)opd_ufs_q_mark_inflight(&g_q, slot);
+ 		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) == 0u) {
+ 			wr32(g_hc + REG_IS, IS_UTRCS);
+@@ -687,11 +769,15 @@
+ 	uint32_t ocs;
+ 	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+-	vm_offset_t buf  = g_slots[slot].buf_va;
++	vm_offset_t buf  = c->direct ? c->direct : g_slots[slot].buf_va;
+ 
+ 	const uint64_t spin = (c->read && c->length <= 32768u && opd_ufs_spin_us > 10) ? (uint64_t)MIN(opd_ufs_spin_us, 500) : 10ULL;
+ 	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
++	while (spin > 10ULL && now_us() - t0 < spin && (__atomic_load_n(&g_q.done_mask, __ATOMIC_ACQUIRE) & (1u << slot)) == 0u &&
++	    opd_ufs_popcount32(__atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED)) <= 2u && (rd32(g_hc + REG_UTRLDBR) & (1u << slot)) != 0u) {
++		__asm__ volatile ("isb" ::: "memory");          /* without the lock: others send meanwhile */
++	}
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+@@ -714,7 +800,7 @@
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			break;
+ 		}
+-		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= spin)) {
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -747,7 +833,10 @@
+ 		ufs_log("TIMEOUT slot=%u diag: IS=%#x IE=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n",
+ 		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+ 		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+-		ufs_release_slot(slot, true);
++		if (c->direct) {
++			ufs_forget(slot);
++		}
++		if (c->own == 0u) ufs_release_slot(slot, true);
+ 		*timed_out = true;
+ 		return "slot completion timeout";
+ 	}
+@@ -756,21 +845,22 @@
+ 		wr32(g_hc + REG_IS, IS_UTRCS);
+ 	}
+ 
++	dsb_sy();
+ 	ocs = rd32(utrd + 8u) & 0xffu;
+-	cache_sync(ucd, PAGE_SIZE);
++	dma_sync(ucd, PAGE_SIZE);
+ 	uint8_t local_resp[64];
+ 	memcpy(local_resp, (const void *)(ucd + UCD_RESP), 64);
+ 	if (resp != NULL) {
+ 		memcpy(resp, local_resp, 64);
+ 	}
+ 	if (c->read) {
+-		cache_sync(buf, c->length);
+-		if (dst != NULL && ocs == 0u) {
++		dma_sync(buf, c->length);
++		if (dst != NULL && ocs == 0u && !c->direct) {
+ 			memcpy(dst, (const void *)buf, c->length);
+ 		}
+ 	}
+ 
+-	ufs_release_slot(slot, false);
++	if (c->own == 0u) ufs_release_slot(slot, false);
+ 
+ 	if (ocs != 0u) {
+ 		ufs_log("slot%u error: OCS=%#x\n", slot, ocs);
+@@ -992,6 +1082,7 @@
+ 			put_be32(cdb + 6, (uint32_t)q->lba);
+ 			put_be32(cdb + 10, q->blocks);
+ 			make_cmd(&q->c, 0, cdb, 16, q->blocks * BLOCK_SIZE);
++			q->c.direct = ufs_direct_memory(q->dst, q->blocks * BLOCK_SIZE);
+ 			if (ufs_submit(&q->c, NULL, &q->slot, &q->t0, sent == head ? NULL : &busy) != NULL) {
+ 				rc = -1;
+ 			} else if (busy) {
+@@ -1030,6 +1121,278 @@
+ 	return rc;
+ }
+ 
++/*
++ * WriteBooster (UFS 3.1 and later): writes land in a buffer of single-level cells and move on while the link rests. The flags hold until the
++ * chip loses power; Android sets the same three at every start.
++ */
++int
++sm8845_ufs_write_booster(int on)
++{
++	static const uint8_t flags[3] = {0x0e, 0x0f, 0x10};     /* enable, flush the buffer, flush while hibernating */
++	uint32_t v[3] = {0u, 0u, 0u}, avail = 0u, size = 0u, worn = 0u;
++	if (g_dead) {
++		return -1;
++	}
++	int rc = 0;
++	for (uint32_t i = 0u; i < 3u && on >= 0; ++i) {
++		const char *err = ufs_query(on ? 6u : 7u, flags[i], NULL);
++		if (err != NULL) {
++			ufs_log("write booster: flag %#x: %s\n", flags[i], err);
++			rc = i == 0u ? -1 : rc;
++		}
++	}
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		(void)ufs_query(5u, flags[i], &v[i]);
++	}
++	(void)ufs_query(3u, 0x1d, &avail);
++	(void)ufs_query(3u, 0x1f, &size);
++	(void)ufs_query(3u, 0x1e, &worn);
++	opd_ufs_wb = rc != 0 ? rc : (int)(v[0] & 1u);
++	ufs_log("write booster: on=%u flush=%u flush asleep=%u free=%u0%% size=%u units worn=%u\n", v[0], v[1], v[2], avail, size, worn);
++	return rc;
++}
++
++/*
++ * The controller in the coherence domain ("dma-coherent" in the device tree). The boot firmware leaves its stream on a context bank with the
++ * translation off but with the attributes write back, inner shareable, so that the interconnect looks into the caches and the maintenance
++ * around every transfer is not needed (1). 2 = the same by a table of our own (every address to itself, 1 GB pieces).
++ *
++ * It is proved before it is used, by reads only: blocks 0 and 1 of the disk differ. 16 times block 1 is read into memory whose old contents
++ * lie changed in the caches (the controller's writes must reach them), and 16 times with a command that says block 1 only in the caches and
++ * block 0 in memory (its reads must look there, or writes would put old data on the disk). One miss, and everything goes back.
++ */
++#define COH_REGS 9u
++static vm_offset_t g_smmu, g_utrd_plain;
++static uint64_t *g_coh_table;
++static uint32_t g_coh_off[COH_REGS], g_coh_want[COH_REGS], g_coh_found[COH_REGS], g_coh_cb;
++
++static void
++coh_tlb_all(void)
++{
++	wr32(g_smmu + g_coh_cb + 0x618u, 0u);
++	wr32(g_smmu + g_coh_cb + 0x7f0u, 0u);
++	dsb_sy();
++	for (uint32_t n = 0u; (rd32(g_smmu + g_coh_cb + 0x7f4u) & 1u) != 0u && n < 1000000u; ++n) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++}
++
++/* Translation off, the settings, translation as asked: the last register of the list is the switch. */
++static bool
++coh_program(const uint32_t *v)
++{
++	bool ok = true;
++	wr32(g_smmu + g_coh_off[COH_REGS - 1u], g_coh_found[COH_REGS - 1u] & ~1u);
++	dsb_sy();
++	for (uint32_t i = 0u; i < COH_REGS - 1u; ++i) {
++		wr32(g_smmu + g_coh_off[i], v[i]);
++	}
++	dsb_sy();
++	coh_tlb_all();
++	const uint32_t fsr = rd32(g_smmu + g_coh_cb + 0x58u);
++	if (fsr != 0u) {
++		wr32(g_smmu + g_coh_cb + 0x58u, fsr);
++	}
++	for (uint32_t i = 0u; i < COH_REGS - 1u; ++i) {
++		const uint32_t back = rd32(g_smmu + g_coh_off[i]);
++		if (back != v[i]) {
++			ufs_log("coherent: +%#x is %#x, not %#x\n", g_coh_off[i], back, v[i]);
++			ok = false;
++		}
++	}
++	if (ok) {
++		wr32(g_smmu + g_coh_off[COH_REGS - 1u], v[COH_REGS - 1u]);
++		dsb_sy();
++		ok = rd32(g_smmu + g_coh_off[COH_REGS - 1u]) == v[COH_REGS - 1u];
++	}
++	return ok;
++}
++
++static int
++coh_prepare(void)
++{
++	if (g_coh_table != NULL) {
++		return 0;
++	}
++	if (g_smmu == 0) {
++		g_smmu = ml_io_map_unmappable(APPS_SMMU_PHYS, 0x100000, VM_WIMG_IO);
++	}
++	const uint32_t idr1 = rd32(g_smmu + 0x24u);
++	const uint32_t gr1 = (idr1 >> 31) ? 0x10000u : 0x1000u;
++	const uint32_t cbs = gr1 << (((idr1 >> 28) & 7u) + 1u);
++	const uint32_t smr = rd32(g_smmu + 0x800u), s2cr = rd32(g_smmu + 0xc00u);
++	if (smr != 0x80000060u || (s2cr >> 16) != 0u || (s2cr & 0xffu) >= (idr1 & 0xffu)) {
++		return -2;      /* not the storage controller's stream, or not translated by a bank */
++	}
++	const uint32_t bank = s2cr & 0xffu;
++	for (uint32_t i = 1u; i < 128u; ++i) {
++		const uint32_t other = rd32(g_smmu + 0x800u + 4u * i);
++		if ((other >> 31) != 0u && (rd32(g_smmu + 0xc00u + 4u * i) & 0x300ffu) == bank) {
++			return -3;      /* somebody else uses the bank too */
++		}
++	}
++	g_coh_cb = cbs + bank * gr1;
++	vm_offset_t table = 0;
++	if (kmem_alloc_contig(kernel_map, &table, PAGE_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return -4;
++	}
++	for (uint64_t gb = 2u; gb < 64u; ++gb) {        /* memory starts at 2 GB; block, AF, inner shareable, read and write, attribute 0 */
++		((uint64_t *)table)[gb] = (gb << 30) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
++	}
++	cache_sync(table, PAGE_SIZE);
++	const uint64_t pa = kvtophys(table);
++	const uint32_t off[COH_REGS] = {gr1 + 4u * bank, gr1 + 0x800u + 4u * bank, g_coh_cb + 0x10u, g_coh_cb + 0x20u, g_coh_cb + 0x24u,
++		                        g_coh_cb + 0x30u, g_coh_cb + 0x38u, g_coh_cb + 0x3cu, g_coh_cb};
++	const uint32_t want[COH_REGS] = {0x1f300u, 1u, 2u | (7u << 15), (uint32_t)pa, (uint32_t)(pa >> 32) | (0x60u << 16),
++		                         (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 25u, 0xffu, 0u, (1u << 12) | (1u << 5) | 1u};
++	for (uint32_t i = 0u; i < COH_REGS; ++i) {
++		g_coh_off[i] = off[i];
++		g_coh_want[i] = want[i];
++		g_coh_found[i] = rd32(g_smmu + off[i]);
++		ufs_log("coherent: +%#x found %#x want %#x\n", off[i], g_coh_found[i], want[i]);
++	}
++	if ((g_coh_found[COH_REGS - 1u] & 1u) != 0u) {
++		return -5;      /* a translation is in use already */
++	}
++	g_coh_table = (uint64_t *)table;
++	return 0;
++}
++
++/* Block lba (0 or 1) into the held slot 0's buffer. */
++static bool
++coh_read(uint8_t lba)
++{
++	uint8_t cdb[16], resp[64];
++	struct ufs_cmd c;
++	uint32_t slot = 0u;
++	uint64_t t0 = 0ULL;
++	bool timed_out = false;
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = 0x88;
++	cdb[9] = lba;
++	cdb[13] = 1;
++	make_cmd(&c, 0, cdb, 16, BLOCK_SIZE);
++	c.own = 1u;
++	return ufs_submit(&c, NULL, &slot, &t0, NULL) == NULL && ufs_finish(&c, slot, t0, NULL, resp, 500000ULL, &timed_out) == NULL;
++}
++
++int
++sm8845_ufs_set_coherent(int on)
++{
++	static uint32_t busy;
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || __atomic_exchange_n(&busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return -1;
++	}
++	int rc = 0;
++	if (on < 0 || on > 2 || on == opd_ufs_coherent) {
++		goto out;
++	}
++	if (on != 0 && opd_ufs_coherent > 0) {          /* from one kind to the other only by way of off */
++		rc = -1;
++		goto out;
++	}
++	rc = coh_prepare();
++	if (rc != 0) {
++		opd_ufs_coherent = rc;
++		goto out;
++	}
++	uint32_t held = 0u, slot = 0u;
++	while (held < g_qd && ufs_acquire_slot(&slot, false)) {        /* nothing is under way when all slots are ours */
++		++held;
++	}
++	if (held != g_qd) {
++		rc = -6;        /* storage is dead */
++		goto out;
++	}
++	uint8_t *got = (uint8_t *)g_slots[0].buf_va, *ref = (uint8_t *)g_slots[1].buf_va;
++	const int before = opd_ufs_coherent;
++	if (on == 0) {
++		opd_ufs_coherent = 0;
++	} else {
++		for (int b = 1; b >= 0 && rc == 0; --b) {               /* ref: block 1, then block 0 */
++			rc = coh_read((uint8_t)b) ? 0 : -7;
++			memcpy(ref + (b ? 0 : BLOCK_SIZE), got, BLOCK_SIZE);
++		}
++		if (rc == 0 && memcmp(ref, ref + BLOCK_SIZE, BLOCK_SIZE) == 0) {
++			rc = -8;
++		}
++	}
++	if (rc == 0) {
++		if (g_utrd_plain == 0) {
++			g_utrd_plain = g_utrd_io;
++		}
++		cache_sync(g_own_va, PAGE_SIZE);
++		for (uint32_t s = 0u; s < g_qd; ++s) {
++			cache_sync(g_slots[s].ucd_va, PAGE_SIZE);
++			cache_sync(g_slots[s].buf_va, BUF_SIZE);
++		}
++		if (on == 0) {
++			if (before == 2) {
++				(void)coh_program(g_coh_found);
++			}
++			g_utrd_io = g_utrd_plain;
++		} else {
++			g_utrd_io = g_own_va;           /* the request list too is looked up in the caches now */
++			g_coh_probe = true;
++			if (on == 2 && !coh_program(g_coh_want)) {
++				rc = -9;
++			}
++			for (uint32_t n = 0u; rc == 0 && n < 32u; ++n) {
++				g_coh_probe_cmd = n >= 16u;
++				memset(got, (int)(0x5au + n), BLOCK_SIZE);
++				if (!coh_read(1) || memcmp(got, ref, BLOCK_SIZE) != 0) {
++					rc = -100 - (int)n;
++				}
++			}
++			g_coh_probe_cmd = false;
++			g_coh_probe = false;
++			const uint32_t fsr = rd32(g_smmu + g_coh_cb + 0x58u);
++			if (rc == 0) {
++				opd_ufs_coherent = on;
++			} else {
++				ufs_log("coherent: no (%d), fsr=%#x far=%#x, back to cache maintenance\n", rc, fsr, rd32(g_smmu + g_coh_cb + 0x60u));
++				cache_sync(g_own_va, PAGE_SIZE);
++				cache_sync((vm_offset_t)got, BLOCK_SIZE);
++				cache_sync(g_slots[0].ucd_va, PAGE_SIZE);
++				if (on == 2) {
++					(void)coh_program(g_coh_found);
++				}
++				g_utrd_io = g_utrd_plain;
++			}
++		}
++	}
++	if (rc != 0) {
++		opd_ufs_coherent = rc;
++	}
++	for (uint32_t s = 0u; s < g_qd; ++s) {
++		ufs_release_slot(s, false);
++	}
++	ufs_log("coherent: %d\n", opd_ufs_coherent);
++out:
++	__atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
++	return rc;
++}
++
++/* After a sleep, before the first request (boot core, interrupts off): a bank that lost its settings would send transfers past the caches. */
++void sm8845_ufs_coherent_check(void);
++void
++sm8845_ufs_coherent_check(void)
++{
++	if (opd_ufs_coherent <= 0) {
++		return;
++	}
++	const uint32_t *v = opd_ufs_coherent == 2 ? g_coh_want : g_coh_found;
++	for (uint32_t i = 0u; i < COH_REGS; ++i) {
++		if (rd32(g_smmu + g_coh_off[i]) != v[i]) {
++			++opd_ufs_coherent_lost;
++			if (!coh_program(v)) {
++				g_dead = true;          /* better no disk than old data on it */
++			}
++			return;
++		}
++	}
++}
++
+ static void
+ dump_lun0_gpt(uint64_t lun0_blocks)
+ {
+@@ -1299,6 +1662,15 @@
+ 		    ms, g_qd, (lun0_blocks * BLOCK_SIZE) >> 20);
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
++	uint32_t coherent = 1u, booster = 1u;
++	(void)PE_parse_boot_argn("opd-ufs-coh", &coherent, sizeof(coherent));
++	(void)PE_parse_boot_argn("opd-ufs-wb", &booster, sizeof(booster));
++	if (coherent != 0u) {
++		(void)sm8845_ufs_set_coherent((int)coherent);
++	}
++	if (booster != 0u) {
++		(void)sm8845_ufs_write_booster(1);
++	}
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -1460,6 +1832,7 @@
+ 			put_be32(cdb + 6, (uint32_t)q->lba);
+ 			put_be32(cdb + 10, q->blocks);
+ 			make_write_cmd(&q->c, cdb, q->blocks * BLOCK_SIZE);
++			q->c.direct = ufs_direct_memory(q->src, q->blocks * BLOCK_SIZE);
+ 			const char *err = ufs_submit(&q->c, q->src, &q->slot, &q->t0, sent == head ? NULL : &busy);
+ 			if (err != NULL) {
+ 				ufs_log("WRITE(16) not sent lba=%llu cnt=%u: %s\n", q->lba, q->blocks, err);
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7254,6 +7254,34 @@
+ 
+ extern int opd_ufs_read_pipe, opd_io_shallow_us, opd_idle_predict, opd_ufs_spin_us, opd_ufs_write_pipe;
+ extern uint64_t opd_idle_shallow_cnt;
++extern int opd_ufs_direct, opd_ufs_coherent, opd_ufs_wb;
++int sm8845_ufs_write_booster(int on);
++extern uint32_t opd_ufs_coherent_lost;
++int sm8845_ufs_set_coherent(int on);
++static int
++sysctl_opd_ufs_coherent SYSCTL_HANDLER_ARGS
++{
++	int value = opd_ufs_coherent, changed = 0;
++	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++	if (err == 0 && changed) {
++		(void)sm8845_ufs_set_coherent(value);
++	}
++	return err;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd_ufs_coherent, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_opd_ufs_coherent, "I", "");
++static int
++sysctl_opd_ufs_wb SYSCTL_HANDLER_ARGS
++{
++	int value = opd_ufs_wb, changed = 0;
++	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++	if (err == 0 && changed) {
++		(void)sm8845_ufs_write_booster(value);
++	}
++	return err;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd_ufs_wb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_opd_ufs_wb, "I", "");
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_direct, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_direct, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, opd_ufs_coherent_lost, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_coherent_lost, 0, "");
+ extern uint64_t opd_ufs_retries;
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_read_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_read_pipe, 0, "");
+ SYSCTL_INT(_kern, OID_AUTO, opd_io_shallow_us, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_io_shallow_us, 0, "");

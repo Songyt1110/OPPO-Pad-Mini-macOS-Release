@@ -46,3 +46,6 @@
 0049-opd2515-strip-dev-assertions.patch
 0050-opd2515-idle-level-and-compressor-reserve.patch
 0051-opd2515-ufs-parallel-reads.patch
+0052-opd2515-idle-prediction-and-ufs-writes.patch
+0053-opd2515-thread-list.patch
+0054-opd2515-ufs-coherent-direct.patch

@@ -518,6 +518,7 @@ static DdrBcmState gDdr = {
 };
 
 static void ufsPreReadDdrBoost(void);
+static volatile uint32_t gIoFloorKhz = 1700000u;   // freq io <kHz>, 0 = off
 
 __attribute__((noinline))
 static bool ddrEnsureProbed() {
@@ -1087,6 +1088,23 @@ static void govTickOnce() {
                               agoMs > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(agoMs), off ? 1 : 0);
     }
 
+    // Storage at work (an app starts, a document opens): the processor waits for it and looks idle, but every read passes through it. A middle
+    // clock then, and the link to the storage stays awake for longer (its wake costs 0.5 ms); no rest of the link in the first minute.
+    static uint32_t lastOps = 0u, linkUs = ~0u;
+    static uint64_t ioAbs = 0ULL;
+    const uint32_t ops = static_cast<uint32_t>(sm8845_ufs_get_io_ops());
+    static uint32_t ioRun = 0u;   // ticks in a row with work: the longer it goes on, the higher the floor
+    if (ops - lastOps >= 3u) { ioAbs = nowAbs; ioRun = ioRun < 100u ? ioRun + 1u : ioRun; }
+    else if (ioRun != 0u) --ioRun;
+    lastOps = ops;
+    const uint32_t ioFloorKhz = gIoFloorKhz + (ioRun < 4u ? 0u : ioRun < 12u ? 500000u : 1000000u);
+    const bool ioActive = ioAbs != 0ULL && absDeltaMs(nowAbs, ioAbs) < 60ULL;
+    if (gIoFloorKhz != 0u) {
+        const bool lately = ioAbs != 0ULL && absDeltaMs(nowAbs, ioAbs) < 1000ULL;
+        const uint32_t us = absDeltaMs(nowAbs, 0ULL) < 60000ULL ? 0u : (!off && (uiActive || lately)) ? 100000u : 5000u;
+        if (us != linkUs && sm8845_ufs_set_auto_h8(us) == 0) linkUs = us;
+    }
+
     if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
         if (!off && (inputActive || (fastSwapActive && swapMaskOn))) {
@@ -1117,10 +1135,15 @@ static void govTickOnce() {
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
             const uint32_t prev  = gGov.dom[d].curIdx;
-            const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                                              gGov.cfg[d], gGov.dom[d],
-                                              busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
+            uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
+                                        gGov.cfg[d], gGov.dom[d],
+                                        busiest[d], domTemp[d], tceil, effShellCap,
+                                        p, uiActive, gGov.shutdown.latchedReason != 0u);
+            if (ioActive && gIoFloorKhz != 0u && p < 2u && gGov.shutdown.latchedReason == 0u) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ioFloorKhz);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
             if (next != prev) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
@@ -1928,6 +1951,12 @@ static int parseStage7Cmd(const char *line) {
         uint32_t d = parseU32(p);
         uint32_t idx = parseU32(p);
         dispatchStage7(kCmdFreqSet, d, idx);
+        return 1;
+    }
+    if (strncmp(line, "freq io ", 8) == 0) {
+        const char *p = line + 8;
+        gIoFloorKhz = parseU32(p);
+        sm8845_usbcon_printf("\r\n[freq] storage floor %u kHz\r\n", gIoFloorKhz);
         return 1;
     }
     if (strncmp(line, "freq load ", 10) == 0) {

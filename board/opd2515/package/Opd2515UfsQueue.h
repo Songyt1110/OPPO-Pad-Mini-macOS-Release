@@ -236,9 +236,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
         return true;
     }
 
-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
+    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
+        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
+        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
+        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
+            return false;
+        }
+        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
+               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
+               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
     }
 
     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {

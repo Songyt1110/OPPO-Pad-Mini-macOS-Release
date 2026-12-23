@@ -1,0 +1,234 @@
+Idle: the last rests of a core decide with the timer how deep it goes (kern.opd_idle_predict), and it stays light while storage works.
+UFS: small reads are waited for awake (kern.opd_ufs_spin_us), the pieces of a write are in flight together (kern.opd_ufs_write_pipe).
+
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -178,6 +178,8 @@
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
+ int opd_ufs_read_pipe = 4;          /* kern.opd_ufs_read_pipe: commands one read may have in flight (1 = one after the other) */
++int opd_ufs_write_pipe = 4;         /* kern.opd_ufs_write_pipe: the same for a write */
++int opd_ufs_spin_us = 80;           /* kern.opd_ufs_spin_us: a small read (32 KB at most) is waited for awake this long, it takes 60 to 80 us */
+ uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
+ extern void opd2515_psci_idle_note_io(void);    /* osfmk/arm64/cpu.c: no deep core idle while a request is on its way */
+ 
+@@ -687,6 +689,7 @@
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+ 	vm_offset_t buf  = g_slots[slot].buf_va;
+ 
++	const uint64_t spin = (c->read && c->length <= 32768u && opd_ufs_spin_us > 10) ? (uint64_t)MIN(opd_ufs_spin_us, 500) : 10ULL;
+ 	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
+ 	for (;;) {
+@@ -711,7 +714,7 @@
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			break;
+ 		}
+-		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= spin)) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -1429,28 +1432,66 @@
+ 	if (lba < g_data_win_first || lba >= g_data_win_last || count > g_data_win_last - lba) {
+ 		return -1;
+ 	}
+-	while (done < count) {
+-		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
+-		uint8_t cdb[16];
+-		uint8_t resp[64];
++	/* The pieces of one write are in flight together; the write counts as done when all of them are, in any order. */
++	struct ufs_write_piece {
+ 		struct ufs_cmd c;
+-		bzero(cdb, sizeof(cdb));
+-		cdb[0] = 0x8a; /* WRITE(16) */
+-		cdb[1] = fua ? 0x08u : 0x00u;
+-		put_be32(cdb + 2, (uint32_t)((lba + done) >> 32));
+-		put_be32(cdb + 6, (uint32_t)(lba + done));
+-		put_be32(cdb + 10, chunk);
+-		make_write_cmd(&c, cdb, chunk * BLOCK_SIZE);
+-		const char *err = run_cmd_slot(&c, NULL, in + (size_t)done * BLOCK_SIZE, resp, 5000000ULL);
++		uint32_t slot, blocks;
++		uint64_t t0, lba;
++		const uint8_t *src;
++	} p[READ_PIPE_MAX];
++	uint32_t head = 0u, sent = 0u;
++	uint32_t depth = (uint32_t)opd_ufs_write_pipe;
++	int rc = 0;
++	if (depth < 1u) depth = 1u;
++	if (depth > READ_PIPE_MAX) depth = READ_PIPE_MAX;
++	for (;;) {
++		bool stall = false;
++		while (rc == 0 && done < count && sent - head < depth && !stall) {
++			struct ufs_write_piece *q = &p[sent % READ_PIPE_MAX];
++			uint8_t cdb[16];
++			bool busy = false;
++			q->blocks = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
++			q->lba = lba + done;
++			q->src = in + (size_t)done * BLOCK_SIZE;
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x8a; /* WRITE(16) */
++			cdb[1] = fua ? 0x08u : 0x00u;
++			put_be32(cdb + 2, (uint32_t)(q->lba >> 32));
++			put_be32(cdb + 6, (uint32_t)q->lba);
++			put_be32(cdb + 10, q->blocks);
++			make_write_cmd(&q->c, cdb, q->blocks * BLOCK_SIZE);
++			const char *err = ufs_submit(&q->c, q->src, &q->slot, &q->t0, sent == head ? NULL : &busy);
++			if (err != NULL) {
++				ufs_log("WRITE(16) not sent lba=%llu cnt=%u: %s\n", q->lba, q->blocks, err);
++				rc = -1;
++			} else if (busy) {
++				stall = true;
++			} else {
++				++sent;
++				done += q->blocks;
++			}
++		}
++		if (sent == head) {
++			break;
++		}
++		struct ufs_write_piece *q = &p[head % READ_PIPE_MAX];
++		uint8_t resp[64];
++		bool timed_out = false;
++		const char *err = ufs_finish(&q->c, q->slot, q->t0, NULL, resp, 5000000ULL, &timed_out);
++		if (err != NULL && !timed_out && rc == 0) {     /* answered with an error: sent again; without an answer it may still be carried out */
++			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
++			err = run_cmd_slot_inner(&q->c, NULL, q->src, resp, 5000000ULL);
++		}
+ 		if (err != NULL) {
+-			ufs_log("WRITE(16) failed lba=%llu cnt=%u fua=%d: %s\n", lba + done, chunk, fua, err);
+-			return -1;
++			ufs_log("WRITE(16) failed lba=%llu cnt=%u fua=%d: %s\n", q->lba, q->blocks, fua, err);
++			rc = -1;
++		} else {
++			__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&g_write_blocks, q->blocks, __ATOMIC_RELAXED);
+ 		}
+-		__atomic_fetch_add(&g_write_ops, 1u, __ATOMIC_RELAXED);
+-		__atomic_fetch_add(&g_write_blocks, chunk, __ATOMIC_RELAXED);
+-		done += chunk;
++		++head;
+ 	}
+-	return 0;
++	return rc;
+ }
+ 
+ int
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7252,8 +7252,13 @@
+ extern int opd_user_ssbs;
+ SYSCTL_INT(_kern, OID_AUTO, opd_user_ssbs, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_user_ssbs, 0, "");
+ 
+-extern int opd_ufs_read_pipe, opd_io_shallow_us;
++extern int opd_ufs_read_pipe, opd_io_shallow_us, opd_idle_predict, opd_ufs_spin_us, opd_ufs_write_pipe;
++extern uint64_t opd_idle_shallow_cnt;
+ extern uint64_t opd_ufs_retries;
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_read_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_read_pipe, 0, "");
+ SYSCTL_INT(_kern, OID_AUTO, opd_io_shallow_us, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_io_shallow_us, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, opd_idle_predict, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_idle_predict, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_spin_us, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_spin_us, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_write_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_write_pipe, 0, "");
++SYSCTL_QUAD(_kern, OID_AUTO, opd_idle_shallow, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_idle_shallow_cnt, "");
+ SYSCTL_QUAD(_kern, OID_AUTO, opd_ufs_retries, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_retries, "");
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1359,7 +1359,17 @@
+ static uint64_t opd_psci_res_ss3;
+ static uint64_t opd_psci_ui_until;
+ static uint64_t opd_psci_io_until;
+-int opd_io_shallow_us = 0;      /* kern.opd_io_shallow_us: after a storage request no core goes into C4 for this long (its exit takes longer than a small read) */
++int opd_io_shallow_us = 2000;      /* kern.opd_io_shallow_us: after a storage request no core goes into C4 for this long (its exit takes longer than a small read) */
++/*
++ * How long a core will rest is not only up to its next timer: storage, touch, graphics and messages end the rest much earlier, and leaving C4
++ * takes 0.13 ms, a cluster's CL5 2 ms, SS3 4.4 ms. As Linux's menu and teo governors do, the last eight rests of the core are looked at:
++ * most of them shorter than a state is worth: a lighter state, with the timer set to look again soon.
++ */
++int opd_idle_predict = 1;       /* kern.opd_idle_predict */
++uint64_t opd_idle_shallow_cnt;  /* kern.opd_idle_shallow: rests kept light by the history */
++#define OPD_IDLE_HIST 8u
++static uint32_t opd_idle_hist[OPD_PSCI_CPUS][OPD_IDLE_HIST];
++static uint8_t opd_idle_pos[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_wfi_cnt[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_c4_cnt[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_cl5_cnt[OPD_PSCI_CPUS];
+@@ -1534,6 +1544,22 @@
+ 	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
+ }
+ 
++static inline void
++opd_idle_note(unsigned cpu, uint64_t dt)
++{
++	opd_idle_hist[cpu][opd_idle_pos[cpu]++ % OPD_IDLE_HIST] = dt > 0xffffffffULL ? 0xffffffffu : (uint32_t)dt;
++}
++
++static inline unsigned
++opd_idle_below(unsigned cpu, uint64_t limit)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < OPD_IDLE_HIST; ++i) {
++		n += opd_idle_hist[cpu][i] < limit;
++	}
++	return n;
++}
++
+ void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
+ void
+ opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
+@@ -1541,8 +1567,19 @@
+ 	const uint32_t mode = __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
+ 	const uint64_t now = mach_absolute_time();
++	uint64_t cut = 0;       /* a light rest ends after this time at the latest, to look again */
+ 	if (cpu < OPD_PSCI_CPUS && mode >= 1u) {
+-		if (now < __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED) || now < __atomic_load_n(&opd_psci_io_until, __ATOMIC_RELAXED)) {
++		const uint64_t ui = __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED);
++		const uint64_t io = __atomic_load_n(&opd_psci_io_until, __ATOMIC_RELAXED);
++		const uint64_t until = ui > io ? ui : io;
++		const uint64_t res0 = opd_psci_res_c4[0];
++		if (now < until) {
+ 			opd_psci_ui_skips[cpu]++;
++			if (opd_idle_predict && pop > until + res0) {
++				cut = until - now + res0 / 8u;  /* then down into the state it is worth */
++			}
++		} else if (opd_idle_predict && pop > now + res0 && opd_idle_below(cpu, res0) >= 5u) {
++			__atomic_fetch_add(&opd_idle_shallow_cnt, 1ULL, __ATOMIC_RELAXED);
++			cut = MIN(2u * res0, pop - now);        /* a rest that lasts longer counts as a long one next time */
+ 		} else if (pop > now) {
+ 			const uint64_t rem = pop - now;
+ 			const unsigned big = (unsigned)(((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xffULL) != 0ULL);
+@@ -1555,7 +1592,8 @@
+ 				const uint32_t idle = __atomic_fetch_or(&opd_psci_idle_mask, bit, __ATOMIC_ACQ_REL) | bit;
+ 				uint32_t param = OPD_PSCI_STATE_C4;
+ 				uint32_t chosen = 1u;
+-				if (mode >= 2u && __atomic_load_n(&opd_psci_osi_enabled, __ATOMIC_ACQUIRE) != 0u) {
++				if (mode >= 2u && __atomic_load_n(&opd_psci_osi_enabled, __ATOMIC_ACQUIRE) != 0u &&
++				    (!opd_idle_predict || opd_idle_below(cpu, opd_psci_res_cl5 / 2u) < 5u)) {
+ 					const uint32_t cl0 = __atomic_load_n(&opd_psci_cl_mask[0], __ATOMIC_RELAXED);
+ 					const uint32_t cl1 = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
+ 					const uint32_t all = (cl0 | cl1) & 0xffu;
+@@ -1589,6 +1627,7 @@
+ 				__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
+ 				const uint64_t dt = mach_absolute_time() - now;
+ 				if (r == 0) {
++					opd_idle_note(cpu, dt);
+ 					opd_psci_fail[cpu] = 0;   /* only failures in a row take the level away for good */
+ 					if (chosen == 3u) { opd_psci_ss3_cnt[cpu]++; opd_psci_ss3_time[cpu] += dt; }
+ 					else if (chosen == 2u) { opd_psci_cl5_cnt[cpu]++; opd_psci_cl5_time[cpu] += dt; }
+@@ -1604,7 +1643,16 @@
+ 	}
++	if (cut != 0) {
++		ml_set_decrementer((uint32_t)cut);
++	}
+ 	__builtin_arm_wfi();
++	if (cut != 0) {         /* the core's own timer again */
++		const uint64_t t = mach_absolute_time();
++		ml_set_decrementer(pop > t ? (uint32_t)MIN(pop - t, 0x7fffffffULL) : 1u);
++	}
+ 	if (cpu < OPD_PSCI_CPUS) {
++		const uint64_t dt = mach_absolute_time() - now;
+ 		opd_psci_wfi_cnt[cpu]++;
+-		opd_psci_wfi_time[cpu] += mach_absolute_time() - now;
++		opd_psci_wfi_time[cpu] += dt;
++		opd_idle_note(cpu, dt);
+ 	}
+ }
