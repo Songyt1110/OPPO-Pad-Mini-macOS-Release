@@ -451,8 +451,9 @@ constexpr RailVote kRailVotes[] = {
     {"C1A_E0", 4u, 0u, 1u}, {"C8A_E0", 4u, 0u, 1u}, {"C11A_E0", 4u, 0u, 1u},   // clock buffers
     {"xo.lvl", 0u, 0u, 3u}, {"mx.lvl", 0u, 0u, 7u}, {"mxc.lvl", 0u, 0u, 7u}, {"cx.lvl", 0u, 0u, 6u}, {"mmcx.lvl", 0u, 0u, 6u}};
 // The display controller, its clocks and the link to the panel are on the mmcx rail: at 0 all their registers are lost, at the retention level
-// their clock generators stop, and the picture stays black after the wake either way. The rail keeps its level unless the display is rebuilt.
-uint32_t gDispOff = 0u;   // slp disp, boot-arg opd-sleep-disp
+// their clock generators stop, and the picture stays black after the wake either way. So the display is switched off in order before and
+// rebuilt after (Opd2515DispCold.cpp); when that is refused the rail keeps its level.
+uint32_t gDispOff = 1u;   // slp disp, boot-arg opd-sleep-disp
 int gDispRc[2] = {1, 1};   // stored before the last sleep, rebuilt after it
 volatile uint32_t gVotesByHand;   // the console changed the table
 void fillVotes(void) {
