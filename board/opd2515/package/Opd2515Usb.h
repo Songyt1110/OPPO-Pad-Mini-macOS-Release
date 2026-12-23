@@ -61,6 +61,9 @@ int  sm8845_usbcon_resume_from_host(void);
 int  sm8845_usbcon_is_configured(void);
 void opd2515_pm_set_usb_host_active(int active);
 
+// Platform sleep: 1 stops and disconnects the serial console's USB device, 0 brings it back. Nothing happens in host mode.
+int  opd2515_usb_console_sleep(int rest);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,8 @@
 
 #define QCOM_SCM_SVC_PIL 0x02u
 #define QCOM_SCM_PAS_INIT_IMAGE 0x01u
+#define QCOM_SCM_SVC_BOOT 0x01u
+#define QCOM_SCM_BOOT_SDI_CONFIG 0x09u   /* what happens to the memory after a crash */
 #define QCOM_SCM_SVC_IO 0x05u   /* registers only the secure world may touch */
 #define QCOM_SCM_IO_READ 0x01u
 #define QCOM_SCM_IO_WRITE 0x02u

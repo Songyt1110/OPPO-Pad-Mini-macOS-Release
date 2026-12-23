@@ -1746,3 +1746,20 @@ extern "C" __attribute__((noinline)) void opd2515_usb_format_status(char *buf, u
              cid, partnerName(partner), dfp ? 1u : 0u, cableLive ? 1u : 0u, deny,
              dpO, dpP, dpH);
 }
+
+extern "C" int opd2515_usb_console_sleep(int rest) {
+    static bool ours = false;   // called by the sleep code only, one call at a time
+    if (rest) {
+        if (ours) return 0;
+        if (__atomic_exchange_n(&gUsb.hostBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return -16;   // held until the wake: no host mode meanwhile
+        const int rc = __atomic_load_n(&gUsb.hostActive, __ATOMIC_ACQUIRE) ? -16 : sm8845_usbcon_suspend_for_host();
+        ours = rc == 0;
+        if (!ours) __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+        return rc;
+    }
+    if (!ours) return 0;
+    const int rc = sm8845_usbcon_resume_from_host();
+    ours = false;
+    __atomic_store_n(&gUsb.hostBusy, 0u, __ATOMIC_RELEASE);
+    return rc;
+}

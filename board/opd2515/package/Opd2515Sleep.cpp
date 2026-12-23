@@ -57,6 +57,8 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 int  opd2515_qmp_send(const char *msg);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
+int opd2515_usb_console_sleep(int rest);
+void opd2515_crash_plan(uint32_t out[3]);
 int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count);
 int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
 void opd2515_rpmh_sleep_votes_clear(void);
@@ -92,6 +94,8 @@ volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
 bool gOsiOurs = false;
 volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8 | flags
+volatile uint32_t gUsbRest;     // the serial console's USB device is stopped for the sleep
+volatile int32_t gUsbRc[2];
 volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
@@ -250,6 +254,7 @@ void goDown(void) {
     opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
     gAudioRc = opd2515_audio_sleep(1);
     IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
+    gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
     if (gLateCall) {
         uint64_t when = 0;
         clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
@@ -263,6 +268,7 @@ void comeUp(const char *how) {
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
+    gUsbRc[1] = opd2515_usb_console_sleep(0);
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     IOPMrootDomain *root = IOService::getPMRootDomain();
@@ -443,6 +449,18 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (gWdtVa) sm8845_usbcon_printf("[slp] soc watchdog: en=0x%x sts=0x%x bark=0x%x bite=0x%x\r\n", rd32(gWdtVa, kWdtEn), rd32(gWdtVa, kWdtSts),
                                          rd32(gWdtVa, kWdtBark), rd32(gWdtVa, kWdtBite));
         sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc);
+    } else if (strcmp(what, "usb") == 0) {
+        if (a[0]) gUsbRest = a[0] == '1' ? 1u : 0u;
+        sm8845_usbcon_printf("\r\n[slp] usb console rests in sleep: %u, last stop=%d start=%d\r\n", gUsbRest, gUsbRc[0], gUsbRc[1]);
+    } else if (strcmp(what, "crash") == 0) {
+        uint32_t p[3] = {};
+        opd2515_crash_plan(p);
+        sm8845_usbcon_printf("\r\n[slp] crash plan: dload=0x%x sdi rc=%d/%u\r\n", p[0], static_cast<int32_t>(p[1]), p[2]);
+        if (strcmp(a, "now") == 0) {   // the hypervisor's watchdog runs out: tests that a crash restarts by itself
+            (void)smcCall(kVwdtControl, 2, 0, nullptr, nullptr);
+            const int32_t r1 = smcCall(kVwdtSetTime, 3000, 3000, nullptr, nullptr), r2 = smcCall(kVwdtControl, 3, 0, nullptr, nullptr);
+            sm8845_usbcon_printf("[slp] watchdog bites in 3 s (rc=%d %d)\r\n", r1, r2);
+        }
     } else if (strcmp(what, "vx") == 0) {
         showBlockers();
     } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
@@ -474,7 +492,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | raw <off> | wdt | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | raw <off> | wdt | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }

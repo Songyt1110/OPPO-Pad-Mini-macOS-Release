@@ -759,8 +759,11 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
 // The boot firmware leaves "download mode" on, and the running system has to switch it off (Android does). While it is on, a
 // crash of the SoC or a watchdog bite stops in the USB memory dump mode (05c6:900e, black screen) until somebody holds the
 // power key. Off, the same crash simply restarts. qcom,dload-mode = <&tcsr 0x19000>, written through the secure world.
+// The second half is SDI, the boot code that keeps the memory for a dump after a watchdog reset: Linux switches it off together
+// with the watchdog's debug mode (qcom_scm_disable_sdi). With only the first half done such a crash still stopped in dump mode.
 constexpr uint64_t kDloadModePhys = 0x01fd9000ULL;
 constexpr uint32_t kDloadModeBits = 0x31u;   // 0x01 EDL, 0x10 full dump, 0x20 minidump
+uint32_t gCrashPlan[3] = {~0u, ~0u, ~0u};   // download mode bits, answer and result of the SDI call
 void crashRestartsInsteadOfDump() {
     uint32_t keep = 0;
     PE_parse_boot_argn("opd-crash-dump", &keep, sizeof(keep));
@@ -773,8 +776,13 @@ void crashRestartsInsteadOfDump() {
     }
     const ScmResult wr = callScmSvc(QCOM_SCM_SVC_IO, QCOM_SCM_IO_WRITE, two, kDloadModePhys, before.x1 & ~static_cast<uint64_t>(kDloadModeBits), 0);
     const ScmResult after = callScmSvc(QCOM_SCM_SVC_IO, QCOM_SCM_IO_READ, one, kDloadModePhys, 0, 0);
-    sm8845_usbcon_printf("[rproc] crash dump mode: 0x%llx -> 0x%llx (write rc=%lld), a crash restarts now\r\n",
-                         (unsigned long long)before.x1, (unsigned long long)after.x1, (long long)wr.x0);
+    const ScmResult sdi = callScmSvc(QCOM_SCM_SVC_BOOT, QCOM_SCM_BOOT_SDI_CONFIG, two, 1, 0, 0);   // watchdog debug off, SDI off
+    gCrashPlan[0] = static_cast<uint32_t>(after.x1);
+    gCrashPlan[1] = static_cast<uint32_t>(sdi.x0);
+    gCrashPlan[2] = static_cast<uint32_t>(sdi.x1);
+    sm8845_usbcon_printf("[rproc] crash dump mode: 0x%llx -> 0x%llx (write rc=%lld), sdi off rc=%lld/%llu, a crash restarts now\r\n",
+                         (unsigned long long)before.x1, (unsigned long long)after.x1, (long long)wr.x0, (long long)sdi.x0,
+                         (unsigned long long)sdi.x1);
 }
 
 void cleanToPoc(const void *start, size_t length) {
@@ -3874,6 +3882,10 @@ static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned 
 
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void) {
     return __atomic_load_n(&gRpmhDone0Cnt, __ATOMIC_RELAXED);
+}
+
+extern "C" void opd2515_crash_plan(uint32_t out[3]) {
+    for (unsigned i = 0; i < 3u; ++i) out[i] = gCrashPlan[i];
 }
 
 static OpdVrmAggregator gVrmAgg = {};
