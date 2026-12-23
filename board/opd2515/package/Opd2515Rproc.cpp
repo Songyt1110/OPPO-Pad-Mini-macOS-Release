@@ -4130,6 +4130,7 @@ struct RpmhSleepVote { uint32_t addr, sleep, wake; };
 static constexpr uint32_t kSleepTcs = 3u, kWakeTcs = 5u, kSetTcs = 2u, kSleepVoteCap = 32u;
 static RpmhSleepVote gSleepVotes[kSleepVoteCap];
 static uint32_t gSleepVoteCount = 0u;
+static uint8_t gSleepVoteSeen[kSleepVoteCap];   // after the last sleep: command status of the sleep set (low half) and the wake set
 
 extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake) {
     uint32_t base = 0u;
@@ -4153,6 +4154,8 @@ extern "C" void opd2515_rpmh_sleep_votes_clear(void) {
     gSleepVoteCount = 0u;
     IOLockUnlock(gRpmhLock);
 }
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i) { return i < kSleepVoteCap ? gSleepVoteSeen[i] : 0u; }
 
 extern "C" uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake) {
     if (i < gSleepVoteCount) { *addr = gSleepVotes[i].addr; *sleep = gSleepVotes[i].sleep; *wake = gSleepVotes[i].wake; }
@@ -4183,6 +4186,9 @@ extern "C" int opd2515_rpmh_sleep_votes_write(void) {
     for (uint32_t t = 0u; t < kSetTcs; ++t) {
         const uint32_t have = gSleepVoteCount > 16u * t ? gSleepVoteCount - 16u * t : 0u;
         const uint32_t mask = have >= 16u ? 0xffffu : (1u << have) - 1u;
+        // Every wake command has to be done before the next one and before the processor runs (bcm-voter.c, tcs_wait): without this the
+        // registers behind the configuration network were read while it was still off, which ends in a reset of the SoC.
+        mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * (kWakeTcs + t) + l.wait_for_cmpl, mask);
         mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * (kSleepTcs + t) + l.cmd_enable, mask);
         mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * (kWakeTcs + t) + l.cmd_enable, mask);
     }
@@ -4191,6 +4197,13 @@ extern "C" int opd2515_rpmh_sleep_votes_write(void) {
 
 extern "C" void opd2515_rpmh_sleep_votes_drop(void) {
     if (!gRscW.va) return;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t i = 0u; i < gSleepVoteCount && l.cmd_data == 0x3cu; ++i) {   // RSC_DRV_CMD_STATUS, 0x40 in layout 3
+        const uint32_t at = kRscTcsOff + l.cmd_stride * (i % 16u) + 0x40u;
+        const uint32_t s = mmioRd32(gRscW.va, at + l.tcs_stride * (kSleepTcs + i / 16u)), w = mmioRd32(gRscW.va, at + l.tcs_stride * (kWakeTcs + i / 16u));
+        const auto squeeze = [](uint32_t v) { return (v & 1u) | ((v >> 7) & 2u) | ((v >> 14) & 4u); };   // issued (0), sent (8), completed (16)
+        gSleepVoteSeen[i] = static_cast<uint8_t>(squeeze(s) | (squeeze(w) << 4));
+    }
     for (uint32_t t = kSleepTcs; t < kWakeTcs + kSetTcs; ++t) {
         mmioWr32(gRscW.va, kRscTcsOff + gRscLayout.tcs_stride * t + gRscLayout.cmd_enable, 0u);
     }

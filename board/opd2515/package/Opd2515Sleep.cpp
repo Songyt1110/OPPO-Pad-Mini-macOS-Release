@@ -63,6 +63,7 @@ int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t
 int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
 void opd2515_rpmh_sleep_votes_clear(void);
 uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake);
+uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i);
 int  opd2515_rpmh_sleep_votes_write(void);
 void opd2515_rpmh_sleep_votes_drop(void);
 int  opd2515_rpmh_read(const char *name, uint32_t off, uint32_t *out);
@@ -488,7 +489,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         const uint32_t n = opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w);
         for (uint32_t i = 0; i < n; ++i) {
             (void)opd2515_rpmh_sleep_vote_get(i, &addr, &s, &w);
-            sm8845_usbcon_printf("[slp] vote %u: 0x%05x sleep=0x%08x wake=0x%08x\r\n", i, addr, s, w);
+            sm8845_usbcon_printf("[slp] vote %u: 0x%05x sleep=0x%08x wake=0x%08x seen=0x%02x\r\n", i, addr, s, w, opd2515_rpmh_sleep_vote_seen(i));
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
