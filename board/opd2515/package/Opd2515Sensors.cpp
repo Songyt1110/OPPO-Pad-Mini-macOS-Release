@@ -26,6 +26,7 @@ extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, siz
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" bool opd2515_dpu_als_held(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -278,7 +279,7 @@ static void dispatchHallScreenAction(int wantOff) {
 __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
-    if (opd2515_buttons_is_screen_off()) {
+    if (opd2515_buttons_is_screen_off() || opd2515_dpu_als_held()) {
         gSns->alsState.lastRawMilliLux = rawMilliLux;
         return;
     }
@@ -1631,6 +1632,10 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
     if (outHallOn) *outHallOn = gSns->hallState.enabled ? 1u : 0u;
     if (outHallClosed) *outHallClosed = (gSns->hallState.initialized && gSns->hallState.closed) ? 1u : 0u;
     return 1;
+}
+
+extern "C" int opd2515_sensors_als_enabled(void) {
+    return gSns && gSns->alsState.enabled ? 1 : 0;
 }
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {

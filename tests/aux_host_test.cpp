@@ -70,9 +70,16 @@ void testAutoBrightness() {
     autoBrightnessInit(st, 55u);
     st.enabled = true;
 
-    // Verify under-OLED leakage compensation (~65 lux at 40%)
-    assert(compensateUnderOledLux(397670, 40u) == 397670 - 64000);
+    // One room (about 22 lux), measured at 20/40/60/80% panel level
+    const struct { uint32_t pct; int32_t raw; } kRoom[] = {
+        { 5u, 22465 }, { 20u, 26805 }, { 40u, 40492 }, { 60u, 64083 }, { 80u, 101479 }
+    };
+    for (const auto &r : kRoom) {
+        const int32_t comp = compensateUnderOledLux(r.raw, r.pct);
+        assert(comp > 21000 && comp < 25000);
+    }
     assert(compensateUnderOledLux(10000, 50u) == 0);
+    assert(compensateUnderOledLux(200000, 100u) == 71000);
     assert(luxToBrightnessPct(0) == 8u);
     assert(luxToBrightnessPct(200000) == 46u);
     assert(luxToBrightnessPct(5000000) == 100u);

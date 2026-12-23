@@ -7,6 +7,28 @@
 #include "../board/opd2515/package/Opd2515Backlight.h"
 using namespace opd2515_disp;
 
+static void test_native_level() {
+    using namespace opd2515_bl;
+    NativeLevel st = {};
+    assert(!nativeRequest(st, 24u, 40u, false).manual); // first report only records macOS's level
+    assert(!nativeRequest(st, 30u, 40u, false, true).manual && st.osPct == 30u); // its first fade
+    assert(nativeRequest(st, 24u, 40u, true).manual); // the slider
+    // Idle dimming from macOS's 24% never lights the panel above the sensor's 8%
+    uint32_t live = 8u;
+    for (uint32_t r = 24u; r >= 5u; --r) {
+        const NativeResult n = nativeRequest(st, r, live, false);
+        assert(!n.manual && n.pct <= live);
+        live = n.pct;
+    }
+    assert(st.dimmed);
+    // A touch undims back to the sensor's level
+    for (uint32_t r = 6u; r <= 24u; ++r) { const NativeResult n = nativeRequest(st, r, live, true); assert(!n.manual); live = n.pct; }
+    assert(!st.dimmed && live == 8u);
+    // The user moves the slider
+    const NativeResult n = nativeRequest(st, 50u, live, true);
+    assert(n.manual && n.pct == 50u && st.osPct == 50u);
+}
+
 static void test_fps_modes_and_batches() {
     assert(findModeByHz(144u) && findModeByHz(144u)->timingId == kTimingId144Hz && findModeByHz(144u)->dcs2fVal == 0x00u);
     assert(findModeByHz(120u) && findModeByHz(120u)->timingId == kTimingId120Hz && findModeByHz(120u)->dcs2fVal == 0x01u);
@@ -135,6 +157,7 @@ static void testNativeBrightness() {
 }
 
 int main() {
+    test_native_level();
     testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();
