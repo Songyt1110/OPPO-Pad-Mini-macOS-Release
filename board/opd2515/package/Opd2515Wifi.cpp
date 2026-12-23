@@ -55,6 +55,7 @@ using opd2515_wpa2::parseRsnGroupCipher;
 
 // The Wi-Fi processor has our leave to power down (system sleep). Its registers do not answer then, so nobody touches them.
 bool gSocAsleep = false;
+volatile uint32_t gSocDone = 0u;         // changes of gSocAsleep that are finished
 volatile uint32_t gSocSleepMode = 1u;   // 0 idle power save only, 1 firmware suspended too (as Android does), 2 processor off
 volatile uint32_t gHtcEp0Last = 0u, gHtcEp0Seq = 0u, gFwResumeSeq = 0u;
 volatile uint32_t gSocWantAsleep = 0u, gSocSleeps = 0u, gSocWakeFails = 0u, gSocBlocked = 0u;
@@ -5521,10 +5522,12 @@ bool wifiSocTick() {
             if (sMode == 1u) (void)opd2515_wpss_smp2p_power_save(1);
         }
         gSocSleeps = gSocSleeps + 1u;
+        __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
         sm8845_usbcon_printf("[wifi] processor may sleep now (mode=%u idlePs=%u suspend answer=%u%s rc=%d awdl=%u)\r\n", sMode, ps ? 1u : 0u, answer,
                              answer == kHtcMsgSuspendDone ? " done" : (answer == kHtcMsgSuspendRefused ? " refused" : ""), rc, sAwdlWasUp ? 1u : 0u);
         return true;
     }
+    __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
     if (sMode == 2u) {   // it was off: the recovery path starts it like after a crash
         sm8845_usbcon_printf("[wifi] processor was off, starting it\r\n");
         if (sAwdlWasUp) {
@@ -6023,10 +6026,12 @@ extern "C" bool opd2515_wifi_teardown_pending(void) {
 
 // System sleep (1) and wake (0): let the Wi-Fi processor power down, or get it back. Waits for the worker to do it.
 extern "C" int opd2515_wifi_soc_sleep(int asleep) {
+    const uint32_t done = __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE);
+    if (socAsleep() == (asleep != 0)) { __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE); return 0; }
     __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE) || !gWifi.autoInitDone || recovering()) return -19;
     for (uint32_t ms = 0; ms < 3000u; ms += 10u) {
-        if (socAsleep() == (asleep != 0)) return 0;
+        if (socAsleep() == (asleep != 0) && __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE) != done) return 0;
         IOSleep(10);
     }
     return -60;

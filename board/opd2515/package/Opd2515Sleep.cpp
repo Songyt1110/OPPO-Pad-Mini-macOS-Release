@@ -91,6 +91,7 @@ volatile uint32_t gDepth = 0u;
 volatile uint32_t gDeepWaits, gDeepRefused;
 volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
 bool gOsiOurs = false;
+volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8 | flags
 volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
@@ -231,48 +232,78 @@ const char *wokeBy(uint32_t reason) {
     return reason == 3u ? "interrupt storm" : "nothing";
 }
 
-IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+// ---- Before and after a sleep ----
+// The root domain tells its priority clients about every change of what the system can do. "CPU" goes away for a real sleep and comes
+// back with any wake, also with one that leaves the screen dark and sends no "has powered on"; the older messages miss those.
+volatile uint32_t gDown;          // the parts are put to rest
+thread_call_t gLateCall;
+constexpr uint32_t kLateMs = 20000u;
+
+void goDown(void) {
+    if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
+    gEntriesBefore = armcpu_sleep_stats.entries;
+    gDeepWaits = 0u;
+    gDeepRefused = 0u;
+    gDeepLastErr = 0;
+    __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
+    opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
+    gAudioRc = opd2515_audio_sleep(1);
+    IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
+    if (gLateCall) {
+        uint64_t when = 0;
+        clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
+        thread_call_enter_delayed(gLateCall, when);
+    }
+}
+
+void comeUp(const char *how) {
+    if (__atomic_exchange_n(&gDown, 0u, __ATOMIC_ACQ_REL) == 0u) return;
+    if (gLateCall) (void)thread_call_cancel(gLateCall);
+    __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
+    guardOff();
+    const uint32_t reason = armcpu_sleep_stats.last_reason;
+    const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
+    if (slept && root) root->requestUserActive(root, reason == kReasonSource ? "opd2515 power key" : "opd2515 wake timer");
+    if (slept && reason == kReasonSource) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    (void)opd2515_audio_sleep(0);
+    opd2515_wifi_net_sleep(0);
+    IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
+    sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s)\r\n", wokeBy(reason),
+                         counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
+}
+
+// The sleep did not happen, or its end was not announced: this runs only in a system that is awake for 20 s.
+void lateCheck(thread_call_param_t, thread_call_param_t) { comeUp("late"); }
+
+IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
-    case kIOMessageSystemWillSleep:
-        __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
-        gEntriesBefore = armcpu_sleep_stats.entries;
-        gDeepWaits = 0u;
-        gDeepRefused = 0u;
-        gDeepLastErr = 0;
-        __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
-        if (!opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
-        opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
-        gAudioRc = opd2515_audio_sleep(1);
-        IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
-        break;
-    case kIOMessageSystemWillNotSleep:
-        __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
-        opd2515_wifi_net_sleep(0);
-        (void)opd2515_audio_sleep(0);
-        IOLog("opd2515 sleep: sleep cancelled\n");
-        break;
-    case kIOMessageSystemWillPowerOn:
-        if (root && armcpu_sleep_stats.entries != gEntriesBefore && armcpu_sleep_stats.last_reason == kReasonSource)
-            root->claimSystemWakeEvent(root, kWakeEventSource, "opd2515 power key");
-        break;
-    case kIOMessageSystemHasPoweredOn: {
-        __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
-        guardOff();
-        const uint32_t reason = armcpu_sleep_stats.last_reason;
-        const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
-        (void)opd2515_audio_sleep(0);
-        opd2515_wifi_net_sleep(0);
-        IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept);
-        sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d)\r\n", wokeBy(reason),
-                             counterMs(armcpu_sleep_stats.asleep_ticks), slept);
-        if (!slept) break;
-        // The timer wake exists for tests: a full wake keeps the system up for the checks after it. The panel stays off then.
-        if (root) root->requestUserActive(root, reason == kReasonSource ? "opd2515 power key" : "opd2515 wake timer");
-        if (reason == kReasonSource) opd2515_buttons_wake_by_power();
+    case kIOMessageSystemCapabilityChange: {
+        const IOPMSystemCapabilityChangeParameters *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
+        if (!p) break;
+        const bool had = (p->fromCapabilities & kIOPMSystemCapabilityCPU) != 0u, has = (p->toCapabilities & kIOPMSystemCapabilityCPU) != 0u;
+        const bool lit = (p->fromCapabilities & kIOPMSystemCapabilityGraphics) != 0u, stays = (p->toCapabilities & kIOPMSystemCapabilityGraphics) != 0u;
+        gCaps = (p->fromCapabilities << 16) | (p->toCapabilities << 8) | p->changeFlags;
+        if (p->changeFlags & kIOPMSystemCapabilityWillChange) {
+            if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
+            if (had && !has) goDown();
+            if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && armcpu_sleep_stats.last_reason == kReasonSource)
+                root->claimSystemWakeEvent(root, kWakeEventSource, "opd2515 power key");
+        } else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !had && has) {
+            comeUp(stays ? "full wake" : "dark wake");
+        }
         break;
     }
+    case kIOMessageSystemWillNotSleep:
+        comeUp("sleep cancelled");
+        break;
+    case kIOMessageSystemHasPoweredOn:
+        comeUp("powered on");
+        break;
     default:
         break;
     }
@@ -295,9 +326,10 @@ void sleepThread(void *, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
+    gLateCall = thread_call_allocate(lateCheck, nullptr);
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240u && !notifier; ++tries) {
-        if (IOService::getPMRootDomain()) notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
+        if (IOService::getPMRootDomain()) notifier = registerPrioritySleepWakeInterest(sleepWake, nullptr, nullptr);
         if (!notifier) IOSleep(250);
     }
     gStage = notifier ? 2 : -3;
@@ -358,6 +390,30 @@ void showBlockers() {   // sys-pm-violators: one line per second, a count per pr
     }
 }
 
+// What every processor (DRV) asks of a shared resource right now, as the power controller (AOP) sees it: `slp cx` main rail levels,
+// `slp ddr` memory bandwidth. It writes the answer behind its memory frequency table (qcom_stats.c: cx_vote, drvs_ddr_votes).
+void showVotes(bool cx) {
+    if (!gStatsVa) return;
+    const int rc = opd2515_qmp_send(cx ? "{class: misc_debug, res: cx_vote}" : "{class: ddr, res: drvs_ddr_votes}");
+    IOSleep(20);
+    uint32_t at = 0u;
+    for (uint32_t off = 0x40u; off < 0x200u && at == 0u; off += 4u) if (rd32(gStatsVa, off) == 0xa1157a75u) at = off;
+    const uint32_t modes = at ? rd32(gStatsVa, at + 4u) : 0u;
+    sm8845_usbcon_printf("\r\n[slp] %s votes: rc=%d table=+0x%x modes=%u\r\n", cx ? "cx" : "ddr", rc, at, modes);
+    if (at == 0u || modes > 20u) return;
+    const uint32_t base = at + 8u + modes * 16u;
+    const uint32_t n = cx ? 12u : 28u;
+    for (uint32_t i = 0; i < n && base + 4u * i + 4u <= kWindow; ++i) {
+        const uint32_t v = rd32(gStatsVa, base + 4u * i);
+        if (cx) {
+            sm8845_usbcon_printf("[slp] cx %s%u: %u %u %u %u\r\n", i < 7u ? "drv " : (i < 11u ? "internal " : "final "), i < 7u ? 4u * i : (i < 11u ? 4u * (i - 7u) : 0u),
+                                 v & 0xffu, (v >> 8) & 0xffu, (v >> 16) & 0xffu, v >> 24);
+        } else if (v != 0xdeaddeadu && v != 0xffffdeadu) {
+            sm8845_usbcon_printf("[slp] ddr drv %u: ab=%u ib=%u (0x%08x)\r\n", i, (v >> 14) & 0x3fffu, v & 0x3fffu, v);
+        }
+    }
+}
+
 const char *word(const char *s, char *out, size_t cap) {   // next word, the rest returned
     while (*s == ' ') ++s;
     size_t n = 0;
@@ -389,6 +445,12 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc);
     } else if (strcmp(what, "vx") == 0) {
         showBlockers();
+    } else if (strcmp(what, "cx") == 0 || strcmp(what, "ddr") == 0) {
+        showVotes(what[0] == 'c');
+    } else if (strcmp(what, "raw") == 0) {   // slp raw <offset>: 64 words of the sleep statistics window
+        const uint32_t from = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 0x3f0u;
+        for (uint32_t off = from; gStatsVa && off < from + 0x100u && off < kWindow; off += 16u)
+            sm8845_usbcon_printf("[slp] +0x%03x: %08x %08x %08x %08x\r\n", off, rd32(gStatsVa, off), rd32(gStatsVa, off + 4u), rd32(gStatsVa, off + 8u), rd32(gStatsVa, off + 12u));
     } else if (strcmp(what, "rd") == 0) {
         uint32_t v = 0u;
         const uint32_t off = static_cast<uint32_t>(strtoul(b, nullptr, 0));
@@ -412,7 +474,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | wdt | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | raw <off> | wdt | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }
@@ -475,10 +537,10 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d audio=%d aosd=+%u cxsd=+%u ddr=+%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d audio=%d caps=0x%x aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
              armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
-             gOsiRc, gVotesRc, gGuard, gGuardRc, gAudioRc, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gOsiRc, gVotesRc, gGuard, gGuardRc, gAudioRc, gCaps, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
              gModeAfter[2].count - gModeBefore[2].count);
 }
