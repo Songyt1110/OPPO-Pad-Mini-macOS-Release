@@ -1,0 +1,24 @@
+Idle: eight refusals in a row, not eight since the start, lower the idle level of all cores until the next restart.
+Memory compressor: the reserve is 2 MB as on a Mac; with 4 KB pages 128 pages were only 512 KB.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1575,6 +1575,7 @@
+ 				__atomic_fetch_and(&opd_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
+ 				const uint64_t dt = mach_absolute_time() - now;
+ 				if (r == 0) {
++					opd_psci_fail[cpu] = 0;   /* only failures in a row take the level away for good */
+ 					if (chosen == 3u) { opd_psci_ss3_cnt[cpu]++; opd_psci_ss3_time[cpu] += dt; }
+ 					else if (chosen == 2u) { opd_psci_cl5_cnt[cpu]++; opd_psci_cl5_time[cpu] += dt; }
+ 					else { opd_psci_c4_cnt[cpu]++; opd_psci_c4_time[cpu] += dt; }
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -443,7 +443,7 @@
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
+ #else /* !XNU_TARGET_OS_OSX */
+-#define COMPRESSOR_FREE_RESERVED_LIMIT          128
++#define COMPRESSOR_FREE_RESERVED_LIMIT          512   /* 2 MB, as with 16 KB pages */
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+ #define COMPRESSOR_SCRATCH_BUF_SIZE vm_compressor_get_encode_scratch_size()

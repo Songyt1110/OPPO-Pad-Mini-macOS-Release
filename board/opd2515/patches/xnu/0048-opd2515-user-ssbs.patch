@@ -1,0 +1,69 @@
+User threads start with PSTATE.SSBS = 1 when the processor has FEAT_SSBS (kern.opd_user_ssbs=0 turns it off for new threads).
+Idea and first two places: yzddmr6/onepluspad-2pro-macos, arm64-user-ssbs-default.patch; the signal handler is ours.
+
+--- a/bsd/dev/arm/unix_signal.c
++++ b/bsd/dev/arm/unix_signal.c
+@@ -29,6 +29,8 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/random.h>
+ 
++extern uint32_t opd_user64_cpsr(void);   /* osfmk/arm64/status.c */
++
+ extern struct arm_saved_state *get_user_regs(thread_t);
+ extern user_addr_t thread_get_cthread_self(void);
+ extern kern_return_t thread_getstatus(thread_t act, int flavor,
+@@ -184,7 +186,7 @@
+ 	regs->x[4] = p_uctx;
+ 	regs->x[5] = token;
+ 	regs->pc = trampact;
+-	regs->cpsr = PSR64_USER64_DEFAULT;
++	regs->cpsr = opd_user64_cpsr();
+ 	regs->sp = sp;
+ 
+ 	return thread_setstatus(th_act, ARM_THREAD_STATE64, (void *)regs, ARM_THREAD_STATE64_COUNT);
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7248,3 +7248,6 @@
+ SYSCTL_PROC(_kern, OID_AUTO, boot_payload_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
+ #endif /* defined(__arm64__) */
++
++extern int opd_user_ssbs;
++SYSCTL_INT(_kern, OID_AUTO, opd_user_ssbs, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_user_ssbs, 0, "");
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2063,6 +2063,16 @@
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++extern int gARM_FEAT_SSBS;
++int opd_user_ssbs = 1;          /* kern.opd_user_ssbs: for threads and signal handlers that start from now on */
++
++/* User threads may load past an older store whose address is not known yet, as on Apple's cores and by default on Linux. The kernel keeps it off. */
++uint32_t
++opd_user64_cpsr(void)
++{
++	return PSR64_USER64_DEFAULT | ((gARM_FEAT_SSBS && opd_user_ssbs) ? PSR64_SSBS_64 : 0);
++}
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2097,7 @@
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = opd_user64_cpsr();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2746,7 @@
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, opd_user64_cpsr());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);

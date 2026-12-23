@@ -1,0 +1,342 @@
+UFS: one read may have several commands in flight (kern.opd_ufs_read_pipe), requests that report an error are sent again (kern.opd_ufs_retries),
+and cores can be kept out of C4 for a moment after a request (kern.opd_io_shallow_us, off).
+
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -114,6 +114,13 @@
+ 	bool query;
+ };
+ 
++struct sm8845_ufs_run {             /* the same in the driver package, Opd2515RootWindows.cpp */
++	uint64_t lba;
++	uint32_t blocks;
++	void *dst;
++};
++int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
++
+ struct ufs_slot_res {
+ 	vm_offset_t ucd_va;
+ 	uint64_t    ucd_pa;
+@@ -170,6 +177,9 @@
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_read_pipe = 4;          /* kern.opd_ufs_read_pipe: commands one read may have in flight (1 = one after the other) */
++uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
++extern void opd2515_psci_idle_note_io(void);    /* osfmk/arm64/cpu.c: no deep core idle while a request is on its way */
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -507,6 +517,18 @@
+ 	return back == reg ? 0 : -3;
+ }
+ 
++/* A slot if one is free now. A reader that already holds slots must not wait for more: others may be waiting for its slots. */
++static bool
++ufs_try_slot(uint32_t *out_slot)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	const bool ok = !g_dead && opd_ufs_q_alloc_slot(&g_q, out_slot);
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	return ok;
++}
++
+ static bool
+ ufs_acquire_slot(uint32_t *out_slot, bool force_slot0)
+ {
+@@ -545,7 +567,7 @@
+ 	lck_spin_lock(&g_q_lock);
+ 	if (timed_out) {
+ 		opd_ufs_q_mark_timeout(&g_q, slot);
+-		if (g_q.total_timeouts >= 4u) {
++		if (g_q.total_timeouts >= 8u) {
+ 			g_dead = true;
+ 		}
+ 	}
+@@ -556,17 +578,17 @@
+ }
+ 
+ /*
+- * Execute a UFS command on any free slot (or slot 0 if c->nop).
++ * Send a UFS command on any free slot (or slot 0 if c->nop); ufs_finish waits for it.
++ * *busy: may not wait for a slot; set to true when none was free (nothing sent).
+  * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
+  * If c->write && src != NULL, copies write data into the slot's bounce buffer before submitting.
+  */
+ static const char *
+-run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_t *t0_out, bool *busy)
+ {
+ 	uint32_t slot = 0u;
+-	uint32_t prdt = 0u, dw0, ocs;
++	uint32_t prdt = 0u, dw0;
+ 	uint8_t check[32];
+-	uint64_t t0;
+ 	OpdUfsPolicy pol;
+ 
+ 	if (g_dead) {
+@@ -575,7 +597,12 @@
+ 	if (!(rd32(g_hc + REG_UTRLRSR) & 1u) || !(rd32(g_hc + REG_HCS) & HCS_UTRLRDY)) {
+ 		return "UTRL not ready";
+ 	}
+-	if (!ufs_acquire_slot(&slot, c->nop)) {
++	if (busy != NULL) {
++		*busy = !ufs_try_slot(&slot);
++		if (*busy) {
++			return NULL;
++		}
++	} else if (!ufs_acquire_slot(&slot, c->nop)) {
+ 		return "slot acquire failed (dead)";
+ 	}
+ 
+@@ -642,8 +669,25 @@
+ 		(void)ml_set_interrupts_enabled(intr);
+ 	}
+ 
+-	/* Wait for completion: IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+-	t0 = now_us();
++	opd2515_psci_idle_note_io();
++	*slot_out = slot;
++	*t0_out = now_us();
++	return NULL;
++}
++
++/*
++ * Wait for a command sent by ufs_submit, copy read data to dst and give the slot back. *timed_out: the device never answered;
++ * the request may still be carried out later, so it must not be sent again unless it is a read.
++ */
++static const char *
++ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8_t *resp, uint64_t timeout_us, bool *timed_out)
++{
++	uint32_t ocs;
++	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
++	vm_offset_t ucd  = g_slots[slot].ucd_va;
++	vm_offset_t buf  = g_slots[slot].buf_va;
++
++	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+@@ -701,6 +745,7 @@
+ 		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+ 		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+ 		ufs_release_slot(slot, true);
++		*timed_out = true;
+ 		return "slot completion timeout";
+ 	}
+ 
+@@ -746,6 +791,33 @@
+ 	return NULL;
+ }
+ 
++/* A finished request that reported an error (busy, queue full, unit attention) is sent again up to three times; one without an answer only when it is a read. */
++static const char *
++run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++{
++	const char *err = NULL;
++	for (uint32_t turn = 0u; turn < 4u; ++turn) {
++		uint32_t slot = 0u;
++		uint64_t t0 = 0ULL;
++		bool timed_out = false;
++		if (turn != 0u) {
++			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
++			assert_wait_timeout(&opd_ufs_retries, THREAD_UNINT, 2u << turn, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		err = ufs_submit(c, src, &slot, &t0, NULL);
++		if (err != NULL) {
++			return err;     /* refused or no controller: nothing was sent */
++		}
++		err = ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
++		if (err == NULL || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !(c->read || c->write) || (timed_out && (!c->read || turn != 0u))) {
++			return err;
++		}
++		ufs_log("request failed (%s), %s\n", err, turn < 3u ? "sent again" : "given up");
++	}
++	return err;
++}
++
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+@@ -872,6 +944,89 @@
+ 	return run_cmd_slot(&c, dst, NULL, resp, 2000000ULL);
+ }
+ 
++/*
++ * Read several runs with up to opd_ufs_read_pipe commands in flight. An error or no free slot falls back to finishing the oldest
++ * command first; a failed piece is read again by itself through the path with retries.
++ */
++struct ufs_read_piece {
++	struct ufs_cmd c;
++	uint32_t slot;
++	uint64_t t0, lba;
++	uint32_t blocks;
++	uint8_t *dst;
++};
++
++#define READ_PIPE_MAX 8u
++
++static int
++read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
++{
++	struct ufs_read_piece p[READ_PIPE_MAX];
++	uint32_t head = 0u, sent = 0u, run = 0u, off = 0u;
++	uint32_t depth = (uint32_t)opd_ufs_read_pipe;
++	int rc = 0;
++	if (depth < 1u) depth = 1u;
++	if (depth > READ_PIPE_MAX) depth = READ_PIPE_MAX;
++
++	__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++	if (hook != NULL) {
++		hook();
++	}
++	for (;;) {
++		bool stall = false;
++		while (rc == 0 && run < count && sent - head < depth && !stall) {
++			struct ufs_read_piece *q = &p[sent % READ_PIPE_MAX];
++			uint32_t left = runs[run].blocks - off;
++			uint8_t cdb[16];
++			bool busy = false;
++			q->blocks = left > BUF_BLOCKS ? BUF_BLOCKS : left;
++			q->lba = runs[run].lba + off;
++			q->dst = (uint8_t *)runs[run].dst + (size_t)off * BLOCK_SIZE;
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x88; /* READ(16) */
++			put_be32(cdb + 2, (uint32_t)(q->lba >> 32));
++			put_be32(cdb + 6, (uint32_t)q->lba);
++			put_be32(cdb + 10, q->blocks);
++			make_cmd(&q->c, 0, cdb, 16, q->blocks * BLOCK_SIZE);
++			if (ufs_submit(&q->c, NULL, &q->slot, &q->t0, sent == head ? NULL : &busy) != NULL) {
++				rc = -1;
++			} else if (busy) {
++				stall = true;
++			} else {
++				++sent;
++				off += q->blocks;
++				if (off == runs[run].blocks) {
++					++run;
++					off = 0u;
++				}
++			}
++		}
++		if (sent == head) {
++			break;
++		}
++		struct ufs_read_piece *q = &p[head % READ_PIPE_MAX];
++		uint8_t resp[64];
++		bool timed_out = false;
++		const char *err = ufs_finish(&q->c, q->slot, q->t0, q->dst, resp, 2000000ULL, &timed_out);
++		if (err != NULL && rc == 0) {
++			ufs_log("read of %u blocks at %llu failed (%s), read again\n", q->blocks, q->lba, err);
++			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
++			err = run_cmd_slot_inner(&q->c, q->dst, NULL, resp, 2000000ULL);
++			if (err != NULL) {
++				rc = -1;
++			}
++		}
++		if (rc == 0) {
++			__atomic_fetch_add(&g_read_ops, 1u, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&g_read_blocks, q->blocks, __ATOMIC_RELAXED);
++		}
++		++head;
++	}
++	__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	return rc;
++}
++
+ static void
+ dump_lun0_gpt(uint64_t lun0_blocks)
+ {
+@@ -1173,27 +1328,22 @@
+ int
+ sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst)
+ {
+-	uint8_t *out = (uint8_t *)dst;
+-	uint32_t done = 0u;
++	const struct sm8845_ufs_run one = { lba, count, dst };
++	return sm8845_ufs_read_runs(&one, 1u);
++}
+ 
+-	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !dst || count == 0u) {
+-		return -1;
+-	}
+-	if (lba >= g_lun0_blocks || count > g_lun0_blocks - lba) {
++int
++sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !runs || count == 0u) {
+ 		return -1;
+ 	}
+-	/* Lock-free across concurrent callers: each chunk acquires an independent hardware slot! */
+-	while (done < count) {
+-		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
+-		const char *err = read_blocks_lun_into(0, lba + done, chunk, out + (size_t)done * BLOCK_SIZE);
+-		if (err != NULL) {
++	for (uint32_t i = 0u; i < count; ++i) {
++		if (!runs[i].dst || runs[i].blocks == 0u || runs[i].lba >= g_lun0_blocks || runs[i].blocks > g_lun0_blocks - runs[i].lba) {
+ 			return -1;
+ 		}
+-		__atomic_fetch_add(&g_read_ops, 1u, __ATOMIC_RELAXED);
+-		__atomic_fetch_add(&g_read_blocks, chunk, __ATOMIC_RELAXED);
+-		done += chunk;
+ 	}
+-	return 0;
++	return read_runs_lun0(runs, count);
+ }
+ 
+ int
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7251,3 +7251,9 @@
+ 
+ extern int opd_user_ssbs;
+ SYSCTL_INT(_kern, OID_AUTO, opd_user_ssbs, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_user_ssbs, 0, "");
++
++extern int opd_ufs_read_pipe, opd_io_shallow_us;
++extern uint64_t opd_ufs_retries;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_read_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_read_pipe, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, opd_io_shallow_us, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_io_shallow_us, 0, "");
++SYSCTL_QUAD(_kern, OID_AUTO, opd_ufs_retries, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_retries, "");
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1358,6 +1358,8 @@
+ static uint64_t opd_psci_res_cl5;
+ static uint64_t opd_psci_res_ss3;
+ static uint64_t opd_psci_ui_until;
++static uint64_t opd_psci_io_until;
++int opd_io_shallow_us = 0;      /* kern.opd_io_shallow_us: after a storage request no core goes into C4 for this long (its exit takes longer than a small read) */
+ static uint64_t opd_psci_wfi_cnt[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_c4_cnt[OPD_PSCI_CPUS];
+ static uint64_t opd_psci_cl5_cnt[OPD_PSCI_CPUS];
+@@ -1463,6 +1465,18 @@
+ 	return __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
+ }
+ 
++void opd2515_psci_idle_note_io(void);
++void
++opd2515_psci_idle_note_io(void)
++{
++	const int us = opd_io_shallow_us;
++	if (us > 0) {
++		uint64_t d = 0;
++		nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &d);
++		__atomic_store_n(&opd_psci_io_until, mach_absolute_time() + d, __ATOMIC_RELAXED);
++	}
++}
++
+ void opd2515_psci_idle_set_ui_until(uint64_t until_abs);
+ void
+ opd2515_psci_idle_set_ui_until(uint64_t until_abs)
+@@ -1527,7 +1541,7 @@
+ 	const uint32_t mode = __atomic_load_n(&opd_psci_mode, __ATOMIC_ACQUIRE);
+ 	const uint64_t now = mach_absolute_time();
+ 	if (cpu < OPD_PSCI_CPUS && mode >= 1u) {
+-		if (now < __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED)) {
++		if (now < __atomic_load_n(&opd_psci_ui_until, __ATOMIC_RELAXED) || now < __atomic_load_n(&opd_psci_io_until, __ATOMIC_RELAXED)) {
+ 			opd_psci_ui_skips[cpu]++;
+ 		} else if (pop > now) {
+ 			const uint64_t rem = pop - now;

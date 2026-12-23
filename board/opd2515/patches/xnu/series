@@ -42,3 +42,7 @@
 0045-libkern-member-function-cast-upstream-clang.patch
 0046-opd2515-platform-sleep.patch
 0047-opd2515-gear-picture-data.patch
+0048-opd2515-user-ssbs.patch
+0049-opd2515-strip-dev-assertions.patch
+0050-opd2515-idle-level-and-compressor-reserve.patch
+0051-opd2515-ufs-parallel-reads.patch

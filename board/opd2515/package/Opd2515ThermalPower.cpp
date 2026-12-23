@@ -2352,10 +2352,37 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // Stage 7D.4: Optional Release/Auto boot-arg (`opd-stage7=1|2` or `opd-release=1`).
 // Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
 static uint32_t gStage7BootLevel = 0u;
+// The clock a core of this group really runs at, by counting its own instructions for a moment.
+static uint32_t bootClockMhz(uint32_t dom) {
+    processor_t p = cpu_to_processor(dom == 1u ? 6 : 1);
+    if (p == OPD_PROCESSOR_NULL) return 0u;
+    thread_bind(p);
+    thread_block(THREAD_CONTINUE_NULL);
+    const uint32_t mhz = measureClockHereMhz(10u);
+    thread_bind(OPD_PROCESSOR_NULL);
+    thread_block(THREAD_CONTINUE_NULL);
+    return mhz;
+}
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
+    // The firmware leaves the cores at about 1.65 GHz without our thermal limits: those two start as soon as the drivers have settled, so that
+    // the start of the system and the login get the full speed. `opd-gov-early=<ms>` after the driver start, 0 = with the rest.
+    uint32_t earlyMs = 6000u;
+    (void)PE_parse_boot_argn("opd-gov-early", &earlyMs, sizeof(earlyMs));
+    if (earlyMs != 0u && earlyMs < 70000u) {
+        IOSleep(earlyMs);
+        const uint32_t before[2] = {bootClockMhz(0u), bootClockMhz(1u)};
+        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+        const bool ok = ensureGovThreadStarted();
+        IOSleep(300);
+        sm8845_usbcon_printf("\r\n[s7] early governor: %s, clock before %u / %u MHz, %u ms after the driver start\r\n",
+                             ok ? "on" : "FAILED", before[0], before[1], earlyMs);
+        IOSleep(75000u - earlyMs);
+    } else {
+        IOSleep(75000);
+    }
+    // The rest waits so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
     sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
