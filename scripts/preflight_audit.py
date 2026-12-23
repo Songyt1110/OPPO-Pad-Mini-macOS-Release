@@ -68,10 +68,12 @@ LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 TOUCH_IDLE_HOST_TEST_CPP = ROOT / "tests/touch_idle_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
+ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
+FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -80,9 +82,34 @@ GATE_C_CACHE_DIR = ROOT / "board/opd2515/.cache/gate_c"
 GATE_C_CACHE_VERSION = "v1"
 
 
+def _main_checkout_root() -> Path | None:
+    """Resolve the main repository checkout root when invoked from a linked worktree."""
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = (ROOT / p).resolve()
+    else:
+        p = p.resolve()
+    return p.parent if p.is_dir() else None
+
+
 def find_capture_root() -> Path | None:
-    """Locate private capture/ directory (release root first, then workspace parent)."""
-    for cand in (ROOT / "capture", WORKSPACE_ROOT / "capture"):
+    """Locate private capture/ directory (release root, workspace parent, or main checkout)."""
+    cands = [ROOT / "capture", WORKSPACE_ROOT / "capture"]
+    main_root = _main_checkout_root()
+    if main_root is not None and main_root != ROOT:
+        cands.append(main_root / "capture")
+    for cand in cands:
         if cand.is_dir():
             return cand
     return None
@@ -592,10 +619,12 @@ def gate_c_host_unit_test(
         ("touch_idle_host_test", TOUCH_IDLE_HOST_TEST_CPP),
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
+        ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
+        ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -857,7 +886,7 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py"],
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
             )
         )
 
@@ -868,6 +897,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/ota_local_build.py",
             ROOT / "scripts/firmware_pins.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
+            ROOT / "scripts/prepare_runtime_inputs.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
             ROOT / "tools/tablet/OPDUpdater/main.swift",
@@ -987,7 +1017,7 @@ def gate_c_host_unit_test(
                 [ROOT / "scripts/firmware_pins.py", ROOT / "scripts/ota_local_build.py",
                  ROOT / "scripts/collect_logs.py", ROOT / "scripts/prepare_runtime_inputs.py",
                  ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
-                 GPU_FW_PINS, WIFI_BDF_PINS],
+                 GPU_FW_PINS, WIFI_BDF_PINS, VIDEO_FW_PINS],
             )
         )
 
@@ -1036,6 +1066,22 @@ def gate_c_host_unit_test(
                 "test_device_lease",
                 lease_test,
                 [ROOT / "scripts/device_lease.py"],
+            )
+        )
+
+    wt_test = ROOT / "tests/test_worktree_support.py"
+    if run_portable and wt_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_worktree_support",
+                wt_test,
+                [
+                    ROOT / "scripts/setup_worktree.sh",
+                    ROOT / "scripts/build_and_audit.sh",
+                    ROOT / "scripts/dev_cycle.sh",
+                    ROOT / "scripts/boot_and_probe.sh",
+                    ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                ],
             )
         )
 

@@ -617,6 +617,7 @@ struct WifiCtrlState {
     uint32_t  mgmtDropCrc = 0u;
     uint32_t  mgmtDropNoTlv = 0u;
     uint32_t  mgmtDropOther = 0u;
+    uint32_t  mgmtOffChanBleed = 0u;
     uint32_t  scanEventCount = 0u;
     uint32_t  htcShortRxCount = 0u;
     uint32_t  htcEp0RxCount = 0u;
@@ -1915,42 +1916,42 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     uint8_t  sec       = (capInfo & 0x0010u) ? 1u : 0u;
     uint8_t  ssid[32]  = {};
     uint8_t  ssidLen   = 0u;
-    uint8_t  dsChan    = 0u;
 
-    uint32_t ieOff = 36u;
-    while (ieOff + 2u <= frmAvail) {
-        uint8_t id = frm[ieOff];
-        uint8_t il = frm[ieOff + 1u];
+    const uint8_t *ies = frm + 36u;
+    const uint32_t iesLen = frmAvail - 36u;
+
+    uint32_t ieOff = 0u;
+    while (ieOff + 2u <= iesLen) {
+        uint8_t id = ies[ieOff];
+        uint8_t il = ies[ieOff + 1u];
         ieOff += 2u;
-        if (ieOff + il > frmAvail) break;
+        if (ieOff + il > iesLen) break;
         if (id == 0u && il <= 32u) {
-            memcpy(ssid, frm + ieOff, il);
+            memcpy(ssid, ies + ieOff, il);
             ssidLen = il;
-        } else if (id == 3u && il >= 1u) {
-            dsChan = frm[ieOff];
         } else if (id == 48u) {
             sec |= 4u;
             for (uint8_t k = 0; k + 4u <= il; ++k) {
-                if (frm[ieOff + k] == 0x00u && frm[ieOff + k + 1u] == 0x0fu &&
-                    frm[ieOff + k + 2u] == 0xacu && frm[ieOff + k + 3u] == 0x08u) {
+                if (ies[ieOff + k] == 0x00u && ies[ieOff + k + 1u] == 0x0fu &&
+                    ies[ieOff + k + 2u] == 0xacu && ies[ieOff + k + 3u] == 0x08u) {
                     sec |= 8u;
                 }
             }
         } else if (id == 221u && il >= 4u &&
-                   frm[ieOff] == 0x00u && frm[ieOff + 1u] == 0x50u &&
-                   frm[ieOff + 2u] == 0xf2u && frm[ieOff + 3u] == 0x01u) {
+                   ies[ieOff] == 0x00u && ies[ieOff + 1u] == 0x50u &&
+                   ies[ieOff + 2u] == 0xf2u && ies[ieOff + 3u] == 0x01u) {
             sec |= 2u;
         }
         ieOff += il;
     }
 
+    const opd2515_a80211::BssChannelInfo chInfo =
+        opd2515_a80211::resolveBssChannelFromIes(ies, iesLen, freqMhz);
+    if (chInfo.offChannelBleed) gWifi.mgmtOffChanBleed++;
+
     int16_t rssi = static_cast<int16_t>(static_cast<int32_t>(snr) - 96);
     if (rssi > -10) rssi = -10;
     if (rssi < -105) rssi = -105;
-    if (!dsChan && freqMhz >= 2412u && freqMhz <= 2472u) dsChan = static_cast<uint8_t>((freqMhz - 2407u) / 5u);
-    else if (!dsChan && freqMhz == 2484u) dsChan = 14u;
-    else if (!dsChan && freqMhz >= 5180u && freqMhz <= 5885u) dsChan = static_cast<uint8_t>((freqMhz - 5000u) / 5u);
-    else if (!dsChan && freqMhz >= 5955u && freqMhz <= 7115u) dsChan = static_cast<uint8_t>((freqMhz - 5950u) / 5u);
 
     uint64_t nowMs = wifiNowMs();
     if (gWifi.lock) IOLockLock(gWifi.lock);
@@ -1974,26 +1975,33 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
         gWifi.aps[slot].rssiDbm = -105;
     }
     Opd2515WifiBss &ap = gWifi.aps[slot];
-    if (ssidLen > 0u) {
+    const opd2515_a80211::BssCacheUpdateDecision upd =
+        opd2515_a80211::evaluateBssCacheUpdate(ap.freqMhz, ap.lastSeenMs, ap.ieLen, chInfo, nowMs);
+    if (ssidLen > 0u && (!upd.suppressedBleed || ap.ssidLen == 0u)) {
         memcpy(ap.ssid, ssid, ssidLen);
         ap.ssidLen = ssidLen;
     }
-    if (freqMhz) ap.freqMhz = static_cast<uint16_t>(freqMhz);
-    if (dsChan)  ap.channel = dsChan;
-    ap.rssiDbm    = rssi;
-    ap.beaconInt  = beaconInt ? beaconInt : 100u;
-    ap.caps       = capInfo;
-    ap.secFlags  |= sec;
-    ap.lastSeenMs = nowMs;
+    if (upd.acceptFreq) {
+        ap.freqMhz = chInfo.primaryFreqMhz;
+        if (chInfo.primaryChan) ap.channel = chInfo.primaryChan;
+    }
+    if (upd.acceptRssi) {
+        ap.rssiDbm    = rssi;
+        ap.beaconInt  = beaconInt ? beaconInt : 100u;
+        ap.caps       = capInfo;
+        ap.lastSeenMs = nowMs;
+    }
+    if (!upd.suppressedBleed || ap.secFlags == 0u) ap.secFlags |= sec;
     gWifi.scanRefresh.noteBss();
-    uint32_t rawIeLen = opd2515_a80211::trimIeToBoundary(frm + 36u, frmAvail - 36u, sizeof(ap.ie));
+    uint32_t rawIeLen = opd2515_a80211::trimIeToBoundary(ies, iesLen, sizeof(ap.ie));
     // Never let a hidden Beacon (empty SSID) clobber a Probe Response IE blob that already carries the real SSID.
     const bool keepProbeIe = (ap.ssidLen > 0u && ssidLen == 0u && ap.ieLen > 0u);
-    if (rawIeLen > 0u && !keepProbeIe && (subtype == 0x50u || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
-        memcpy(ap.ie, frm + 36u, rawIeLen);
+    if (upd.acceptIe && rawIeLen > 0u && !keepProbeIe &&
+        (upd.channelChanged || subtype == 0x50u || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
+        memcpy(ap.ie, ies, rawIeLen);
         ap.ieLen = static_cast<uint16_t>(rawIeLen);
     }
-    if (gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
+    if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
         gWifi.connRssiDbm = rssi;
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -5011,36 +5019,19 @@ void wifiDoConnect(const PendingConnectReq &req) {
     if (gWifi.vdevUp || gWifi.peerCreated || gWifi.vdevStarted) wifiDoDisconnect();
     else __atomic_store_n(&gWifi.pendDisconnect, false, __ATOMIC_RELEASE);
 
+    uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
-        int found = -1;
-        int16_t bestRssi = -127;
         if (gWifi.lock) IOLockLock(gWifi.lock);
-        for (uint32_t i = 0; i < gWifi.numAps; ++i) {
-            const Opd2515WifiBss &ap = gWifi.aps[i];
-            if (req.hasBssid && memcmp(ap.bssid, req.bssid, 6u) == 0) {
-                found = static_cast<int>(i);
-                break;
-            }
-            if (ap.ssidLen == req.ssidLen && memcmp(ap.ssid, req.ssid, req.ssidLen) == 0) {
-                // Prefer 5 GHz (+25 dB band-steering bonus when signal >= -72 dBm) over congested 2.4 GHz HT20
-                int16_t score = static_cast<int16_t>(ap.rssiDbm + ((ap.freqMhz >= 4900u && ap.rssiDbm >= -72) ? 25 : 0));
-                if (score > bestRssi) {
-                    bestRssi = score;
-                    found = static_cast<int>(i);
-                }
-            }
-        }
+        const uint64_t nowMs = wifiNowMs();
+        const int found = opd2515_a80211::selectJoinBss(gWifi.aps, gWifi.numAps, req.ssid, req.ssidLen,
+                                                       req.hasBssid ? req.bssid : nullptr, nowMs);
         if (found >= 0) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
+            ageMs = nowMs - ap.lastSeenMs;
             memcpy(gWifi.connBssid, ap.bssid, 6u);
-            if (ap.ssidLen > 0u) {
-                memcpy(gWifi.connSsid, ap.ssid, ap.ssidLen);
-                gWifi.connSsidLen = ap.ssidLen;
-            } else {
-                // Hidden AP matched by BSSID: preserve requested SSID for AssocReq & PMK derivation
-                memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
-                gWifi.connSsidLen = req.ssidLen;
-            }
+            // The SSID matches or the pinned AP is hidden. Use the request for association and PMK derivation.
+            memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
+            gWifi.connSsidLen = req.ssidLen;
             gWifi.connFreqMhz = ap.freqMhz ? ap.freqMhz : 2412u;
             gWifi.connRssiDbm = ap.rssiDbm;
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
@@ -5081,9 +5072,10 @@ void wifiDoConnect(const PendingConnectReq &req) {
         return found;
     };
 
-    // Lookup matching AP in cache; if missing (empty cache, un-scanned band, or hidden SSID), run 1 targeted scan!
     int bestIdx = findMatchingAp();
     if (bestIdx < 0) {
+        sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
+                             req.hasBssid ? 1u : 0u);
         if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
             for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
                 wmiDrainEvents(16u, false);
@@ -5095,8 +5087,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
 
     if (bestIdx < 0) {
-        sm8845_usbcon_printf("[wifi] JOIN: AP '%.*s' not found in %u cached BSSes\r\n",
-                             req.ssidLen, reinterpret_cast<const char *>(req.ssid), gWifi.numAps);
+        sm8845_usbcon_printf("[wifi] JOIN: NOT_FOUND hasBssid=%u cached=%u\r\n",
+                             req.hasBssid ? 1u : 0u, gWifi.numAps);
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NOT_FOUND, static_cast<uint16_t>(gWifi.numAps),
                            0u, 0u, 0u, 0u, req.ssid, req.ssidLen);
         gWifi.lastConnResult = OPD_WIFI_RES_TIMEOUT;
@@ -5108,11 +5100,10 @@ void wifiDoConnect(const PendingConnectReq &req) {
     }
 
     const bool is5g = gWifi.connFreqMhz >= 4900u;
-    sm8845_usbcon_printf("[wifi] JOIN: '%.*s' BSSID=%02x:%02x:%02x:%02x:%02x:%02x freq=%u MHz bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u apple=%u rsnCap=0x%04x\r\n",
-                         gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
-                         gWifi.connBssid[0], gWifi.connBssid[1], gWifi.connBssid[2],
-                         gWifi.connBssid[3], gWifi.connBssid[4], gWifi.connBssid[5],
-                         gWifi.connFreqMhz, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
+    sm8845_usbcon_printf("[wifi] JOIN: fresh match hasBssid=%u ageMs=%llu freq=%u rssi=%d "
+                         "bw=%u he=%u heOps=0x%08x(col=%u) hePhy=0x%08x/0x%08x akm=%u pmf=%u h2e=%u grp=%u psk=%u apple=%u rsnCap=0x%04x\r\n",
+                         req.hasBssid ? 1u : 0u, static_cast<unsigned long long>(ageMs),
+                         gWifi.connFreqMhz, gWifi.connRssiDbm, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
                          gWifi.connHeOps, (gWifi.connHeOps >> 24) & 0x3fu,
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[0] : 0u,
                          gWifi.connHasHeCap ? gWifi.connHeCap.phyCap[1] : 0u,
@@ -5665,9 +5656,10 @@ void wifiPrintScanTable() {
             gWifi.aps[best] = gWifi.sortTmpBss;
         }
     }
-    sm8845_usbcon_printf("\r\n[wifi] === WCN7750 Scan Table: %u APs (%u mgmt, drop=%u/%u/%u/%u, %u scan evts) ===\r\n",
+    sm8845_usbcon_printf("\r\n[wifi] === WCN7750 Scan Table: %u APs (%u mgmt, drop=%u/%u/%u/%u, offCh=%u, %u scan evts) ===\r\n",
                          gWifi.numAps, gWifi.mgmtRxCount,
                          gWifi.mgmtDropShort, gWifi.mgmtDropCrc, gWifi.mgmtDropNoTlv, gWifi.mgmtDropOther,
+                         gWifi.mgmtOffChanBleed,
                          gWifi.scanEventCount);
     wifiDumpEventStats();
     sm8845_usbcon_printf("[wifi]  #  RSSI   FREQ   CH  SEC         BSSID              SSID\r\n");
@@ -5857,7 +5849,7 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
     gWifi.pendConn.gen = gen;
     memcpy(gWifi.pendConn.ssid, ssid, ssidLen);
     gWifi.pendConn.ssidLen = ssidLen;
-    if (bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u) {
+    if (opd2515_a80211::hasJoinBssid(bssid)) {
         memcpy(gWifi.pendConn.bssid, bssid, 6u);
         gWifi.pendConn.hasBssid = true;
     }
@@ -6018,7 +6010,7 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
         "v=1 st=%u h=0x%04x att=%u ret=%u wmiSt=%u wake=%d "
         "mac=%02x:%02x:%02x:%02x:%02x:%02x match=%u "
         "dp=%u htt=%u srng=%u vdev=%u aps=%u scan=%u "
-        "rpmhD0=%u qmi=%u/%u/%u ce=%u/%u cred=%u vTo=%u/%u sStop=%u",
+        "rpmhD0=%u qmi=%u/%u/%u ce=%u/%u cred=%u vTo=%u/%u sStop=%u offCh=%u",
         static_cast<uint32_t>(gWifi.staState), h, attached ? 1u : 0u, gWifi.initRetries,
         gWifi.wmiInitStatus, gWifi.lastSocWakeRc,
         gWifi.macAddr[0], gWifi.macAddr[1], gWifi.macAddr[2],
@@ -6029,7 +6021,8 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
         opd2515_rpmh_get_done0_count(),
         sS6.qmiDropCnt, sS6.qmiTruncCnt, sS6.qmiStaleTxnCnt,
         gWifi.ceTxFullCnt, gWifi.ceRxTruncDrop, gWifi.wmiCreditStallCnt,
-        gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt);
+        gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt,
+        gWifi.mgmtOffChanBleed);
     if (off < 0 || static_cast<uint32_t>(off) >= bufCap) return;
 
     uint32_t total = gWifi.diagRing.nextSeq;
@@ -6487,11 +6480,12 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
                              gWifi.mgmtDropShort, gWifi.mgmtDropCrc, gWifi.mgmtDropNoTlv, gWifi.mgmtDropOther,
+                             gWifi.mgmtOffChanBleed,
                              gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
                              gWifi.connFreqMhz, gWifi.connBwMhz, gWifi.connHe ? 1u : 0u,
                              gWifi.connAkm, gWifi.connPmf ? 1u : 0u, gWifi.wpa2.hasIgtk ? 1u : 0u,

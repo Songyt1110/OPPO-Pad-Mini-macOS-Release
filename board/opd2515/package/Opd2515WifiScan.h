@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C++ (zero XNU dependency) macOS 27.3 (26C5035r) Apple80211 wire ABI structs,
 // static_asserts, capability bitmap, and scan request/result codecs.
-// Shared identically between kernel (Opd2515WifiNet.cpp) and Mac host unit tests.
+// Shared by the Wi-Fi driver, network bridge and host unit tests.
 #pragma once
 
+#include "Opd2515Wifi.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -66,6 +67,41 @@ enum EvCode : uint32_t {
     kEvScanCacheUpdated = 15, // APPLE80211_M_SCAN_CACHE_UPDATED on 26C5035r
     kEvDriverAvailable = 55,
 };
+
+constexpr uint64_t kBssCacheMaxAgeMs = 60000ULL;
+
+inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
+    return lastSeenMs != 0 && nowMs >= lastSeenMs && nowMs - lastSeenMs <= maxAgeMs;
+}
+
+inline bool hasJoinBssid(const uint8_t *bssid) {
+    return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
+}
+
+// A non-null target pins the BSSID, including when a directed scan is needed.
+inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
+                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {
+    if (!aps || !ssid || !ssidLen || ssidLen > sizeof(aps[0].ssid)) return -1;
+    int best = -1;
+    int bestScore = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &ap = aps[i];
+        if (!bssIsFresh(nowMs, ap.lastSeenMs)) continue;
+        const bool sameSsid = ap.ssidLen == ssidLen && memcmp(ap.ssid, ssid, ssidLen) == 0;
+        if (target) {
+            if ((!ap.ssidLen || sameSsid) && memcmp(ap.bssid, target, 6u) == 0)
+                return static_cast<int>(i);
+            continue;
+        }
+        if (!sameSsid) continue;
+        const int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        if (best < 0 || score > bestScore || (score == bestScore && ap.lastSeenMs > aps[best].lastSeenMs)) {
+            best = static_cast<int>(i);
+            bestScore = score;
+        }
+    }
+    return best;
+}
 
 // A completion alone does not say whether any BSS was refreshed. Access
 // under the Wi-Fi lock. Cached replies never begin a firmware scan.
@@ -219,7 +255,8 @@ struct AssocReqLegacy {
     AssocParams network;
     uint8_t     rest[0x250 - 0x88];
 };
-static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy, network) == 0x0c,
+static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy, network) == 0x0c &&
+              __builtin_offsetof(AssocReqLegacy, network.bssid) == 0x30,
               "AssocReqLegacy ABI layout");
 
 struct AssocReq27 {
@@ -231,7 +268,8 @@ struct AssocReq27 {
     AssocParams network;
     uint8_t     rest[0x290 - 0x8c];
 };
-static_assert(sizeof(AssocReq27) == 656 && __builtin_offsetof(AssocReq27, network) == 0x10,
+static_assert(sizeof(AssocReq27) == 656 && __builtin_offsetof(AssocReq27, network) == 0x10 &&
+              __builtin_offsetof(AssocReq27, network.bssid) == 0x34,
               "AssocReq27 ABI layout");
 
 struct AssocEvent27 {
@@ -472,6 +510,139 @@ inline void stampScanResult(ScanResult &r, const uint8_t *ies, uint32_t ieLen,
     r.timestamp = nowNs > ageNs ? nowNs - ageNs : 0ULL;
     r.elements_length = copyLen;
     if (copyLen > 0u && ies) memcpy(r.elements, ies, copyLen);
+}
+
+// IEEE 802.11 / cfg80211_get_bss_channel primary channel & off-channel bleed resolution.
+// Prevents adjacent-channel bleed (e.g., strong 5 GHz 80 MHz AP on ch 36 / 5180 MHz heard
+// while dwelling on ch 48 / 5240 MHz) from poisoning the cached BSS frequency/channel or
+// clobbering fresh on-channel RSSI/IE observations.
+constexpr uint64_t kBssFreshWindowMs = 60000ULL;
+
+struct BssChannelInfo {
+    uint16_t primaryFreqMhz;
+    uint8_t  primaryChan;
+    uint8_t  dsChan;          // IE 3 (DS Parameter Set) if seen, else 0
+    uint8_t  htPrimaryChan;   // IE 61 (HT Operation) body[0] if seen, else 0
+    bool     fromIe;          // True when primaryFreqMhz came from a valid IE 3 or IE 61
+    bool     offChannelBleed; // True when rxFreqMhz != 0 && primaryFreqMhz != 0 && rxFreqMhz != primaryFreqMhz
+};
+
+struct BssCacheUpdateDecision {
+    bool acceptFreq;      // Update ap.freqMhz and ap.channel to ch.primaryFreqMhz / ch.primaryChan
+    bool acceptRssi;      // Update ap.rssiDbm / beaconInt / caps / lastSeenMs
+    bool acceptIe;        // Eligible to update ap.ie (caller still applies hidden-SSID guard)
+    bool channelChanged;  // Existing entry's declared primaryFreqMhz changed
+    bool suppressedBleed; // Off-channel bleed against an already-fresh same-channel entry
+};
+
+inline bool isValid5gPrimaryChan(uint8_t ch) {
+    if (ch >= 36u && ch <= 64u)   return (ch & 3u) == 0u;
+    if (ch >= 100u && ch <= 144u) return (ch & 3u) == 0u;
+    if (ch >= 149u && ch <= 177u) return ((ch - 149u) & 3u) == 0u;
+    return false;
+}
+
+inline uint16_t bssChanToFreqForBand(uint8_t ch, uint32_t rxFreqMhz) {
+    if (rxFreqMhz >= 5955u && rxFreqMhz <= 7115u) {
+        // 6 GHz: IE 3 / IE 61 do not carry 6 GHz channel numbers; rely on rxFreqMhz.
+        return 0u;
+    }
+    if (rxFreqMhz >= 4900u && rxFreqMhz < 5955u) {
+        if (isValid5gPrimaryChan(ch)) {
+            return static_cast<uint16_t>(5000u + static_cast<uint32_t>(ch) * 5u);
+        }
+        return 0u;
+    }
+    if (rxFreqMhz >= 2412u && rxFreqMhz <= 2484u) {
+        if (ch >= 1u && ch <= 13u) return static_cast<uint16_t>(2407u + static_cast<uint32_t>(ch) * 5u);
+        if (ch == 14u) return 2484u;
+        return 0u;
+    }
+    if (rxFreqMhz == 0u) {
+        if (ch >= 1u && ch <= 13u) return static_cast<uint16_t>(2407u + static_cast<uint32_t>(ch) * 5u);
+        if (ch == 14u) return 2484u;
+        if (isValid5gPrimaryChan(ch)) return static_cast<uint16_t>(5000u + static_cast<uint32_t>(ch) * 5u);
+    }
+    return 0u;
+}
+
+inline uint8_t bssFreqToChan(uint32_t freqMhz) {
+    if (freqMhz >= 2412u && freqMhz <= 2472u) return static_cast<uint8_t>((freqMhz - 2407u) / 5u);
+    if (freqMhz == 2484u) return 14u;
+    if (freqMhz >= 5180u && freqMhz <= 5885u) return static_cast<uint8_t>((freqMhz - 5000u) / 5u);
+    if (freqMhz >= 5955u && freqMhz <= 7115u) return static_cast<uint8_t>((freqMhz - 5950u) / 5u);
+    return 0u;
+}
+
+inline BssChannelInfo resolveBssChannelFromIes(const uint8_t *ies, uint32_t ieLen, uint32_t rxFreqMhz) {
+    BssChannelInfo info = {};
+    if (ies && ieLen >= 2u) {
+        uint32_t off = 0u;
+        while (off + 2u <= ieLen) {
+            const uint8_t id = ies[off];
+            const uint8_t il = ies[off + 1u];
+            off += 2u;
+            if (off + il > ieLen) break;
+            if (id == 3u && il >= 1u && info.dsChan == 0u) {
+                info.dsChan = ies[off];
+            } else if (id == 61u && il >= 1u && info.htPrimaryChan == 0u) {
+                info.htPrimaryChan = ies[off];
+            }
+            off += il;
+        }
+    }
+
+    const uint16_t dsFreq = bssChanToFreqForBand(info.dsChan, rxFreqMhz);
+    const uint16_t htFreq = bssChanToFreqForBand(info.htPrimaryChan, rxFreqMhz);
+    if (dsFreq != 0u) {
+        info.primaryFreqMhz = dsFreq;
+        info.primaryChan    = info.dsChan;
+        info.fromIe         = true;
+    } else if (htFreq != 0u) {
+        info.primaryFreqMhz = htFreq;
+        info.primaryChan    = info.htPrimaryChan;
+        info.fromIe         = true;
+    } else if (rxFreqMhz != 0u) {
+        info.primaryFreqMhz = static_cast<uint16_t>(rxFreqMhz);
+        info.primaryChan    = bssFreqToChan(rxFreqMhz);
+        info.fromIe         = false;
+    }
+
+    info.offChannelBleed = (rxFreqMhz != 0u &&
+                            info.primaryFreqMhz != 0u &&
+                            rxFreqMhz != static_cast<uint32_t>(info.primaryFreqMhz));
+    return info;
+}
+
+inline BssCacheUpdateDecision evaluateBssCacheUpdate(uint16_t existingFreqMhz,
+                                                     uint64_t existingLastSeenMs,
+                                                     uint16_t existingIeLen,
+                                                     const BssChannelInfo &ch,
+                                                     uint64_t nowMs) {
+    BssCacheUpdateDecision d = {};
+    const bool hasExisting = (existingFreqMhz != 0u && existingLastSeenMs != 0u);
+    const bool existingFresh = hasExisting &&
+                               (nowMs >= existingLastSeenMs) &&
+                               ((nowMs - existingLastSeenMs) <= kBssFreshWindowMs);
+    const bool samePrimary = hasExisting &&
+                             (ch.primaryFreqMhz == 0u || ch.primaryFreqMhz == existingFreqMhz);
+    d.channelChanged = hasExisting &&
+                       (ch.primaryFreqMhz != 0u) &&
+                       (ch.primaryFreqMhz != existingFreqMhz);
+
+    if (ch.offChannelBleed && existingFresh && samePrimary) {
+        d.acceptFreq      = false;
+        d.acceptRssi      = false;
+        d.acceptIe        = (existingIeLen == 0u);
+        d.suppressedBleed = true;
+        return d;
+    }
+
+    d.acceptFreq      = (ch.primaryFreqMhz != 0u);
+    d.acceptRssi      = true;
+    d.acceptIe        = true;
+    d.suppressedBleed = false;
+    return d;
 }
 
 } // namespace opd2515_a80211

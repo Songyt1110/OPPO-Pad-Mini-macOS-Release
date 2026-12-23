@@ -1,4 +1,4 @@
-# 存量用户安全升级完整指南（`v0.1.0`–`v0.5.0` → `v0.5.1`，100% 保留数据）
+# 存量用户安全升级完整指南（`v0.1.0`–`v0.5.1` → `v0.5.2`，100% 保留数据）
 
 > **好消息：这是一次 100% 无损平滑升级（512 GB 与 12+256 GB 机型通用）！**  
 > 你**不需要**重建 `16.395 GiB SHNGROOT v2` 系统根盘，**不需要**清空 `SHNGDATA` 个人数据卷（无论 512 GB 的 `306 GiB` 还是 **256 GB 的 `96/128 GiB` 自定义种子**，**严禁在升级时执行 `--init-data`！**），也**不需要**重提外置固件或改写 `BOOTENTRIES` / GPT / `sde88`。
@@ -22,23 +22,29 @@
 
 ## 一、自 `v0.4.0` 以来的核心更新与跨版本兼容矩阵
 
-### 1.1 `v0.5.0` → `v0.5.1` 核心更新
+### 1.1 `v0.5.1` → `v0.5.2` 核心更新
+
+- **应用兼容性、图形与存储改善**：修复 Go 程序偶发闪退（#51）与飞连等软件安装拦截（#66）；修复部分 Flutter 应用、网页图形加速与截屏画面异常（`AdrenoMetal` #7/#8/#9）；内置存储正确识别为内置硬盘（`RamBlock` #1）；修复「系统设置 → 锁屏」配置读取（#46）。
+- **锁屏省电、自动亮度与无线适配**：修复锁屏后台音频服务异常耗电与解锁清晰度/卡死问题（#48/#69，需同步更新 `OPDUnlock` 随行包）；修复室内自动亮度异常飙高（#49）与调频温控周期（#43）；增强 Wi-Fi 选网与 5 GHz 苹果个人热点，并全面支持 **ColorOS `16.0.10.500` 与 Android A/B 双槽位**（#42/#47）。
+- **OTA 升级修复**：修复自编译 / GitHub Actions 用户的在线系统更新校验（Closes #64，#71/#76），更新 `OPDTouchControl.app`（内置 `opd-updaterd v2.0.1`）。
+
+### 1.2 `v0.5.0` → `v0.5.1` 核心更新
 
 - **图形栈与内核稳定性**：合入 `AdrenoMetal` PRs #3–#6 + `MTLArgumentEncoder`（`UniXNU@d040838`），修复 `AGXBoView` backing 生命周期引发的 `pmap_assert_free` 内核 Panic，新增早期 Panic 16 层栈回溯与 VA 转储（`0039`），补全 `VtHost esup` 编码器属性。
 - **原生 AirDrop 全栈发现修复（Closes #25）**：联动修复 Wi-Fi AWDL `vdev 1`、BLE MultiAdv、Sharing 与 macOS 27.3 NECP 独立 `SIGNING_IDENTIFIER` 策略评估（`0040`），并新增脏工作区感知 `build_id` / `.meta.json` / `[opd-id]` 防镜像混淆守卫。
 - **随行套件、诊断与工具链**：`OPDPenBridge` 保留 Pencil 3 Pro >4095 压感（#29）、`OPDTouchControl` 新增 T0→T1 复现录制/全量崩溃现场保全与 `OPDLogSanitizer` 脱敏修复（#31/#39）、`prepare_esp_upgrade.py` TOML 合法性修复（#30）与 `prepare_runtime_inputs.py` `OPDCamera` 路径修复（#36）。
 
-### 1.2 `v0.4.0` → `v0.5.0` 核心更新
+### 1.3 `v0.4.0` → `v0.5.0` 核心更新
 
 - **USB-C DisplayPort Alt-Mode 原生外接双屏（A1.4）+ DP 音频（A6.2）+ Type-C 数字音频（A6.1）+ 有源 PD 扩展坞（A1.3）**：支持 USB-C 直连显示器/扩展坞双屏输出、DP 音频回传、`AppleUSBAudio` USB-C 数字耳机/声卡，有源 PD/DP 扩展坞无需 5V OTG 升压自动进入 USB Host 边充边用；根治拔掉 DP 线 CB3 故障与退出 xHCI 时的内核 Panic，并将内核 `text_fixups` 容量上限扩展至 64。
 - **虚拟键盘 K1–K5 呼出与打字延迟全面根治（`OPDTouchControl.app`）**：移除悬浮键盘全宽重度 `.glassEffect`、将 `AVAudioEngine` 移出 `@MainActor` 并加退避重试、改用 `CALayer` 零重绘按键高亮、CoreText 与 SF Symbols 全缓存、修复 K5.4 划键轨迹双翻转与游标 HUD 缓存，大幅降低打字 CPU 占用与呼出延迟。
 - **100% 开源合规双槽 OTA v2.0（`opd-updater v2.0` + `ota_local_build.py`）**：支持 `oss_only`（纯开源 EFI + 随行套件 3 秒在线更新）、`source_build`（免电脑平板本机增量编译 + 纯 Python `XnuPrelink` 双槽更新）与 `local_bootimg`（拖入本地编译镜像离线更新）三种模式，全程受 Ed25519 签名、租约只读 `p17` 与 `BootGuard` 自动回退保护。
 
-### 1.3 跨版本升级兼容性对照表（`v0.1.0`–`v0.5.0` → `v0.5.1`）
+### 1.4 跨版本升级兼容性对照表（`v0.1.0`–`v0.5.1` → `v0.5.2`）
 
 | 组件 | 从 **`v0.4.0`** 升级 | 从 **`v0.3.0`–`v0.3.2`** 升级 | 从 **`v0.1.0`–`v0.2.5`** 升级 | 说明 |
 |---|:-:|:-:|:-:|---|
-| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | `kernel.macho.vroot` SHA-256（`51a95d31…`）与全部历史版本一致 |
+| `16.395 GiB SHNGROOT v2` 系统根盘 | **无需改动** | **无需改动** | **无需改动** | 每台本机自建环境会生成独立的 RSA-3072 签名密钥，因此签名后的 `kernel.macho.vroot` 文件指纹（`vroot=`）因机而异；OTA 根盘兼容性统一由确定性内容摘要 `vroot_content=` / `required_root_content_sha256`（`VROOTC01`：`01a06753…`）校验，`26C5035r` 全历史版本一致 |
 | `SHNGDATA` 持久化数据卷（`306`/`128`/`96 GiB`） | **无需改动** | **无需改动** | **无需改动** | **严禁**使用 `--init-data`！升级不覆盖 `p17` 上的自定义 `scratch-data.img` |
 | 本机外置固件（`vpu40_1v.mbn` / `sensors_registry.bin`） | **无需改动** | **无需改动** | **无需改动** | `/Users/macos/Library/Firmware/` 原样保留（启用平板本机 OTA 时再多拷 5 个构建期固件进去即可） |
 | `BOOTENTRIES` / `sde88` / GPT | **无需改动** | **无需改动** | **无需改动** | 底层分区表与启动菜单 0 字节变化 |
@@ -250,7 +256,7 @@ bash scripts/boot_macos.sh
 
 ### 3.1 前置准备（在平板 macOS 上只需做一次）
 
-1. **先安装新版开源 `OPDTouchControl.app`**（含 `opd-updater v2.0` 与 `ota_local_build.py`），见下方 **[第五节](#五更新开源随行套件opdtouchcontrolapp--可选套件)**；
+1. **先安装新版开源 `OPDTouchControl.app`**（含 `opd-updater v2.0.1` 与 `ota_local_build.py`，支持基于确定性 `vroot_content=` / `required_root_content_sha256` 的自建密钥 OTA 兼容校验，并自动复用本机 `verified-root-26C5035r` 签名密钥），见下方 **[第五节](#五更新开源随行套件opdtouchcontrolapp--可选套件)**；
 2. **确保平板本机已备好 5 个构建期固件**（从你自己的原厂 Android 通过 `extract_vendor_fw.sh --for-build` 提取后拷入 `/Users/macos/Library/Firmware/`）：
    - `gen80900_gmu.bin`、`gen80900_sqe.fw`、`gen80900_zap.mbn`、`bdwlan.elf`、`regdb.bin`
 3. **在平板终端安装轻量编译工具并初始化本机构建工作区**：
