@@ -5,13 +5,23 @@
 // boot core waits with interrupts masked. This file gives it the board's side:
 //   - every 100 ms the power key is read (Opd2515Buttons.cpp); a press that began while asleep wakes the system;
 //   - kern.opd2515.sleep_wake_after=<s> (or boot-arg platform-sleep-wake-after) wakes it after a fixed time, for unattended tests;
+//   - how deep the boot core waits (kern.opd2515.sleep_depth, boot-arg opd-sleep-depth): 0 WFI, 1 C4, 2 CL5, 3 SS3 through PSCI
+//     CPU_SUSPEND in OS-initiated mode, the states and numbers of the live device tree; all of them keep the core's context;
+//   - with depth 3 the RPMh sleep and wake votes of the console command `slp vote` go out with SS3 (Opd2515Rproc.cpp);
+//   - a guard for tests (kern.opd2515.sleep_guard): a watchdog of 30 s, pinged every 10 s by the sleeping boot core and turned off once
+//     the system is up again, so a sleep that hangs ends in a restart. 1 = the hypervisor's (Gunyah), 2 = the SoC's own;
+//   - `slp` shows what the AOP counted: SoC low power modes, the subsystems' own sleep, and which processor keeps the SoC up;
 //   - a sleep/wake interest turns the panel off before the sleep and, after a wake by the key, on again; it makes the wake a full one.
 // Modelled on UniXNU-sheng's ShengSleep.cpp (BSD-2-Clause-Patent).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <string.h>
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
 
@@ -36,12 +46,23 @@ static_assert(sizeof(armcpu_sleep_stats) == 48, "armcpu_sleep_stats differs from
 extern "C" {
 int armcpu_sleep_register(const struct armcpu_sleep_board *);
 int armcpu_sleep_register_poll(int (*poll)(void), uint32_t ms);
+int armcpu_sleep_register_wait(int (*wait)(void));
 uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds);
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern volatile uint32_t armcpu_sleep_polls;
 extern volatile int32_t armcpu_sleep_last_cpu_off_rc;
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+int  opd2515_qmp_send(const char *msg);
+void opd2515_wifi_net_sleep(int sleeping);
+int  opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count);
+int  opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake);
+void opd2515_rpmh_sleep_votes_clear(void);
+uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake);
+int  opd2515_rpmh_sleep_votes_write(void);
+void opd2515_rpmh_sleep_votes_drop(void);
+int  opd2515_rpmh_read(const char *name, uint32_t off, uint32_t *out);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 int  opd2515_buttons_is_screen_off(void);
 void opd2515_buttons_sleep_begin(void);
@@ -62,9 +83,131 @@ volatile uint32_t gSleeping;     // between will-sleep and has-powered-on
 volatile uint32_t gEntriesBefore;
 volatile int32_t  gPollSays;     // last nonzero answer of the key poll: 1 key, 2 the key could not be read
 
+// ---- How deep the boot core waits ----
+constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
+constexpr uint32_t kDepthMax = 3u;
+volatile uint32_t gDepth = 0u;
+volatile uint32_t gDeepWaits, gDeepRefused;
+volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
+bool gOsiOurs = false;
+
+int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+    if (r1) *r1 = x1;
+    if (r2) *r2 = x2;
+    return static_cast<int32_t>(x0);
+}
+int32_t psci(uint32_t fn, uint64_t a1) { return smcCall(fn, a1, 0, nullptr, nullptr); }
+
+// ---- Guard: a watchdog around the sleep ----
+constexpr uint32_t kVwdtControl = 0x86000005u, kVwdtStatus = 0x86000006u, kVwdtPing = 0x86000007u, kVwdtSetTime = 0x86000008u;   // Linux gh_virt_wdt.c
+constexpr uint64_t kWdtPhys = 0x17600000ULL;                       // qcom,wdt@17600000, Linux qcom_soc_wdt.c
+constexpr uint32_t kWdtRst = 0x04u, kWdtEn = 0x08u, kWdtSts = 0x0cu, kWdtBark = 0x10u, kWdtBite = 0x14u, kWdtHz = 32765u;
+constexpr uint32_t kGuardMs = 30000u, kGuardPingS = 10u;
+volatile uint32_t gGuard, gGuardArmed;
+volatile int32_t gGuardRc;
+volatile uint8_t *gWdtVa;
+
+void wdtWr(uint32_t off, uint32_t v) {
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(gWdtVa + off) : "memory");
+}
+void guardPing(void) {
+    if (gGuardArmed == 1u) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
+    else if (gGuardArmed == 2u) wdtWr(kWdtRst, 1u);
+}
+void guardArm(void) {
+    gGuardArmed = 0u;
+    if (gGuard == 1u) {
+        (void)smcCall(kVwdtControl, 2, 0, nullptr, nullptr);   // off; refused when it is off already
+        int32_t rc = smcCall(kVwdtSetTime, kGuardMs, kGuardMs, nullptr, nullptr);
+        if (rc == 0) rc = smcCall(kVwdtControl, 3, 0, nullptr, nullptr);
+        gGuardRc = rc;
+        if (rc == 0) gGuardArmed = 1u;
+    } else if (gGuard == 2u && gWdtVa) {
+        const uint32_t ticks = kGuardMs / 1000u * kWdtHz;
+        wdtWr(kWdtEn, 0u);
+        wdtWr(kWdtBark, ticks);
+        wdtWr(kWdtBite, ticks);
+        gGuardRc = 0;
+        gGuardArmed = 2u;
+        guardPing();
+        wdtWr(kWdtEn, 1u);
+    }
+    guardPing();
+}
+void guardOff(void) {
+    if (gGuardArmed == 1u) gGuardRc = smcCall(kVwdtControl, 2, 0, nullptr, nullptr);
+    else if (gGuardArmed == 2u) wdtWr(kWdtEn, 0u);
+    gGuardArmed = 0u;
+}
+
+// ---- What the AOP counted (rpmh-stats, read only) ----
+constexpr uint64_t kStatsPhys = 0x0c3f0000ULL, kVxPhys = 0x0c320000ULL;
+constexpr uint32_t kWindow = 0x400u;
+volatile uint8_t *gStatsVa, *gVxVa;
+struct SocMode { uint32_t count; uint64_t accum; };
+SocMode gModeBefore[3], gModeAfter[3];
+
+uint32_t rd32(volatile uint8_t *base, uint32_t off) {
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(base + off) : "memory");
+    return v;
+}
+void readModes(SocMode out[3]) {   // 'aosd', 'cxsd', 'ddr ' at +0x48, 0x20 apart: name, count, entered, left, accumulated
+    if (!gStatsVa) return;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const uint32_t at = 0x48u + 0x20u * i;
+        out[i].count = rd32(gStatsVa, at + 4u);
+        out[i].accum = static_cast<uint64_t>(rd32(gStatsVa, at + 0x18u)) | (static_cast<uint64_t>(rd32(gStatsVa, at + 0x1cu)) << 32);
+    }
+}
+volatile uint8_t *mapWindow(uint64_t phys, IOOptionBits access = kIOMapReadOnly) {
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, kWindow);
+    IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | access | kIOMapInhibitCache) : nullptr;
+    if (mem) mem->release();
+    return map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;   // kept for good
+}
+
 void prepare(void) {
+    guardArm();
     gPollSays = 0;
     opd2515_buttons_sleep_begin();
+    readModes(gModeBefore);
+    gVotesRc = 0;
+    gOsiRc = 1;
+    if (gDepth >= 2u) {
+        // OS-initiated mode is refused while another core is on its way out, so it is asked for a few times.
+        for (uint32_t i = 0; i < 200u; ++i) {
+            gOsiRc = psci(0x8400000fu, 1u);
+            if (gOsiRc == 0) break;
+            uint64_t t0 = 0, t = 0;
+            __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+            do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while (t - t0 < 1920u);   // 100 us
+        }
+        gOsiOurs = gOsiRc == 0;
+        if (gOsiOurs && gDepth == 3u) gVotesRc = opd2515_rpmh_sleep_votes_write();
+    }
+}
+// Instead of one WFI; 0 = not done, the caller waits with WFI.
+int deepWait(void) {
+    const uint32_t depth = gDepth;
+    if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gOsiOurs) || gDeepRefused >= 64u) return 0;
+    const int32_t rc = psci(0xc4000001u, kStates[depth]);
+    if (rc == 0) { gDeepWaits = gDeepWaits + 1u; return 1; }
+    gDeepLastErr = rc;
+    gDeepRefused = gDeepRefused + 1u;
+    return 0;
+}
+void restore(void) {
+    if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
+    if (gOsiOurs) { (void)psci(0x8400000fu, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
+    readModes(gModeAfter);
+    guardPing();   // it stays on until the drivers are up again (kIOMessageSystemHasPoweredOn)
 }
 int shouldWake(uint32_t) { return 0; }   // no wake interrupts yet: the key is polled
 int poll(void) {
@@ -72,7 +215,7 @@ int poll(void) {
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, nullptr, nullptr, 0u, nullptr, 0u};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, nullptr, 0u, guardPing, kGuardPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -92,12 +235,17 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillSleep:
         __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
         gEntriesBefore = armcpu_sleep_stats.entries;
+        gDeepWaits = 0u;
+        gDeepRefused = 0u;
+        gDeepLastErr = 0;
         __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
         if (!opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
+        opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
         IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
+        opd2515_wifi_net_sleep(0);
         IOLog("opd2515 sleep: sleep cancelled\n");
         break;
     case kIOMessageSystemWillPowerOn:
@@ -107,8 +255,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
+        guardOff();
         const uint32_t reason = armcpu_sleep_stats.last_reason;
         const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
+        opd2515_wifi_net_sleep(0);
         IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept);
         sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d)\r\n", wokeBy(reason),
                              counterMs(armcpu_sleep_stats.asleep_ticks), slept);
@@ -133,6 +283,7 @@ void sleepThread(void *, wait_result_t) {
         IOSleep(250);
     }
     if (rc == 0) rc = armcpu_sleep_register_poll(poll, kPollMs);
+    if (rc == 0) rc = armcpu_sleep_register_wait(deepWait);
     if (rc != 0) {
         gStage = -2;
         IOLog("opd2515 sleep: ArmCpu refused (%d)\n", rc);
@@ -149,9 +300,143 @@ void sleepThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// ---- Console: slp ----
+char gCmd[96];
+volatile uint32_t gCmdBusy;
+thread_call_t gCmdCall;
+
+uint64_t ticksMs(uint64_t t) { return t / 19200u; }
+
+void showModes() {
+    static const char *const kNames[3] = {"aosd", "cxsd", "ddr"};
+    SocMode now[3] = {};
+    readModes(now);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        sm8845_usbcon_printf("[slp] soc %-4s total=%u %llums | last sleep +%u %llums\r\n", kNames[i], now[i].count, ticksMs(now[i].accum),
+                             gModeAfter[i].count - gModeBefore[i].count, ticksMs(gModeAfter[i].accum - gModeBefore[i].accum));
+    }
+    static const struct { const char *name; uint16_t host, item; } kSubs[] = {
+        {"wpss", 13, 605}, {"adsp", 2, 606}, {"soccp", 19, 607}, {"adsp-isl", 2, 613}, {"apss", 0xffff, 631}};
+    for (const auto &s : kSubs) {
+        uint32_t w[8] = {};   // struct sleep_stats: type, count, entered, left, accumulated
+        const int n = opd2515_smem_peek(s.host, s.item, w, 8u);
+        if (n <= 0) { sm8845_usbcon_printf("[slp] sub %-8s not there (%d)\r\n", s.name, n); continue; }
+        const uint64_t in = w[2] | (static_cast<uint64_t>(w[3]) << 32), out = w[4] | (static_cast<uint64_t>(w[5]) << 32);
+        const uint64_t acc = w[6] | (static_cast<uint64_t>(w[7]) << 32);
+        sm8845_usbcon_printf("[slp] sub %-8s count=%u slept=%llums %s\r\n", s.name, w[1], ticksMs(acc), in > out ? "asleep now" : "awake now");
+    }
+}
+
+void showBlockers() {   // sys-pm-violators: one line per second, a count per processor that kept the SoC up in it
+    static const char *const kCx[28] = {"TZ", "L3", "HLOS", "HYP", "WPSS", "AUDIO", "AUDIO-C", "AOP", "DEBUG", "GPU", "DCP", "DISP-C", "CDSP",
+        "TME-HW", "TME-SW", "MDM-SW", "MDM-HW", "MDM-C", "WLAN-RF", "WLAN-BB", "CAM0", "CAM1", "CAM2", "PCIE-C", "MM-C", "SOCCP", "DDR-AUX", "ARC-CPRF"};
+    static const char *const kAo[16] = {"APPS", "WPSS", "AUDIO", "AOP", "DEBUG", "GPU", "DISPLAY", "COMPUTE", "TME", "MODEM", "WLAN-RF", "WLAN-BB",
+        "CAM", "PCIE", "MM", "SOCCP"};
+    if (!gVxVa) { sm8845_usbcon_printf("[slp] no violator window\r\n"); return; }
+    const uint32_t h = rd32(gVxVa, 0u), f = rd32(gVxVa, 4u), type = h & 0xffu, lines = (h >> 8) & 0xffu;
+    const char *const *names = type == 0xaau ? kAo : kCx;
+    const uint32_t n = type == 0xaau ? 16u : 28u;
+    sm8845_usbcon_printf("[slp] blockers: header=0x%08x flags=0x%08x lines=%u\r\n", h, f, lines);
+    if ((type != 0xaau && type != 0xccu && type != 0xddu) || lines == 0u) return;
+    uint32_t at = 8u;
+    for (uint32_t i = 0; i < lines && at + 4u + n <= kWindow; ++i) {
+        const uint32_t ts = rd32(gVxVa, at);
+        if (ts == 0u) break;
+        static char line[220];   // one command at a time (gCmdBusy)
+        size_t used = static_cast<size_t>(snprintf(line, sizeof(line), "%x:", ts));
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t v = (rd32(gVxVa, at + 4u + (j & ~3u)) >> (8u * (j & 3u))) & 0xffu;
+            if (v != 0u && used + 16u < sizeof(line)) used += static_cast<size_t>(snprintf(line + used, sizeof(line) - used, " %s=%u", names[j], v));
+        }
+        sm8845_usbcon_printf("[slp] %s\r\n", line);
+        at += 4u + n;
+    }
+}
+
+const char *word(const char *s, char *out, size_t cap) {   // next word, the rest returned
+    while (*s == ' ') ++s;
+    size_t n = 0;
+    while (*s && *s != ' ') { if (n + 1u < cap) out[n++] = *s; ++s; }
+    out[n] = '\0';
+    return s;
+}
+
+void runCmd(thread_call_param_t, thread_call_param_t) {
+    static char what[12], a[16], b[16], c[16], d[16];   // one command at a time (gCmdBusy)
+    const char *r = word(gCmd, what, sizeof(what));
+    r = word(r, a, sizeof(a)); r = word(r, b, sizeof(b)); r = word(r, c, sizeof(c)); (void)word(r, d, sizeof(d));
+    if (what[0] == '\0') {
+        static char s[512];
+        opd2515_sleep_format_status(s, sizeof(s));
+        sm8845_usbcon_printf("\r\n[slp] %s\r\n", s);
+        showModes();
+    } else if (strcmp(what, "mon") == 0) {
+        const char *m = strcmp(a, "cxpc") == 0 ? "{class: lpm_mon, type: cxpc, dur: 1000, flush: 5, ts_adj: 1}" :
+                        strcmp(a, "aoss") == 0 ? "{class: lpm_mon, type: rbsc, dur: 1000, flush: 5, ts_adj: 1}" :
+                                                 "{class: lpm_mon, type: cxpc, dur: 1000, flush: 1, log_once: 1}";
+        sm8845_usbcon_printf("\r\n[slp] mon %s rc=%d\r\n", a, opd2515_qmp_send(m));
+    } else if (strcmp(what, "wdt") == 0) {   // both watchdogs as they are now, nothing changed
+        uint64_t r1 = 0, r2 = 0;
+        const int32_t rc = smcCall(kVwdtStatus, 0, 0, &r1, &r2);
+        sm8845_usbcon_printf("\r\n[slp] hypervisor watchdog: rc=%d ctl=0x%llx since-ping=%llu ms\r\n", rc, r1, r2);
+        if (gWdtVa) sm8845_usbcon_printf("[slp] soc watchdog: en=0x%x sts=0x%x bark=0x%x bite=0x%x\r\n", rd32(gWdtVa, kWdtEn), rd32(gWdtVa, kWdtSts),
+                                         rd32(gWdtVa, kWdtBark), rd32(gWdtVa, kWdtBite));
+        sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc);
+    } else if (strcmp(what, "vx") == 0) {
+        showBlockers();
+    } else if (strcmp(what, "rd") == 0) {
+        uint32_t v = 0u;
+        const uint32_t off = static_cast<uint32_t>(strtoul(b, nullptr, 0));
+        const int rc = opd2515_rpmh_read(a, off, &v);
+        sm8845_usbcon_printf("\r\n[slp] rd %s+0x%x = 0x%08x rc=%d\r\n", a, off, v, rc);
+    } else if (strcmp(what, "vote") == 0 && strcmp(a, "clear") == 0) {
+        opd2515_rpmh_sleep_votes_clear();
+        sm8845_usbcon_printf("\r\n[slp] votes cleared\r\n");
+    } else if (strcmp(what, "vote") == 0 && a[0] != '\0' && c[0] != '\0') {
+        // slp vote <name>[+4|+8] <sleep> <wake>
+        uint32_t off = 0u;
+        for (char *p = a; *p; ++p) if (*p == '+') { *p = '\0'; off = static_cast<uint32_t>(strtoul(p + 1, nullptr, 0)); break; }
+        const int rc = opd2515_rpmh_sleep_vote_add(a, off, static_cast<uint32_t>(strtoul(b, nullptr, 0)), static_cast<uint32_t>(strtoul(c, nullptr, 0)));
+        sm8845_usbcon_printf("\r\n[slp] vote %s+%u sleep=%s wake=%s slot=%d\r\n", a, off, b, c, rc);
+    } else if (strcmp(what, "votes") == 0) {
+        uint32_t addr = 0, s = 0, w = 0;
+        const uint32_t n = opd2515_rpmh_sleep_vote_get(~0u, &addr, &s, &w);
+        for (uint32_t i = 0; i < n; ++i) {
+            (void)opd2515_rpmh_sleep_vote_get(i, &addr, &s, &w);
+            sm8845_usbcon_printf("[slp] vote %u: 0x%05x sleep=0x%08x wake=0x%08x\r\n", i, addr, s, w);
+        }
+        sm8845_usbcon_printf("[slp] %u votes\r\n", n);
+    } else {
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | wdt | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes]\r\n");
+    }
+    __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
+}
+
+int cmdSlp(const char *line) {
+    if (!line || strncmp(line, "slp", 3) != 0 || (line[3] != '\0' && line[3] != ' ')) return 0;
+    if (!gCmdCall || __atomic_exchange_n(&gCmdBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        sm8845_usbcon_printf("\r\n[slp] busy\r\n");
+        return 1;
+    }
+    strlcpy(gCmd, line + 3, sizeof(gCmd));
+    thread_call_enter(gCmdCall);
+    return 1;
+}
+
 } // namespace
 
 extern "C" void opd2515_sleep_init(void) {
+    static bool consoleUp = false;
+    if (!consoleUp) {
+        consoleUp = true;
+        gStatsVa = mapWindow(kStatsPhys);
+        gVxVa = mapWindow(kVxPhys);
+        gWdtVa = mapWindow(kWdtPhys, 0);
+        gCmdCall = thread_call_allocate(runCmd, nullptr);
+        if (gCmdCall) sm8845_usbcon_register_cmd(cmdSlp);
+        uint32_t depth = 0u;
+        if (PE_parse_boot_argn("opd-sleep-depth", &depth, sizeof(depth)) && depth <= kDepthMax) gDepth = depth;
+    }
     uint32_t enabled = 0u;
     if (gStage != 0 || !PE_parse_boot_argn("platform-sleep", &enabled, sizeof(enabled)) || enabled != 1u) return;
     gStage = 1;
@@ -165,12 +450,30 @@ extern "C" int opd2515_sleep_wake_after(int set, uint32_t seconds) {
     return static_cast<int>(armcpu_sleep_wake_after(set, seconds));
 }
 
+extern "C" int opd2515_sleep_guard(int set, uint32_t which) {
+    if (set) {
+        if (which > 2u) return -1;
+        gGuard = which;
+    }
+    return static_cast<int>(gGuard);
+}
+
+extern "C" int opd2515_sleep_depth(int set, uint32_t depth) {
+    if (set) {
+        if (depth > kDepthMax) return -1;
+        gDepth = depth;
+    }
+    return static_cast<int>(gDepth);
+}
+
 extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
     snprintf(buf, cap,
              "stage=%d sleeping=%u will=%u on=%u sleeps=%u phase=%u woke=%s intid=%u ms=%llu polls=%u spurious=%u masked=%u unarmed=%u "
-             "cpu_off_fail=%u rc=%d wake_after=%u",
+             "cpu_off_fail=%u rc=%d wake_after=%u depth=%u deep=%u refused=%u err=%d osi=%d votes=%d guard=%u/%d aosd=+%u cxsd=+%u ddr=+%u",
              gStage, gSleeping, gWillSleep, gPoweredOn, st.entries, st.phase, st.entries ? wokeBy(st.last_reason) : "-", st.last_intid,
              counterMs(st.asleep_ticks), armcpu_sleep_polls, st.spurious, st.masked, st.unarmed, st.cpu_off_failures,
-             armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u);
+             armcpu_sleep_last_cpu_off_rc, gStage == 2 ? armcpu_sleep_wake_after(0, 0u) : 0u, gDepth, gDeepWaits, gDeepRefused, gDeepLastErr,
+             gOsiRc, gVotesRc, gGuard, gGuardRc, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
+             gModeAfter[2].count - gModeBefore[2].count);
 }

@@ -3964,6 +3964,129 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     return done ? 0 : -60;
 }
 
+// ---- Sleep and wake votes (platform sleep, Opd2515Sleep.cpp) ----
+// qcom,tcs-config of drv@2: active TCS 0..2, sleep 3..4, wake 5..6, fast path 7. The firmware sends the sleep set when the last core
+// enters SS3 and the wake set on the way out (Linux rpmh-rsc.c). The table is filled by console commands; the sets are written with
+// every other core off and interrupts masked, and taken out again right after the wake.
+struct RpmhSleepVote { uint32_t addr, sleep, wake; };
+static constexpr uint32_t kSleepTcs = 3u, kWakeTcs = 5u, kSetTcs = 2u, kSleepVoteCap = 32u;
+static RpmhSleepVote gSleepVotes[kSleepVoteCap];
+static uint32_t gSleepVoteCount = 0u;
+
+extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake) {
+    uint32_t base = 0u;
+    if (!name || !gRpmhLock) return -22;
+    if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    IOLockLock(gRpmhLock);
+    uint32_t i = 0u;
+    while (i < gSleepVoteCount && gSleepVotes[i].addr != base + off) ++i;
+    const bool room = i < kSleepVoteCap;
+    if (room) {
+        gSleepVotes[i] = { base + off, sleep, wake };
+        if (i == gSleepVoteCount) gSleepVoteCount = i + 1u;
+    }
+    IOLockUnlock(gRpmhLock);
+    return room ? static_cast<int>(i) : -28;
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_clear(void) {
+    if (!gRpmhLock) return;
+    IOLockLock(gRpmhLock);
+    gSleepVoteCount = 0u;
+    IOLockUnlock(gRpmhLock);
+}
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake) {
+    if (i < gSleepVoteCount) { *addr = gSleepVotes[i].addr; *sleep = gSleepVotes[i].sleep; *wake = gSleepVotes[i].wake; }
+    return gSleepVoteCount;
+}
+
+// Boot core, interrupts masked, other cores off: no locks, no prints. Returns the number of votes written, negative when refused.
+extern "C" int opd2515_rpmh_sleep_votes_write(void) {
+    if (!gRscW.va || gSleepVoteCount == 0u) return 0;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = 0u; t < 3u; ++t) {   // an active request under way keeps the controller up
+        const uint32_t en = mmioRd32(gRscW.va, kRscTcsOff + l.tcs_stride * t + l.cmd_enable);
+        if (en != 0u && (mmioRd32(gRscW.va, kRscTcsOff + l.tcs_stride * t + l.status) & 1u) == 0u) return -16;
+    }
+    for (uint32_t t = kSleepTcs; t < kWakeTcs + kSetTcs; ++t) {
+        mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * t + l.cmd_enable, 0u);
+        mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * t + l.wait_for_cmpl, 0u);
+    }
+    for (uint32_t i = 0u; i < gSleepVoteCount; ++i) {
+        for (uint32_t set = 0u; set < 2u; ++set) {
+            const uint32_t tcs = (set ? kWakeTcs : kSleepTcs) + i / 16u;
+            const uint32_t cmd = kRscTcsOff + l.tcs_stride * tcs + l.cmd_stride * (i % 16u);
+            mmioWr32(gRscW.va, cmd + l.cmd_msgid, 8u | (1u << 16) | (set ? 1u << 8 : 0u));   // write; the wake set waits for answers
+            mmioWr32(gRscW.va, cmd + l.cmd_addr, gSleepVotes[i].addr);
+            mmioWr32(gRscW.va, cmd + l.cmd_data, set ? gSleepVotes[i].wake : gSleepVotes[i].sleep);
+        }
+    }
+    for (uint32_t t = 0u; t < kSetTcs; ++t) {
+        const uint32_t have = gSleepVoteCount > 16u * t ? gSleepVoteCount - 16u * t : 0u;
+        const uint32_t mask = have >= 16u ? 0xffffu : (1u << have) - 1u;
+        mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * (kSleepTcs + t) + l.cmd_enable, mask);
+        mmioWr32(gRscW.va, kRscTcsOff + l.tcs_stride * (kWakeTcs + t) + l.cmd_enable, mask);
+    }
+    return static_cast<int>(gSleepVoteCount);
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_drop(void) {
+    if (!gRscW.va) return;
+    for (uint32_t t = kSleepTcs; t < kWakeTcs + kSetTcs; ++t) {
+        mmioWr32(gRscW.va, kRscTcsOff + gRscLayout.tcs_stride * t + gRscLayout.cmd_enable, 0u);
+    }
+}
+
+// Asks the AOP for the value behind an address (a TCS read request; the answer comes in RSC_DRV_CMD_RESP_DATA, 0x44 in layout 3).
+extern "C" int opd2515_rpmh_read(const char *name, uint32_t off, uint32_t *out) {
+    uint32_t base = 0u;
+    if (!name || !out || !gRpmhLock || !ensureMapped()) return -22;
+    if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    const QcomRscLayout &l = gRscLayout;
+    if (l.cmd_data != 0x3cu) return -95;
+    IOLockLock(gRpmhLock);
+    constexpr unsigned kTcs = 1u;
+    const uint32_t bit = 1u << kTcs, tcs = kRscTcsOff + l.tcs_stride * kTcs;
+    __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
+    mmioWr32(gRscW.va, kRscTcsOff + 0u, mmioRd32(gRscW.va, kRscTcsOff + 0u) | bit);
+    mmioWr32(gRscW.va, tcs + l.control, 0u);
+    mmioWr32(gRscW.va, kRscTcsOff + l.irq_clear, bit);
+    mmioWr32(gRscW.va, tcs + l.cmd_msgid, 8u | (1u << 8));   // response wanted, not a write
+    mmioWr32(gRscW.va, tcs + l.cmd_addr, base + off);
+    mmioWr32(gRscW.va, tcs + l.cmd_data, 0u);
+    mmioWr32(gRscW.va, tcs + l.wait_for_cmpl, 1u);
+    mmioWr32(gRscW.va, tcs + l.cmd_enable, 1u);
+    mmioWr32(gRscW.va, tcs + l.control, 1u << 16);
+    mmioWr32(gRscW.va, tcs + l.control, (1u << 16) | (1u << 24));
+    bool done = false;
+    for (unsigned i = 0; i < 100u && !done; ++i) {
+        done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & bit) || (mmioRd32(gRscW.va, kRscTcsOff + l.irq_status) & bit);
+        if (!done) IODelay(200);
+    }
+    *out = mmioRd32(gRscW.va, tcs + 0x44u);
+    mmioWr32(gRscW.va, kRscTcsOff + l.irq_clear, bit);
+    mmioWr32(gRscW.va, tcs + l.control, 0u);
+    mmioWr32(gRscW.va, tcs + l.cmd_enable, 0u);
+    __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
+    IOLockUnlock(gRpmhLock);
+    return done ? 0 : -60;
+}
+
+// The first words of a shared memory item kept by a remote processor (its own sleep counters).
+extern "C" int opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) {
+    QcomSmemPartition part = {};
+    uint32_t off = 0u, size = 0u;
+    if (!words || !ensureMapped()) return -22;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) != QcomSmemOk ||
+        qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) {
+        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) != QcomSmemOk) return -2;
+        if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) return -3;
+    }
+    for (uint32_t i = 0u; i < count; ++i) words[i] = i * 4u + 4u <= size ? qcom_smem_read32(&gSmem, off + i * 4u) : 0u;
+    return static_cast<int>(size);
+}
+
 extern "C" uint32_t opd2515_wpss_generation(void) {
     return gWpssTickets.generation();
 }
