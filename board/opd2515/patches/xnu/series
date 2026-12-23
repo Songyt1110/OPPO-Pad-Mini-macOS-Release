@@ -49,3 +49,11 @@
 0052-opd2515-idle-prediction-and-ufs-writes.patch
 0053-opd2515-thread-list.patch
 0054-opd2515-ufs-coherent-direct.patch
+0055-opd2515-shared-auth-cache.patch
+0056-opd2515-16-bit-asids.patch
+0057-opd2515-inner-shareable.patch
+0058-opd2515-signed-block-descriptors.patch
+0059-opd2515-persona-pidinfo.patch
+0060-opd2515-kqueue-owner-probe.patch
+0061-opd2515-work-interval-privilege.patch
+0062-opd2515-work-interval-thread-group.patch

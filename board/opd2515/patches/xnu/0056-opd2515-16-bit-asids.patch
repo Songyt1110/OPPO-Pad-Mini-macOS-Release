@@ -1,0 +1,40 @@
+An address space number of its own for every process. As in yzddmr6/onepluspad-2pro-macos and juniorWee/y700-gen5-macos (APSL-2.0).
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2375,6 +2375,10 @@
+ 
+ 	pmap_max_asids = pmap_compute_max_asids();
+ #if HAS_16BIT_ASID
++	/* Bits 7:4: 2 means 16 bits. With 8 the upper half of TTBR's field would be ignored and processes would read each other's memory. */
++	if (((__builtin_arm_rsr64("ID_AA64MMFR0_EL1") >> 4) & 0xf) != 2) {
++		panic("pmap: this processor has no 16-bit ASIDs (ID_AA64MMFR0_EL1 0x%llx)", __builtin_arm_rsr64("ID_AA64MMFR0_EL1"));
++	}
+ 	asid_chunk_size = MAX_HW_ASIDS;
+ #else
+ 	pmap_asid_plru = (pmap_max_asids > MAX_HW_ASIDS);
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -852,8 +852,10 @@
+ 	pmap_cpu_data_ptr->pv_free_spill_marker = NULL;
+ #if !CONFIG_SPTM
+ 	pmap_cpu_data_ptr->cpu_nested_pmap = (struct pmap *) NULL;
++#if !HAS_16BIT_ASID
+ 	bzero(&(pmap_cpu_data_ptr->cpu_sw_asids[0]), sizeof(pmap_cpu_data_ptr->cpu_sw_asids));
+ #endif
++#endif
+ #endif /* !XNU_MONITOR */
+ 	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
+ #if __ARM_KERNEL_PROTECT__
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -8,6 +8,9 @@
+ #define NO_MONITOR 1
+ #define NO_ECORE 1
+ 
++/* 16-bit address space IDs: every process has its own, and no TLB entries are thrown away when two processes share one. pmap_bootstrap() checks. */
++#define HAS_16BIT_ASID            1
++
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+ 

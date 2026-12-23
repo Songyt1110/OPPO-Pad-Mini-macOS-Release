@@ -1,0 +1,178 @@
+The signed part of the shared cache once for all tasks (boot argument shared-auth, on). From yzddmr6/onepluspad-2pro-macos by way of
+juniorWee/y700-gen5-macos (APSL-2.0).
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -750,6 +750,17 @@
+  * 3+	- unthrottled logging of all unnesting events
+  */
+ int shared_region_unnest_logging = 1;
++static uint64_t shared_region_unnest_events, shared_region_unnest_unexpected;
++extern uint64_t shared_region_auth_remaps, shared_region_common_auth_mappings;
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_events, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_unnest_events, "Shared region pmap unnest operations");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_unexpected, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_unnest_unexpected, "Unnests below the first writable mapping");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_auth_remaps, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_auth_remaps, "Per-task authenticated cache remaps");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_common_auth_mappings, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &shared_region_common_auth_mappings, "Authenticated mappings signed in the shared map");
++
+ 
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");
+@@ -827,6 +838,10 @@
+ {
+ 	struct timeval  tv;
+ 
++	__atomic_fetch_add(&shared_region_unnest_events, 1, __ATOMIC_RELAXED);
++	if (s < lowest_unnestable_addr) {
++		__atomic_fetch_add(&shared_region_unnest_unexpected, 1, __ATOMIC_RELAXED);
++	}
+ 	if (shared_region_unnest_logging == 0) {
+ 		return;
+ 	}
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -74,6 +74,7 @@
+ #include <sys/random.h>
+ #include <sys/errno.h>
+ #include <sys/code_signing.h>
++#include <pexpert/pexpert.h>
+ 
+ #if defined(__arm64__)
+ #include <arm/cpu_data_internal.h>
+@@ -81,6 +82,26 @@
+ #endif
+ 
+ /*
++ * This port keeps one set of user PAC keys in the hardware for all tasks (cswitch.s: CSWITCH_JOP_KEYS is 0); the JOP IDs select nothing. So the
++ * authenticated part of the shared cache is signed once, in the shared map, still copy-on-write, for all tasks that sign pointers. Tasks with
++ * their A keys off keep the private remap, slid unsigned. Boot argument shared-auth=0: a private remap for every task, as before.
++ */
++static bool
++shared_region_common_auth(void)
++{
++	static int common = -1;
++	if (__improbable(common < 0)) {
++		int wanted = 1;
++		(void)PE_parse_boot_argn("shared-auth", &wanted, sizeof(wanted));
++		common = wanted != 0;
++	}
++	return common != 0;
++}
++
++uint64_t shared_region_auth_remaps;
++uint64_t shared_region_common_auth_mappings;
++
++/*
+  * the following codes are used in the  subclass
+  * of the DBG_MACH_SHAREDREGION class
+  */
+@@ -1287,6 +1308,11 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	/* The shared slid mappings are already signed with the one hardware key. */
++	if (use_ptr_auth && shared_region_common_auth()) {
++		goto done;
++	}
++
+ 	/*
+ 	 * Remap any sections with pointer authentications into the private map.
+ 	 */
+@@ -1348,6 +1374,7 @@
+ 		    tmp_entry->used_for_tpro &&
+ 		    task_has_tpro(task));
+ 
++		__atomic_fetch_add(&shared_region_auth_remaps, 1, __ATOMIC_RELAXED);
+ 		map_addr = si->si_slid_address;
+ 		kr = mach_vm_map_kernel(task->map,
+ 		    vm_sanitize_wrap_addr_ref(&map_addr),
+@@ -2697,12 +2724,12 @@
+ 	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
+ 	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
+ 	    !(prot & VM_PROT_NOAUTH)) {
++		si->si_ptrauth = TRUE;
+ 		if (sr->sr_next_auth_section == sr->sr_num_auth_section) {
+ 			printf("Too many auth/private sections for shared region!!\n");
+ 			kr = KERN_INVALID_ARGUMENT;
+ 			goto done;
+ 		}
+-		si->si_ptrauth = TRUE;
+ 		sr->sr_auth_section[sr->sr_next_auth_section++] = si;
+ 		/*
+ 		 * Remember the shared region, since that's where we'll
+@@ -2710,11 +2737,43 @@
+ 		 * will need to take a reference to it.
+ 		 */
+ 		si->si_shared_region = sr;
+-		kr = KERN_SUCCESS;
+-		goto done;
++		if (!shared_region_common_auth()) {
++			kr = KERN_SUCCESS;
++			goto done;
++		}
++		/*
++		 * The recorded slide info serves the tasks that do not sign pointers
++		 * (arm64, A keys off): vm_shared_region_auth_remap() maps it into each of
++		 * them privately, slid unsigned (key 0). The tasks that sign share the
++		 * mapping slid below, signed once with the fixed hardware key. It gets a
++		 * slide info of its own, owned by its pager, so the shared region and the
++		 * pager do not hold each other.
++		 */
++		{
++			vm_shared_region_slide_info_entry_t shared_entry;
++			vm_shared_region_slide_info_t shared_si;
++
++			shared_entry = kalloc_data((vm_size_t)slide_info_size, Z_WAITOK);
++			if (shared_entry == NULL) {
++				/* The recorded slide info belongs to the shared region now. */
++				si = NULL;
++				slide_info_entry = NULL;
++				kr = KERN_RESOURCE_SHORTAGE;
++				goto done;
++			}
++			memcpy(shared_entry, slide_info_entry, (size_t)slide_info_size);
++			shared_si = kalloc_type(struct vm_shared_region_slide_info, Z_WAITOK | Z_NOFAIL);
++			*shared_si = *si;
++			shared_si->si_slide_info_entry = shared_entry;
++			shared_si->si_shared_region = NULL;
++			vm_object_reference(shared_si->si_slide_object);
++			si = shared_si;
++			slide_info_entry = shared_entry;
++		}
++	} else {
++		si->si_ptrauth = FALSE;
++		si->si_shared_region = NULL;
+ 	}
+-	si->si_shared_region = NULL;
+-	si->si_ptrauth = FALSE;
+ #endif /* __has_feature(ptrauth_calls) */
+ 
+ 	/*
+@@ -2739,7 +2798,11 @@
+ 	 */
+ 
+ 	/* create a "shared_region" sliding pager */
+-	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, 0);
++	uint64_t pager_jop_key = 0;
++#if __has_feature(ptrauth_calls)
++	pager_jop_key = si->si_ptrauth ? ml_default_jop_pid() : 0;
++#endif
++	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, pager_jop_key);
+ 	if (sr_pager == MEMORY_OBJECT_NULL) {
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto done;
+@@ -2783,6 +2846,11 @@
+ 	    (uint64_t) tmp_entry->vme_start,
+ 	    tmp_entry);
+ 
++#if __has_feature(ptrauth_calls)
++	if (si->si_ptrauth) {
++		__atomic_fetch_add(&shared_region_common_auth_mappings, 1, __ATOMIC_RELAXED);
++	}
++#endif
+ 	/* success! */
+ 	kr = KERN_SUCCESS;
+ 
