@@ -62,6 +62,9 @@ int  opd2515_qmp_send_asleep(const char *msg, uint32_t us);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
 int opd2515_usb_console_sleep(int rest);
+int opd2515_dpu_power_save(void);
+int opd2515_dpu_power_back(void);
+int opd2515_dispcold_line(char *out, size_t cap);
 int opd2515_gpu_sleep_vote(void);
 int opd2515_gpu_park(int on, uint32_t ms);
 void opd2515_gpu_park_line(char *out, uint32_t size);
@@ -447,6 +450,10 @@ constexpr RailVote kRailVotes[] = {
     {"SN1", 0u, kVoteNone, kVoteLow}, {"SN5", 0u, kVoteNone, kVoteLow}, {"CE0", 0u, kVoteNone, kVoteNone}, {"LP0", 0u, kVoteNone, kVoteNone},
     {"C1A_E0", 4u, 0u, 1u}, {"C8A_E0", 4u, 0u, 1u}, {"C11A_E0", 4u, 0u, 1u},   // clock buffers
     {"xo.lvl", 0u, 0u, 3u}, {"mx.lvl", 0u, 0u, 7u}, {"mxc.lvl", 0u, 0u, 7u}, {"cx.lvl", 0u, 0u, 6u}, {"mmcx.lvl", 0u, 0u, 6u}};
+// The display controller, its clocks and the link to the panel are on the mmcx rail: at 0 all their registers are lost, at the retention level
+// their clock generators stop, and the picture stays black after the wake either way. The rail keeps its level unless the display is rebuilt.
+uint32_t gDispOff = 0u;   // slp disp, boot-arg opd-sleep-disp
+int gDispRc[2] = {1, 1};   // stored before the last sleep, rebuilt after it
 volatile uint32_t gVotesByHand;   // the console changed the table
 void fillVotes(void) {
     if (gDepth != 3u || gVotesByHand) return;
@@ -458,6 +465,7 @@ void fillVotes(void) {
         return;
     }
     for (const RailVote &v : kRailVotes) {
+        if (strcmp(v.name, "mmcx.lvl") == 0 && gDispRc[0] != 0) continue;
         if (opd2515_rpmh_sleep_vote_add(v.name, v.off, v.sleep, v.wake) < 0) IOLog("opd2515 sleep: no vote for %s\n", v.name);
     }
     (void)opd2515_rpmh_sleep_votes_wake_as_before();
@@ -476,6 +484,7 @@ void goDown(void) {
     if (__atomic_exchange_n(&gDown, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gEntriesBefore = armcpu_sleep_stats.entries;
+    gDispRc[0] = gDispOff && gDepth == 3u && !gVotesByHand ? opd2515_dpu_power_save() : 1;
     fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     (void)armcpu_sleep_register_poll(poll, gPollMs);
@@ -501,6 +510,7 @@ void comeUp(const char *how) {
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
+    gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
     const uint32_t reason = armcpu_sleep_stats.last_reason;
@@ -773,6 +783,11 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
             if (!have && opd2515_rpmh_sleep_vote_add(name, 0u, 0x40000000u, 0x60004001u) >= 0) ++added;
         }
         sm8845_usbcon_printf("\r\n[slp] vote sweep: %u added\r\n", added);
+    } else if (strcmp(what, "disp") == 0) {   // slp disp [0|1]: the display's rail goes off in a deep sleep and the display is rebuilt after it
+        if (a[0]) gDispOff = a[0] == '1' ? 1u : 0u;
+        static char line[240];
+        (void)opd2515_dispcold_line(line, sizeof(line));
+        sm8845_usbcon_printf("\r\n[slp] disp: off in sleep=%u last save=%d back=%d %s\r\n", gDispOff, gDispRc[0], gDispRc[1], line);
     } else if (strcmp(what, "gpu") == 0) {   // slp gpu [0|1|off|on|slow]: 0/1 = with each deep sleep; off/on = now, by hand; slow = off, 4 s per step
         int rc = 0;
         opd2515_gpu_park_slow(strcmp(a, "slow") == 0);
@@ -873,6 +888,7 @@ extern "C" void opd2515_sleep_init(void) {
         if (PE_parse_boot_argn("opd-sleep-gicr", &gicr, sizeof(gicr))) gGicrMode = gicr & 3u;
         uint32_t park = 0u;
         if (PE_parse_boot_argn("opd-sleep-gpu", &park, sizeof(park))) gGpuPark = park & 1u;
+        if (PE_parse_boot_argn("opd-sleep-disp", &park, sizeof(park))) gDispOff = park & 1u;
         if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
         if (gCmdCall) { sm8845_usbcon_register_cmd(cmdSlp); opd2515_cmd_note(cmdSlp); }

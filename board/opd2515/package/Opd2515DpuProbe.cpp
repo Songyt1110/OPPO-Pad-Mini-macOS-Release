@@ -37,6 +37,9 @@ extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
+extern "C" int opd2515_dispcold_cmd(const char *arg);   // Opd2515DispCold.cpp
+extern "C" int opd2515_dispcold_save(uint32_t phyClkLane);
+extern "C" int opd2515_dispcold_restore(void);
 
 extern "C" {
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -53,6 +56,8 @@ bool     opd2515_dpu_set_fps(uint32_t hz);
 uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 void     opd2515_dpu_probe_init(void);
+int      opd2515_dpu_power_save(void);
+int      opd2515_dpu_power_back(void);
 void     dpoPrintStatus(void);
 }
 
@@ -966,6 +971,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n");
         return 1;
     }
+    if (strncmp(arg, "cold", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) return opd2515_dispcold_cmd(arg + 4);
     if (strcmp(arg, "probe") == 0)    { launchWorker(kMaskAll);     return 1; }
     if (strcmp(arg, "pipes") == 0)    { launchWorker(kMaskPipes);   return 1; }
     if (strcmp(arg, "intf") == 0)     { launchWorker(kMaskIntf);    return 1; }
@@ -1387,7 +1393,33 @@ int opd2515_dpu_get_backlight_pct(void) {
 }
 
 void opd2515_dpu_set_panel_sleep(int sleep) {
+    if (!sleep) (void)opd2515_dpu_power_back();   // in case the wake has not done it yet
     runDsiPanelSleep(sleep != 0);
+}
+
+// A sleep with the display's rail off: only while the panel sleeps and its lanes rest. 0 = the rail may go.
+int opd2515_dpu_power_save(void) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    const uint32_t clk = __atomic_load_n(&gSavedPhyClkLn, __ATOMIC_ACQUIRE);
+    const int rc = gPanelAsleep && gUlpsActive && gDir.live ? opd2515_dispcold_save(clk) : -3;
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    return rc;
+}
+
+// After it: everything back as before the sleep. The lanes start awake, so the later panel wake only sends its commands.
+int opd2515_dpu_power_back(void) {
+    if (gDsiLock) IOLockLock(gDsiLock);
+    const int rc = opd2515_dispcold_restore();
+    if (rc > 0) {
+        __atomic_store_n(&gUlpsActive, 0u, __ATOMIC_RELEASE);
+        arefHold(false);
+        if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
+        const uint32_t aref = __atomic_load_n(&gSavedAutoref, __ATOMIC_ACQUIRE);
+        mmioWr32(gDir.mdss, opd2515_disp::kIntf1TearAutoref, aref ? aref : 0x80000001u);
+    }
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (rc != 0) sm8845_usbcon_printf("\r\n[dpu] display power back: rc=%d\r\n", rc);
+    return rc;
 }
 
 bool opd2515_dpu_set_fps(uint32_t hz) {

@@ -2226,6 +2226,7 @@ sleep_src = KITS / 'Opd2515Sleep.cpp'
 ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
 pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 clk_tidy_src = KITS / 'Opd2515ClkTidy.cpp'
+disp_cold_src = KITS / 'Opd2515DispCold.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
@@ -2258,6 +2259,7 @@ board_tasks = [
     (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, clk_tidy_src, BOARD_OUT / 'Opd2515ClkTidy.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2948,6 +2950,7 @@ objects = [
     BOARD_OUT / 'Opd2515UfsPark.o',
     BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515ClkTidy.o',
+    BOARD_OUT / 'Opd2515DispCold.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
