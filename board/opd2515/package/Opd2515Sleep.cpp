@@ -71,6 +71,8 @@ uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep
 uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i);
 int  opd2515_rpmh_sleep_votes_write(void);
 void opd2515_rpmh_sleep_votes_drop(void);
+void opd2515_rpmh_next_wake(uint64_t ticks);
+uint64_t opd2515_rpmh_next_wake_get(void);
 int  opd2515_rpmh_read(const char *name, uint32_t off, uint32_t *out);
 void opd2515_buttons_set_screen_off(int off, const char *reason);
 int  opd2515_buttons_is_screen_off(void);
@@ -302,10 +304,21 @@ void prepare(void) {
         if (gOsiOurs && gDepth == 3u && rest && (gUfsRc[0] == 0 || gUfsGroups == 0u)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     }
 }
+// The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
+volatile uint32_t gNextWake = 1u;   // slp next: 0 = do not tell, 1 = the deadline, 2 = always "not planned"
+volatile uint64_t gNextTold, gNextFound;
+void tellNextWake(void) {
+    if (gNextWake == 0u) return;
+    uint64_t ctl = 0, cval = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
+    gNextTold = gNextWake == 1u && (ctl & 3u) == 1u ? cval : ~0ULL;
+    opd2515_rpmh_next_wake(gNextTold);
+}
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
 int deepWait(void) {
     const uint32_t depth = gDepth;
     if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gOsiOurs) || gDeepRefused >= 64u) return 0;
+    if (depth == 3u) tellNextWake();
     const int32_t rc = psci(0xc4000001u, kStates[depth]);
     if (rc == 0) { gDeepWaits = gDeepWaits + 1u; return 1; }
     gDeepLastErr = rc;
@@ -466,6 +479,7 @@ void sleepThread(void *, wait_result_t) {
         IOSleep(250);
     }
     if (rc == 0) rc = armcpu_sleep_register_poll(poll, kPollMs);
+    gNextFound = opd2515_rpmh_next_wake_get();
     if (rc == 0) rc = armcpu_sleep_register_wait(deepWait);
     if (rc != 0) {
         gStage = -2;
@@ -661,6 +675,10 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "sample") == 0) {   // slp sample [0|1]
         if (a[0]) gSampleOn = a[0] == '1' ? 1u : 0u;
         showSamples();
+    } else if (strcmp(what, "next") == 0) {   // slp next [0|1|2]
+        if (a[0]) gNextWake = static_cast<uint32_t>(a[0] - '0') & 3u;
+        sm8845_usbcon_printf("\r\n[slp] next wake: mode=%u told=0x%llx register=0x%llx at boot=0x%llx now=0x%llx\r\n", gNextWake, gNextTold,
+                             opd2515_rpmh_next_wake_get(), gNextFound, nowTicks());
     } else if (strcmp(what, "freq") == 0) {
         showFreq();
     } else if (strcmp(what, "sweep") == 0) {   // every bus vote of the command database that is not in the table yet

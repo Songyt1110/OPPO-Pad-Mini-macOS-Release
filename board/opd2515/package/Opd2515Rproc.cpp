@@ -4198,6 +4198,17 @@ extern "C" int opd2515_rpmh_sleep_votes_write(void) {
     return static_cast<int>(gSleepVoteCount);
 }
 
+// Tells the power controller when this processor wakes next (counter ticks, ~0 = not planned), as rpmh_rsc_write_next_wakeup() does:
+// it goes to its deepest states only when it knows that there is time. The boot core calls this right before the last WFI/PSCI call.
+extern "C" void opd2515_rpmh_next_wake(uint64_t ticks) {
+    if (!gRscW.va) return;
+    mmioWr32(gRscW.va, 0x40u, static_cast<uint32_t>(ticks));                                         // RSC_DRV_CTL_TCS_DATA_LO
+    mmioWr32(gRscW.va, 0x38u, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);       // _HI, bit 31 = valid
+}
+extern "C" uint64_t opd2515_rpmh_next_wake_get(void) {
+    return gRscW.va ? (static_cast<uint64_t>(mmioRd32(gRscW.va, 0x38u)) << 32) | mmioRd32(gRscW.va, 0x40u) : 0u;
+}
+
 extern "C" void opd2515_rpmh_sleep_votes_drop(void) {
     if (!gRscW.va) return;
     const QcomRscLayout &l = gRscLayout;
