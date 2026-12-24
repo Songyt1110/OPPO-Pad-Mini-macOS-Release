@@ -2269,9 +2269,7 @@ void svoocWorker() {
                     }
                 }
             }
-        } else if (t.up && !t.watch.plug) {
-            resetPerPlugState();
-        }
+        }                                         // no VBUS is no unplugging: that one is counted by opd2515_fastchg_note_vbus, see followPlug
         IOSleep(500);
     }
     if (__atomic_load_n(&gFc.hwTouched, __ATOMIC_ACQUIRE)) {

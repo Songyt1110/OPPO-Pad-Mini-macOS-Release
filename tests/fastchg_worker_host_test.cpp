@@ -50,13 +50,14 @@ enum Adapter : uint8_t { kPlain, kVooc, kPdFixed, kPdPps };   // plain: a wall c
 struct World {
     // The plug and the charger behind it
     Adapter  kind = kPlain;
-    bool     in = true, vbus = true;        // the plug's contact; VBUS
+    bool     in = true, vbus = true;        // the plug; VBUS
+    int      contact = -2;                  // what the plug's contact says, -2: the truth
     uint32_t mv = 5000u, mvNext = 0u;
     uint64_t mvAt = 0u, awayAt = 0u, backAt = 0u;
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t fallsAfter9 = 0u;              // ms: so long after 9 V the charger falls over
-    uint32_t sessions = 0u, asked9 = 0u, falls = 0u;
-    bool     sessionWas = false;
+    uint32_t sessions = 0u, ufcs = 0u, asked9 = 0u, falls = 0u;
+    bool     sessionWas = false, ufcsWas = false;
     uint32_t ppsMv = 0u;
 
     // The battery
@@ -95,7 +96,7 @@ static void at(uint64_t ms, std::function<void()> f) { W.plans.push_back({ now()
 // The battery driver's loop: Opd2515Battery.cpp, as much of it as the thread notices.
 struct Driver {
     uint64_t next = 0u, wholeAt = 0u;
-    bool     online = false, wasOnline = false, kept = false;
+    bool     online = false, wasOnline = false, kept = false, anew = false;   // anew: somebody wants every value now
     int32_t  vbusMv = 0, centiC = 3000, ibatMa = 0;
     uint64_t vbusAt = 0u, readAt = 0u, sawAt = 0u;
     bool     tempOk = true;
@@ -286,6 +287,8 @@ struct BbI2cBus {
             if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
         }
         if (chip == kMaster && reg == opd2515_ufcs::kRegCtrl1 && (val & opd2515_ufcs::kCtrl1Handshake) != 0u) {
+            if (!W.ufcsWas) W.ufcs++;
+            W.ufcsWas = true;
             r[opd2515_ufcs::kRegFlag1] = static_cast<uint8_t>(opd2515_ufcs::kFlagHandshakeFail);   // none of these adapters speaks UFCS
         }
         if (chip == kMaster && reg == kScRegVoocCtrl && val == 0x81u) { W.step = 0u; W.frameAt = now() + 60u; }
@@ -336,10 +339,14 @@ extern "C" int opd2515_battery_get_pdo_cache(uint32_t out[7], uint32_t *cnt, uin
     return 0;
 }
 extern "C" void opd2515_battery_get_raw_status(int32_t *st, int32_t *type, uint32_t *mask) { *st = 1; *type = 0; *mask = 0u; }
-extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { D.fcActive = active; }
+static void askAnew(uint32_t &what, uint32_t on) {
+    if (what != on) { D.anew = true; D.next = now() + 10u; }
+    what = on;
+}
+extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { askAnew(D.fcActive, active); }
 extern "C" uint32_t opd2515_battery_charging_paused(void) { return D.guard.noTemp ? static_cast<uint32_t>(kOpdChargingNoTemp) : 0u; }
 extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
-extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) { if (on == 0u || when == D.supply.count) D.fcWatch = on; }
+extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) { if (on == 0u || when == D.supply.count) askAnew(D.fcWatch, on); }
 extern "C" void opd2515_battery_set_pumps(uint32_t on) { D.pumps = on; }
 extern "C" void opd2515_battery_hold_input(uint32_t on) { if (D.inputHeld != on) { D.inputHeld = on; D.guardReq = 1u; } }
 extern "C" int opd2515_battery_input_is_off(void) {
@@ -416,11 +423,12 @@ static void driverRound() {
     if (!W.vbus && D.online) opd2515_guard::supplyGone(D.supply);
     D.online = W.vbus;
     const bool fast = (D.fcActive | D.fcWatch) != 0u;
-    if (D.kept || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
+    if (D.kept || D.anew || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
+        D.anew = false;
         D.wholeAt = D.vbusAt = now();
         D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
         D.wasOnline = D.online;
-        D.kept = (opd2515_fastchg_note_vbus(D.online ? 1 : 0, W.in ? 1 : 0) & kOpdFastChgHold) != 0u;
+        D.kept = (opd2515_fastchg_note_vbus(D.online ? 1 : 0, W.contact != -2 ? W.contact : W.in ? 1 : 0) & kOpdFastChgHold) != 0u;
     }
     guardCharger();
     D.next = now() + (D.kept ? 200u : fast ? 500u : D.wasOnline ? 5000u : 20000u);
@@ -479,7 +487,7 @@ static void charger() {
     }
     // A session, as the adapter sees it: D+/D- go to the pump and come back.
     const bool session = gFc.sessionActive != 0u;
-    if (session && !W.sessionWas) W.sessions++;
+    if (session && !W.sessionWas) { W.sessions++; W.ufcsWas = false; }
     if (!session && W.sessionWas) {
         if (W.kind != kPdPps) W.mv = 5000u;
         if (W.awayAfterSession != 0u && W.vbus) { W.awayAt = now() + 300u; W.backAt = W.awayAt + W.awayAfterSession; }
@@ -567,6 +575,14 @@ static bool logHas(const char *what) {
     return strstr(log, what) != nullptr;
 }
 
+// Counts are all compared before the test ends: they belong together.
+static unsigned gWrong = 0u;
+static void same(const char *what, uint32_t got, uint32_t want) {
+    if (got == want) return;
+    gWrong++;
+    printf("%s: %u, wanted %u\n", what, got, want);
+}
+
 // Everything in order: the model's adapters get the thread to charge, and it stops when told.
 static void testCharges() {
     begin(kVooc);
@@ -591,10 +607,78 @@ static void testCharges() {
     assert(W.asked9 == 1u && mv == 9000u && icl == 2000000 && W.mv == 5000u);
 }
 
+// A fault is repeated only so often, also when the adapter takes VBUS away for a second after each session (seen on the tablet; the stock
+// driver's state_keep.c counts these returns for that reason): that is no unplugging.
+static void testFaultsAreCounted() {
+    // The charger's input is never confirmed as off: three times, then not before the plug is pulled.
+    begin(kVooc);
+    W.awayAfterSession = 1200u;
+    W.refuse = static_cast<int32_t>(kPropIclOrSusp);
+    run(3600);
+    same("sessions with the input on, in an hour", W.sessions, opd2515_watch::kRestTimes);
+
+    // The battery's temperature makes no sense as soon as the pumps run.
+    begin(kVooc);
+    W.awayAfterSession = 1200u;
+    W.tempOddUnderPumps = true;
+    run(3600);
+    same("sessions with an odd temperature, in an hour", W.sessions, opd2515_watch::kRestTimes);
+}
+
+// What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
+static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
+static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
+static void pulledOut(const char *what, uint64_t ms, bool asleep, int contact, uint32_t wantSession) {
+    at(ms, [=] {
+        same(what, gFc.sessionActive, wantSession);                    // the test does pull it where it says
+        gFc.sampleRest.times = gFc.ufcsFails = gFc.ppsFailStreak = gFc.noHsStreak = gFc.pdLow.times = 1u;
+        if (asleep) { gFc.asleep = 1u; D.next = ~0ULL; }               // opd2515_fastchg_sleep; the battery driver sleeps as well
+        else { W.contact = contact; pull(false); }
+    });
+    if (asleep) {
+        at(ms + 500u, [] { W.in = W.vbus = false; W.mv = 5000u; });
+        at(ms + 60000u, [] { gFc.asleep = 0u; D.anew = true; D.next = now(); });
+    }
+    const uint64_t later = ms + (asleep ? 60000u : 0u);
+    at(later + 4500u, [=] { same(what, countedFaults(), 0u); same(what, gFc.plug.unplugs, 1u); });
+    at(later + 5000u, [] { W.contact = -2; pull(true); });
+    run(later / 1000u + 30u);
+}
+static void testUnplugging() {
+    begin(kVooc);
+    pulledOut("in a session", 20000u, false, -2, 1u);
+    assert(W.sessions == 2u);                                          // and the next plug begins with one
+    begin(kVooc);
+    pulledOut("in a session, the contact sticks", 20000u, false, 1, 1u);
+    begin(kVooc);
+    pulledOut("in a session, the contact is not known", 20000u, false, -1, 1u);
+    begin(kPdPps);
+    pulledOut("in a PPS session", 20000u, false, -2, 1u);
+    begin(kPdFixed);
+    pulledOut("at 9 V", 20000u, false, -2, 0u);
+    begin(kPlain);
+    pulledOut("from a charger that answers nothing", 60000u, false, -2, 0u);
+    begin(kVooc);
+    pulledOut("asleep", 20000u, true, -2, 1u);
+    assert(W.sessions == 2u);
+    // Too warm: the thread waits for 15 s after the session.
+    begin(kVooc);
+    at(20000u, [] { W.centiC = 4600; });
+    at(24000u, [] { assert(gFc.gate.overTempLocked); });
+    pulledOut("too warm", 25000u, false, -2, 0u);
+    // The three seconds after a session.
+    begin(kVooc);
+    at(20000u, [] { W.tempOddUnderPumps = true; });
+    pulledOut("in the pause", 21500u, false, -2, 0u);
+}
+
 int main(int argc, char **) {
     gSay = argc > 1;
     if (gSay) setvbuf(stdout, nullptr, _IONBF, 0u);
     testCharges();
+    testFaultsAreCounted();
+    testUnplugging();
+    if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
 }
