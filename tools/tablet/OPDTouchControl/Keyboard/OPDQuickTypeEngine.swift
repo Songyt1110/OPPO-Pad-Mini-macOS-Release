@@ -254,7 +254,7 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
             nextRetryMonotonic = 0
             guard isDesiredActive() else { return }
             ensureStartedOnQueue()
-            scheduleIdleStopOnQueue()
+            if isStarted { scheduleIdleStopOnQueue() }
         }
     }
 
