@@ -5,6 +5,7 @@
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
+#include "../board/opd2515/package/Opd2515DpuFault.h"
 #include "idle_display_cases.h"
 using namespace opd2515_disp;
 
@@ -398,7 +399,98 @@ static void test_dpu_vblank_irq_state_machine() {
     assert(shouldReleaseWedgedSwap(true, false));
 }
 
+// ---- SMMU faults of the display (Opd2515DpuFault.h) ----
+// A context bank as Arm IHI 0062 describes it: a fault sets FSR.TF and FAR, another one before the status is cleared sets FSR.MULTI and leaves
+// FAR alone; with SCTLR.HUPCF = 0 every access ends while a fault is outstanding; the status is cleared by writing ones.
+struct ModelBank {
+    uint32_t sctlr = 0u, fsr = 0u, writesElsewhere = 0u;
+    uint64_t far = 0u, missing = 0u;   // the one page that is not mapped
+    uint32_t rd(uint32_t off) const {
+        return off == 0x00u ? sctlr : off == 0x58u ? fsr : off == 0x60u ? static_cast<uint32_t>(far) : off == 0x64u ? static_cast<uint32_t>(far >> 32) : 0u;
+    }
+    void wr(uint32_t off, uint32_t v) {
+        if (off == 0x58u) fsr &= ~v;
+        else ++writesElsewhere;
+    }
+    bool fetch(uint64_t address) {
+        assert(sctlr & 1u);   // never past the translation
+        if (fsr != 0u && (sctlr & (1u << 8)) == 0u) return false;
+        if (missing == 0u || (address & ~0xfffULL) != missing) return true;
+        if (fsr != 0u) fsr |= 1u << 31;
+        else { fsr = 1u << 1; far = address; }
+        return false;
+    }
+};
+
+static void test_dpu_fault_rule() {
+    using namespace opd2515_dpufault;
+    // Arm IHI 0062: M 0, TRE 1, AFE 2, CFRE 5, CFCFG 7, HUPCF 8, ASIDPNE 12. Linux ARM_SMMU_FSR_FAULT is the same set of status bits.
+    assert(kSctlrOn == 0x1127u && (kSctlrOn & (1u << 7)) == 0u && kFsrFaults == 0xc00001feu);
+
+    // One page is missing for one picture. The rest of that picture and the next refreshes of a still picture must be fetched: nobody flips, so
+    // nobody clears the status.
+    ModelBank b;
+    b.sctlr = kSctlrOn;
+    b.missing = 0x82001000u;
+    assert(!b.fetch(0x82001040u) && b.fetch(0x82002000u));
+    b.missing = 0u;
+    for (uint32_t i = 0; i < 100u; ++i) assert(b.fetch(0x82000000u + i * 4096u));
+
+    // The next flip reads it, with its address, and clears it; a second fault is then a new one.
+    Fault f = take(b);
+    assert(f.fsr == 2u && f.address == 0x82001040u && b.fsr == 0u && b.writesElsewhere == 0u);
+    assert(take(b).fsr == 0u);
+    b.missing = 0x88005000u;
+    assert(!b.fetch(0x88005000u) && !b.fetch(0x88005fc0u));
+    f = take(b);
+    assert(f.fsr == (2u | 1u << 31) && f.address == 0x88005000u && b.fsr == 0u);
+
+    // A fault now and then, for an hour: counted, and direct scan-out goes on.
+    State s = {};
+    uint32_t t = 0xffff0000u;   // across the wrap of the millisecond clock
+    for (uint32_t i = 0; i < 1200u; ++i, t += 3000u) assert(!note(s, t) && mayShow(s, t + 8u));
+    assert(s.seen == 1200u && s.pauses == 0u);
+    // Three at once, as three pipes would report them, are not a run either.
+    for (uint32_t i = 0; i < 300u; ++i, t += 3000u) { (void)note(s, t); (void)note(s, t + 1u); assert(!note(s, t + 2u)); }
+    assert(s.pauses == 0u);
+
+    // A fault with every picture (a surface that is mapped wrong) at 120 Hz: soon copies, a pause, a try, and an end to the tries.
+    s = {};
+    uint32_t direct = 0u, copied = 0u, back = 0u, longest = 0u, inDirect = 0u;
+    bool was = true;
+    for (uint32_t ms = 0u; ms < 120000u; ms += 8u, t += 8u) {
+        const bool now = mayShow(s, t);
+        if (now) { ++direct; ++inDirect; (void)note(s, t); }
+        else { ++copied; inDirect = 0u; }
+        if (inDirect > longest) longest = inDirect;
+        if (now && !was) ++back;
+        was = now;
+    }
+    assert(back == 3u && s.mode == kOff && s.pauses == 4u && longest <= 10u && direct < 50u && copied > 14900u);
+    for (uint32_t ms = 0u; ms < 3600000u; ms += 1000u) assert(!mayShow(s, t + ms));
+
+    // The cause goes away during a pause (the app closes): direct again after 5 s, and for good.
+    s = {};
+    for (uint32_t i = 0; i < 9u; ++i) (void)note(s, t + i * 8u);
+    assert(s.mode == kPaused && !mayShow(s, t + 72u) && !mayShow(s, t + 4900u) && mayShow(s, t + 5100u));
+    t += 5100u;
+    for (uint32_t ms = 0u; ms < 600000u; ms += 8u) assert(mayShow(s, t + ms));
+    // Such a success gives the tries back: a run an hour later starts from the first one.
+    t += 3600000u;
+    for (uint32_t run = 0u; run < 3u; ++run) {
+        for (uint32_t i = 0; i < 9u; ++i) (void)note(s, t + i * 8u);
+        assert(s.mode == kPaused && mayShow(s, t + 6000u));
+        t += 6000u;
+    }
+
+    // The log: the first ones, then one in a thousand.
+    uint32_t lines = 0u;
+    for (uint32_t i = 1u; i <= 5000u; ++i) lines += tell(i) ? 1u : 0u;
+    assert(lines == 13u);
+}
+
 int main() {
+    test_dpu_fault_rule();
     testNativeBrightness();
     test_fps_modes_and_batches();
     test_ulps_helpers();
@@ -406,6 +498,6 @@ int main() {
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, SMMU fault rule)\n");
     return 0;
 }
