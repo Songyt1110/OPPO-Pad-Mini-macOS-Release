@@ -268,16 +268,19 @@ owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 256
 loader_inputs = true
 owned_memory_outside_ranges = 64
+# Newer GBL builds (6.3.x, SfbMemFixupLib) call memory free that belongs to the firmware and leave it to Linux to spare the "no-map" regions of
+# its device tree; XNU has no such step and the tablet died about 30 s after the start. So this list is everything below 4 GiB that Linux does
+# not use on this tablet: the gaps of /memory as the boot loader passes it to Android, plus every enabled fixed region of /reserved-memory.
+# The modem's regions (0x82800000..0x99500000: qdss, dsm, mpss) are "disabled" in it, there is no modem; Linux uses them as memory.
 owned_memory_outside_reserved = [
-  "0x99f00000:0x01900000",  # wpss_region (25 MiB, no-map)
-  "0x9c800000:0x00800000",  # video_region (8 MiB, VPU PAS 9 carveout, no-map)
-  "0x9f080000:0x04b80000",  # q6_adsp_dtb + adspslpi_region (75.5 MiB, no-map)
-  "0xa4400000:0x00640000",  # soccp + soccp_dtb (6.25 MiB, no-map)
-  "0xa7f00000:0x00008000",  # device_info_mem (32 KiB)
-  "0xd4800000:0x00900000",  # UEFI DXE/UFS (8 MiB) + hwfence-shmem (0xd4e23000..0xd5100000, no-map)
-  "0xd6e00000:0x00c00000",  # wlan_msa_region (12 MiB, no-map)
-  "0xfc800000:0x02b00000",  # cont_splash_region (43 MiB)
-  "0xff800000:0x00800000",  # llcc_lpi_region (6 MiB, ADSP LPI, no-map) + ncc_sam_region (2 MiB, no-map)
+  "0x80000000:0x02800000",  # hypervisor, TME, CPUCP, AOP, SMEM, dump and log regions, TZ statistics
+  "0x99500000:0x0b900000",  # IPA, GPU microcode, WPSS, camera, video, CVP, CDSP, ADSP, DCP, SoCCP (up to 0xa4e00000)
+  "0xa7f00000:0x00008000",  # device_info_mem
+  "0xb8000000:0x001c0000",  # xbl_ramdump_region
+  "0xd4800000:0x00900000",  # UEFI DXE/UFS + hwfence-shmem
+  "0xd63d0000:0x0b780000",  # hypervisor heap, wlan_msa_region, global_sync, TrustZone (up to 0xe1b50000)
+  "0xf3800000:0x0c800000",  # trust_ui_vm, oem_vm, cont_splash_region, llcc_lpi, ncc_sam (up to 4 GiB)
+  "0x880000000:0x00004000", # first page of the managed bank, more than 4 GiB away: would make the kernel drop the whole list
 ]
 packed_data_ramdisk = true
 # Persistent UFS Data store (data-persist=2): omit /chosen/ephemeral-storage so

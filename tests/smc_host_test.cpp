@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test for Opd2515SmcProto.h: the calls as IOKit.framework (80 bytes) and powerd (168 bytes) make them.
-#include "Opd2515SmcProto.h"
+#include "../board/opd2515/package/Opd2515SmcProto.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
