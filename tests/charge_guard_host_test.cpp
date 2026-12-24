@@ -140,6 +140,46 @@ void testLimitsCountOnlyWhenConfirmed() {
     assert(n.fw.got == rest);                  // on battery nobody is woken for it
 }
 
+// The firmware does not take a setting, and says so: this was sent every 10 s for as long as the charger was there.
+void testRefused() {
+    Sim s;
+    s.l.plug = true;
+    s.l.atLimit = true;
+    s.fw.refuse = 1000000;
+    s.steps(20u, 500u);
+    assert(s.fw.got == 5u && keepRefused(s.g.k[kOutput]) && !keepDone(s.g.k[kOutput]));
+    s.steps(7200u, 500u);                      // an hour
+    assert(s.fw.got >= 5u + 11u && s.fw.got <= 5u + 12u);
+    // A new value, a new plug, a firmware that has started again: at once.
+    unsigned got = s.fw.got;
+    s.l.atLimit = false;
+    s.step(500u);
+    assert(s.fw.got == got + 1u && !keepRefused(s.g.k[kOutput]));
+    s.steps(100u, 500u);
+    got = s.fw.got;
+    s.l.plug = false;
+    s.step(500u);
+    s.l.plug = true;
+    s.step(500u);
+    assert(s.fw.got >= got + 2u);
+    s.steps(100u, 500u);
+    got = s.fw.got;
+    for (Keep &k : s.g.k) keepAgain(k);
+    s.fw.refuse = 0;
+    s.step(500u);
+    assert(s.fw.got >= got + 1u && keepDone(s.g.k[kOutput]));
+    // Four refusals and it is taken: as before.
+    Keep k = {};
+    keepWant(k, 7);
+    for (int i = 0; i < 4; ++i) {
+        assert(keepDue(k, 10000u + static_cast<uint64_t>(i) * kKeepAgainMs));
+        keepSent(k, 10000u + static_cast<uint64_t>(i) * kKeepAgainMs);
+        assert(!keepAnswer(k, 5));
+    }
+    keepSent(k, 20000u);
+    assert(!keepAnswer(k, 0) && keepDone(k) && k.have == 7 && k.refused == 0u);
+}
+
 // Finding 8: one lost message and the charge limit was gone for good.
 void testChargeLimitHolds() {
     Sim s;
@@ -400,6 +440,7 @@ void testSleep() {
 int main() {
     testWarmWithoutFastCharging();
     testLimitsCountOnlyWhenConfirmed();
+    testRefused();
     testChargeLimitHolds();
     testInputDuringSession();
     testPlugChange();

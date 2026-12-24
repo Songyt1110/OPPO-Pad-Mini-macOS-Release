@@ -503,7 +503,9 @@ struct Opd2515Battery : BatteryPollFixture {
             if (prop == settingProp(i)) { k = &c; break; }
             if (prop == 0u && (k == nullptr || c.sentAt < k->sentAt)) k = &c;
         }
-        if (k) keepAnswer(*k, res);
+        if (k && keepAnswer(*k, res))
+            sm8845_usbcon_printf("[bat] charger setting %u = %d: REFUSED (%d) %u times, asking every %u s\r\n", settingProp(static_cast<unsigned>(k - guard.k)), k->sent, res,
+                                 k->refused, kKeepRefusedMs / 1000u);
         return k != nullptr;
     }
 

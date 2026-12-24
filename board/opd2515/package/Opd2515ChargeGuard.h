@@ -20,9 +20,12 @@ struct Keep {
     bool     used;     // false: nobody has asked for anything, the firmware's own value stays
     bool     known;    // have is confirmed
     uint8_t  tries;
+    uint8_t  refused;  // so often in a row has the firmware answered with an error
     uint64_t sentAt;   // 0 = not yet
 };
-constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u;
+// Refused five times it is not a moment's trouble: asked for every five minutes only, and at once after a new value, plug or channel. Not given
+// up altogether, it may be what keeps a warm battery from being charged.
+constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u, kKeepRefusedMs = 300000u;
 constexpr uint8_t  kKeepTries = 5u;
 
 static inline uint64_t stamp(uint64_t now) { return now != 0u ? now : 1u; }   // 0 means never
@@ -30,17 +33,18 @@ static inline void keepWant(Keep &k, int32_t v) {
     if (k.used && k.want == v) return;
     k.want = v;
     k.used = true;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
     k.sentAt = 0u;
 }
 static inline void keepAgain(Keep &k) {   // the confirmation is worth nothing any more
     k.known = false;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
     k.sentAt = 0u;
 }
+static inline bool keepRefused(const Keep &k) { return k.refused >= kKeepTries; }
 static inline bool keepDone(const Keep &k) { return !k.used || (k.known && k.have == k.want); }
 static inline bool keepDue(const Keep &k, uint64_t now) {
-    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
+    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (keepRefused(k) ? kKeepRefusedMs : k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
 }
 static inline void keepSent(Keep &k, uint64_t now) {
     k.sent = k.want;
@@ -48,11 +52,17 @@ static inline void keepSent(Keep &k, uint64_t now) {
     k.sentAt = stamp(now);
     if (k.tries < 255u) k.tries++;
 }
-static inline void keepAnswer(Keep &k, int32_t res) {
-    if (k.sentAt == 0u || k.known || res != 0) return;
+// True: refused so often that it is only asked for now and then from here on.
+static inline bool keepAnswer(Keep &k, int32_t res) {
+    if (k.sentAt == 0u || k.known) return false;
+    if (res != 0) {
+        if (k.refused < 255u) k.refused++;
+        return k.refused == kKeepTries;
+    }
     k.have = k.sent;
     k.known = true;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
+    return false;
 }
 
 // ---- What was agreed with the charger that is plugged in ----
