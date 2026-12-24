@@ -223,8 +223,36 @@ void guardPing(void) {
     if (gGuardArmed == 1u) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
     else if (gGuardArmed == 2u) wdtWr(kWdtRst, 1u);
 }
+// ---- The same watchdog while the tablet is awake ----
+// Patch 0076 arms it with the kernel's first instructions, a thread feeds it from here on: a tablet that stands still, at its start or later, restarts
+// after a minute instead of waiting for somebody to hold the power key. Boot argument opd-dog=0, `slp dog 0`: off.
+constexpr uint32_t kDogMs = 60000u, kDogFeedMs = 10000u;
+volatile uint32_t gDog = 1u;       // 2 = nobody feeds it (test: the tablet restarts within a minute)
+volatile int32_t gDogRc = 1;
+IOSimpleLock *gDogLock;            // the sequences "off, time, on" of both
+void dogArmLocked(void) {
+    (void)smcCall(kVwdtControl, 2, 0, nullptr, nullptr);
+    int32_t rc = gDog == 0u ? 0 : smcCall(kVwdtSetTime, kDogMs, kDogMs, nullptr, nullptr);
+    if (rc == 0 && gDog != 0u) rc = smcCall(kVwdtControl, 3, 0, nullptr, nullptr);
+    if (rc == 0 && gDog != 0u) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
+    gDogRc = rc;
+}
+void dogSet(uint32_t mode) {
+    IOSimpleLockLock(gDogLock);
+    gDog = mode;
+    if (gGuardArmed != 1u) dogArmLocked();
+    IOSimpleLockUnlock(gDogLock);
+}
+void dogThread(void *, wait_result_t) {
+    for (;;) {
+        if (gDog == 1u && (gHang == 0u || gSleeping == 0u)) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
+        IOSleep(kDogFeedMs);
+    }
+}
 void guardArm(void) {
+    IOSimpleLockLock(gDogLock);
     gGuardArmed = 0u;
+    if (gGuard != 1u && gDog != 0u) (void)smcCall(kVwdtControl, 2, 0, nullptr, nullptr);   // no thread runs in the sleep, nobody would feed it
     if (gGuard == 1u) {
         (void)smcCall(kVwdtControl, 2, 0, nullptr, nullptr);   // off; refused when it is off already
         int32_t rc = smcCall(kVwdtSetTime, kGuardMs, kGuardMs, nullptr, nullptr);
@@ -242,11 +270,14 @@ void guardArm(void) {
         wdtWr(kWdtEn, 1u);
     }
     guardPing();
+    IOSimpleLockUnlock(gDogLock);
 }
 void guardOff(void) {
-    if (gGuardArmed == 1u) gGuardRc = smcCall(kVwdtControl, 2, 0, nullptr, nullptr);
-    else if (gGuardArmed == 2u) wdtWr(kWdtEn, 0u);
+    IOSimpleLockLock(gDogLock);
+    if (gGuardArmed == 2u) wdtWr(kWdtEn, 0u);
+    if (gDog != 0u || gGuardArmed == 1u) dogArmLocked();   // back to the longer time, or off
     gGuardArmed = 0u;
+    IOSimpleLockUnlock(gDogLock);
 }
 
 // ---- What the AOP counted (rpmh-stats, read only) ----
@@ -965,7 +996,10 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         sm8845_usbcon_printf("\r\n[slp] hypervisor watchdog: rc=%d ctl=0x%llx since-ping=%llu ms\r\n", rc, r1, r2);
         if (gWdtVa) sm8845_usbcon_printf("[slp] soc watchdog: en=0x%x sts=0x%x bark=0x%x bite=0x%x\r\n", rd32(gWdtVa, kWdtEn), rd32(gWdtVa, kWdtSts),
                                          rd32(gWdtVa, kWdtBark), rd32(gWdtVa, kWdtBite));
-        sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc);
+        sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d, while awake: dog=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc, gDog, gDogRc);
+    } else if (strcmp(what, "dog") == 0) {   // slp dog [0|1|2]: the watchdog while awake off | on | on and not fed, a test: the tablet restarts within a minute
+        if (a[0] >= '0' && a[0] <= '2') dogSet(static_cast<uint32_t>(a[0] - '0'));
+        sm8845_usbcon_printf("\r\n[slp] dog=%u rc=%d%s\r\n", gDog, gDogRc, gDog == 2u ? ", nobody feeds it: restart within 60 s" : "");
     } else if (strcmp(what, "btclk") == 0) {
         if (a[0]) gBtClock = a[0] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[slp] bluetooth clock stays in sleep: %u, pins held rc=%d\r\n", gBtClock, gBtRc);
@@ -1155,6 +1189,13 @@ extern "C" void opd2515_sleep_init(void) {
         gStatsVa = mapWindow(kStatsPhys);
         gVxVa = mapWindow(kVxPhys);
         gWdtVa = mapWindow(kWdtPhys, 0);
+        gDogLock = IOSimpleLockAlloc();
+        uint32_t dog = 1u;
+        (void)PE_parse_boot_argn("opd-dog", &dog, sizeof(dog));
+        dogSet(dog != 0u ? 1u : 0u);
+        thread_t feeder = nullptr;
+        if (kernel_thread_start(dogThread, nullptr, &feeder) == KERN_SUCCESS) thread_deallocate(feeder);
+        else dogSet(0u);
         if (IODeviceMemory *mem = IODeviceMemory::withRange(kGicrPhys, kGicrCores * kGicrStride)) {   // both stay for good
             IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapInhibitCache);
             gGicr = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;

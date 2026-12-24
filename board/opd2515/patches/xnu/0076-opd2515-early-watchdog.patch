@@ -1,0 +1,66 @@
+A start that hangs ends in a restart: the hypervisor's watchdog is armed with 60 s by the first instructions of arm_init(). The boot guard of the
+loader counts such a start as failed and falls back to the stable system after two of them. Before, a kernel that stopped before the drivers were
+up left a dark tablet until somebody held the power key for 15 s.
+The drivers feed it from then on (board/opd2515/package/Opd2515Sleep.cpp); boot argument opd-dog=0 switches it off there.
+
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -341,6 +341,49 @@
+ }
+ 
+ /*
++ * OPD2515: a start that hangs ends in a restart. The hypervisor's watchdog (Linux gh_virt_wdt.c) gets 60 s before anything else is done; the
++ * drivers feed it (Opd2515Sleep.cpp, dogThread). The boot firmware also has to be told that a watchdog bite is a restart and no memory dump, or the
++ * tablet stays dark until somebody holds the power key: download mode off and SDI off, the same calls as crashRestartsInsteadOfDump() in
++ * Opd2515Rproc.cpp makes later. No global data and no pointers in here: the image is not relocated yet.
++ */
++__startup_func
++__attribute__((noinline))
++static uint64_t
++opd2515_early_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *r1)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	*r1 = x1;
++	return x0;
++}
++
++__startup_func
++__attribute__((noinline))
++static void
++opd2515_early_watchdog(void)
++{
++	uint64_t mode = 0, r1 = 0;
++
++	if (opd2515_early_smc(0x42000501u, 0x1, 0x01fd9000u, 0, &mode) == 0) {          /* download mode: read, take its bits out, write */
++		(void)opd2515_early_smc(0x42000502u, 0x2, 0x01fd9000u, mode & ~0x31ull, &r1);
++	}
++	(void)opd2515_early_smc(0x42000109u, 0x2, 1, 0, &r1);                           /* qcom_scm_disable_sdi */
++	(void)opd2515_early_smc(0x86000005u, 2, 0, 0, &r1);                             /* watchdog off, */
++	if ((int32_t)opd2515_early_smc(0x86000008u, 60000, 60000, 0, &r1) == 0) {       /* 60 s, */
++		(void)opd2515_early_smc(0x86000005u, 3, 0, 0, &r1);                     /* on, */
++		(void)opd2515_early_smc(0x86000007u, 0, 0, 0, &r1);                     /* from now */
++	}
++}
++
++/*
+  *		Routine:		arm_init
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+@@ -362,6 +405,8 @@
+ 	set_tcr(TCR_EL1_KVA_ENTRY);
+ 	flush_core_tlb();
+ #endif /* T0SZ_USER != T0SZ_BOOT */
++
++	opd2515_early_watchdog();
+ 
+ 	arm_slide_rebase_and_sign_image();
+ 
