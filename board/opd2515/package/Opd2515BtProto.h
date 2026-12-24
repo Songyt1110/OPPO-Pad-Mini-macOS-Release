@@ -773,6 +773,9 @@ typedef struct {
     OpdBtChipErrStat chip_errs[OPD_BT_ERR_SLOTS];
     uint32_t         chip_err_count;
     uint32_t         chip_err_overflow;
+    uint32_t         le_refused;      /* legacy LE commands refused in a row, see opd_bt_le_refused_note() */
+    uint32_t         le_resets;       /* controller resets because of that, lately */
+    uint32_t         le_reset_ms;
 
     /* BLE Continuity Multi-Adv translator (0xFD48..0xFD4E -> Legacy LE Adv) */
     OpdBtMultiAdvSlot madv[OPD_BT_MULTI_ADV_MAX];
@@ -1138,6 +1141,36 @@ static inline void opd_bt_record_chip_err(OpdBtEngine *e, uint16_t op, uint8_t s
     } else {
         e->chip_err_overflow++;
     }
+}
+
+/* ---- A controller that refuses every legacy LE command ----
+ * Bluetooth Core, Vol 4 Part E 3.1.1: after one extended advertising / scanning command a controller refuses all legacy ones with
+ * 0x0C (Command Disallowed) until it is reset. macOS uses the legacy ones here. About one start in 16 the WCN7750 is in that state from
+ * the beginning (seen 2026-12-24: 0x2007, 0x200b, 0x2006, 0x2008, 0x200a, 0x200d all 0x0C; which command causes it is not known).
+ * bluetoothd then repeats LE Create Connection for a paired device without any pause: 500 commands/s, half a CPU core, and no LE
+ * device can connect. A reset of the controller ends it.
+ * Sure sign: 0x2007 (Read Advertising Channel TX Power) has no other reason for 0x0C. Else: many refused 0x200d without one that is taken
+ * (a single refusal is normal while another connection attempt is still running). */
+#define OPD_BT_LE_REFUSED_LIMIT     64u
+#define OPD_BT_LE_RESETS_MAX        3u
+#define OPD_BT_LE_RESETS_FORGET_MS  600000u
+
+static inline void opd_bt_le_refused_note(OpdBtEngine *e, uint16_t op, uint8_t st) {
+    if (op != 0x2007u && op != 0x200du) return;
+    if (st != 0x0cu)          e->le_refused = 0u;
+    else if (op == 0x2007u)   e->le_refused = OPD_BT_LE_REFUSED_LIMIT;
+    else if (e->le_refused < OPD_BT_LE_REFUSED_LIMIT) e->le_refused++;
+}
+
+/* True: reset the controller now. Not more than three times in ten minutes, in case a reset does not help. */
+static inline bool opd_bt_le_refused_take(OpdBtEngine *e, uint32_t now_ms) {
+    if (e->le_refused < OPD_BT_LE_REFUSED_LIMIT) return false;
+    e->le_refused = 0u;
+    if (e->le_resets != 0u && (uint32_t)(now_ms - e->le_reset_ms) >= OPD_BT_LE_RESETS_FORGET_MS) e->le_resets = 0u;
+    if (e->le_resets >= OPD_BT_LE_RESETS_MAX) return false;
+    e->le_resets++;
+    e->le_reset_ms = now_ms;
+    return true;
 }
 
 /* ---- Broadcom Multi-Adv (0xFD48..0xFD4E) -> Standard Legacy LE Adv queue helpers ---- */
@@ -1673,6 +1706,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             if (op == 0x200eu) {
                 e->le_conn_creating = false;
             }
+            if (op == 0x2007u) opd_bt_le_refused_note(e, op, st);
             if (op == 0x2003u && st == 0u && n >= 15u && e->le_feat_clear != 0u) {
                 if (e->le_feat_clear & 1u) p[8] &= (uint8_t)~0x01u; /* clear LE 2M PHY (bit 8) */
                 if (e->le_feat_clear & 2u) p[7] &= (uint8_t)~0x20u; /* clear LE DLE (bit 5) */
@@ -1711,6 +1745,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             if ((op == 0x200du || op == 0x2043u) && st != 0x00u) {
                 e->le_conn_creating = false;
             }
+            if (op == 0x200du) opd_bt_le_refused_note(e, op, st);
             if (op == 0x043du && e->sco_enh_pending) {
                 e->sco_enh_pending = false;
                 p[5] = 0x28u;

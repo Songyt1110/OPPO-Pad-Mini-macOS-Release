@@ -1753,6 +1753,10 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bt_hw_recover("tx-fuse", false);
             continue;
         }
+        if (gCtrlUp && gHwReady && !gStopReq && opd_bt_le_refused_take(&gEngine, bt_now_ms())) {
+            bt_hw_recover("legacy LE commands refused", true);
+            continue;
+        }
         if (gStopReq && gCtrlUp) {
             gStopReq = false;
             lck_mtx_lock(gBtLock);
@@ -1986,9 +1990,10 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x rxRestarts=%u wakeRecover=%u\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x rxRestarts=%u wakeRecover=%u leRefused=%u(resets=%u)\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRxRestarts, gWakeRecover);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRxRestarts, gWakeRecover,
+            gEngine.le_refused, gEngine.le_resets);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,

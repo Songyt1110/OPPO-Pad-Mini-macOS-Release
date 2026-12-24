@@ -849,6 +849,37 @@ void test_rampatch_container_retry() {
     }
 }
 
+// A controller that refuses all legacy LE commands (Bluetooth Core, Vol 4 Part E 3.1.1) is reset, but not without end.
+void test_legacy_le_refused_reset() {
+    OpdBtEngine e; opd_bt_engine_init(&e);
+    EmitLog host;
+    auto status = [&](uint16_t op, uint8_t st, uint32_t now) {
+        uint8_t cs[7] = { 0x04, 0x0f, 0x04, st, 0x01, (uint8_t)op, (uint8_t)(op >> 8) };
+        opd_bt_process_chip_pkt(&e, cs, sizeof(cs), now, EmitLog::emit, &host);
+    };
+    auto txpower = [&](uint8_t st, uint32_t now) {
+        uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x07, 0x20, st, 0x00 };
+        opd_bt_process_chip_pkt(&e, cc, sizeof(cc), now, EmitLog::emit, &host);
+    };
+    // A healthy start, and single refusals while another attempt runs: nothing.
+    txpower(0x00, 100u);
+    assert(!opd_bt_le_refused_take(&e, 100u));
+    for (uint32_t i = 0; i < 500u; ++i) { status(0x200d, 0x0c, 200u + i); status(0x200d, 0x00, 200u + i); assert(!opd_bt_le_refused_take(&e, 200u + i)); }
+    // The refused TX power read at the start is enough, once.
+    txpower(0x0c, 1000u);
+    assert(opd_bt_le_refused_take(&e, 1000u) && !opd_bt_le_refused_take(&e, 1001u));
+    // So is a storm of refused connection attempts; other commands neither count nor stop it.
+    for (uint32_t i = 0; i < OPD_BT_LE_REFUSED_LIMIT; ++i) {
+        assert(!opd_bt_le_refused_take(&e, 2000u + i));
+        status(0x200d, 0x0c, 2000u + i); status(0x0406, 0x00, 2000u + i);
+    }
+    assert(opd_bt_le_refused_take(&e, 3000u));
+    // Three resets, then only again ten minutes after the last one.
+    txpower(0x0c, 4000u); assert(opd_bt_le_refused_take(&e, 4000u));
+    txpower(0x0c, 5000u); assert(!opd_bt_le_refused_take(&e, 5000u));
+    txpower(0x0c, 4000u + OPD_BT_LE_RESETS_FORGET_MS); assert(opd_bt_le_refused_take(&e, 4000u + OPD_BT_LE_RESETS_FORGET_MS));
+}
+
 } // namespace
 
 int main() {
@@ -864,6 +895,7 @@ int main() {
     test_sco_hfp_telemetry();
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
+    test_legacy_le_refused_reset();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }

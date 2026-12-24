@@ -355,6 +355,12 @@ void traceAppendLine(const char *fmt, ...) {
     line[total++] = '\n';
     line[total] = '\0';
 
+    // The trace holds about half a minute. What tells why charging changed is also kept in the console log.
+    if (strncmp(fmt, "session start", 13) == 0 || strncmp(fmt, "teardown", 8) == 0 || strncmp(fmt, "CABLE", 5) == 0 ||
+        strncmp(fmt, "THERM", 5) == 0) {
+        sm8845_usbcon_printf("[chg] %s", line);
+    }
+
     if (gFc.logLock) IOSimpleLockLock(gFc.logLock);
     if (gFc.traceLen + total >= kTraceCap) {
         const size_t drop = (kTraceCap / 2u);
@@ -1795,6 +1801,7 @@ void buildDiagBuf() {
                gFc.masterCpOn ? 1u : 0u, gFc.masterAdc.vbusMv, gFc.masterAdc.ibusMa,
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
+    diagAppend(&pos, "cable: limit=%u00mA off=%u forgiven=%u\n", gFc.link.cap, gFc.link.off ? 1u : 0u, gFc.link.forgiven ? 1u : 0u);
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {
