@@ -1697,6 +1697,29 @@ extern "C" void opd2515_dp_set_screen_off(int off) {
     }
 }
 
+// Nothing of it uses the display's clocks any more. Without a lock: also asked by the last core before a sleep.
+extern "C" bool opd2515_dp_is_idle(void) {
+    if (!gDp.inited) return true;
+    return __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) == 0u && !gDp.linkClkOn && !gDp.pixelClkOn;
+}
+
+// Before the display loses its power: with the screen off the stream is gone or on its way, but the side channel (AUX) of a connected screen
+// stays up. It is ended here as if the screen had been unplugged; "screen on" finds it again. Returns whether everything rests.
+extern "C" bool opd2515_dp_rest(void) {
+    if (!gDp.inited || !gDp.lock || opd2515_dp_is_idle()) return true;
+    if (__atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) == 0u) return false;
+    IOLockLock(gDp.lock);
+    if (!opd2515_dp_is_idle()) {
+        stopDpuAndWaitLocked("sleep");
+        s2TeardownLocked("sleep");
+        s1TeardownLocked("sleep");
+        setStage("sleep");
+    }
+    IOLockUnlock(gDp.lock);
+    return opd2515_dp_is_idle();
+}
+
 extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));

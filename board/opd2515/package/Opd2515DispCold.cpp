@@ -23,7 +23,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int opd2515_dispcold_cmd(const char *arg);
-int opd2515_dispcold_save(void);                  // 0 = stored; the panel is asleep and its lanes rest
+int opd2515_dispcold_save(void);                  // 0 = stored; the panel is asleep and its lanes rest. -4 = refused and half off
 int opd2515_dispcold_restore(void);               // 1 = rebuilt, 0 = nothing was lost, negative = failed
 int opd2515_dispcold_line(char *out, size_t cap);
 }
@@ -446,10 +446,10 @@ extern "C" int opd2515_dispcold_save(void) {
             gOff = 1u;
             if (!allOff()) {   // put back at once, no rail loss this time
                 const char *why = gFailed;
-                (void)rebuild(5u);
+                const bool back = rebuild(5u);
                 gFailed = why;
-                gOff = gPending = 0u;
-                rc = -4;
+                if (back) gOff = gPending = 0u;
+                rc = back ? -3 : -4;   // -4: still pending, opd2515_dispcold_restore() tries again
             }
         }
     }
