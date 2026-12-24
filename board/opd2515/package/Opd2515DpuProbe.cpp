@@ -889,6 +889,8 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf, bool quiet = false) {
     if (ok && measureIntf) {
         volatile uint8_t *mdss = gDir.mdss;
         IOMemoryMap *tmpMdss = nullptr;
+        const MdssUse use;
+        if (!use.ok) return ok;
         if (!mdss) tmpMdss = mapMmio(kMdssPhys, kMdssSize, &mdss);
         uint32_t df = 0, tcfg = 0;
         if (mdss) {
@@ -1691,7 +1693,9 @@ void opd2515_dpu_direct_undo(void) {
     if (!gDir.live) return;
     gDir.live = false;
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
-    if (gDir.mdss) pipesToPanel(true);
+    // Also called just before every restart, whatever the reason: a store to a display without power would keep it from happening.
+    const MdssUse use;
+    if (gDir.mdss && use.ok) pipesToPanel(true);
     if (gDir.smmu && gDir.cbOff) restoreBank();
 }
 
@@ -1833,8 +1837,8 @@ int opd2515_dpu_power_save(void) {
         IOSleep(10);
     }
     if (gDsiLock) IOLockLock(gDsiLock);
-    int rc = -3;
-    if (gPanelAsleep && gUlpsActive && gDir.live) {
+    int rc = __atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE) != 0u ? -4 : -3;   // still off: the last rebuild failed
+    if (rc == -3 && gPanelAsleep && gUlpsActive && gDir.live) {
         const uint32_t hold = __atomic_exchange_n(&gFlipHold, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gMdssGone, 1u, __ATOMIC_SEQ_CST);
         for (uint32_t ms = 0u; ms < 100u && __atomic_load_n(&gMdssUsers, __ATOMIC_SEQ_CST) != 0u; ++ms) IOSleep(1);   // a flip under way ends
@@ -1875,9 +1879,9 @@ static uint32_t bankBack(void) {
     return n;
 }
 
-// For the moment before the cores go off, one core and interrupts masked: bit 0 = the panel sleeps, bit 1 = the display is stored and off.
+// For the moment before the cores go off, one core and interrupts masked: bit 0 = the panel sleeps, its lanes rest and nothing is sent, bit 1 = the display is stored and off.
 uint32_t opd2515_dpu_rest_state(void) {
-    const bool rests = gPanelAsleep && !opd2515_dpout_is_hw_on() && opd2515_dp_is_idle();
+    const bool rests = gPanelAsleep && __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u && !opd2515_dpout_is_hw_on() && opd2515_dp_is_idle();
     return (rests ? 1u : 0u) | (__atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE) != 0u ? 2u : 0u);
 }
 

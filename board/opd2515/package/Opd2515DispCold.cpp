@@ -437,7 +437,7 @@ extern "C" int opd2515_dispcold_save(void) {
     IOLockLock(gLock);
     int rc = -2;
     // Everything the rebuild starts must run now, or the stored words are not a working setting.
-    if ((rd(kCc + 0x9000u) & 1u) == 0u && (rd(kDsiCtrl) & 5u) == 5u && !gPending) {
+    if (!gPending && (rd(kCc + 0x9000u) & 1u) == 0u && (rd(kDsiCtrl) & 5u) == 5u) {
         snapNow(bCount);
         gFailed = "";
         rc = 0;

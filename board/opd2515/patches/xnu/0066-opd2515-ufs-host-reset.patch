@@ -3,17 +3,18 @@ A storage controller that no longer answers is reset, its link started again and
 diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 --- a/bsd/dev/sm8845_ufs.c	2026-12-24 02:12:00.680942060 +0100
 +++ b/bsd/dev/sm8845_ufs.c	2026-12-24 02:12:00.688942060 +0100
-@@ -50,6 +50,9 @@
+@@ -50,6 +50,10 @@
  int sm8845_ufs_esp_rw_active(void);
  int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua);
  int sm8845_ufs_esp_sync(void);
 +int sm8845_ufs_reset_now(void);
 +void sm8845_ufs_link_lost(void);
++int sm8845_ufs_gone(void);
 +int sm8845_ufs_write_booster(int on);
  
  #define UFSHC_PHYS          0x01d84000UL
  #define UFSHC_SIZE          0x3000UL
-@@ -189,6 +192,16 @@
+@@ -189,6 +193,16 @@
  static bool g_coh_probe;            /* the proof is running: no cache maintenance */
  static bool g_coh_probe_cmd;        /* memory holds another command than the caches */
  uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
@@ -30,7 +31,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  extern void opd2515_psci_idle_note_io(void);    /* osfmk/arm64/cpu.c: no deep core idle while a request is on its way */
  
  static inline uint32_t
-@@ -538,8 +551,8 @@
+@@ -538,8 +552,8 @@
  	if (idle_us != 0u && (idle_us < 1000u || idle_us > 1000000u)) {
  		return -2;
  	}
@@ -41,7 +42,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  	while (value > 0x3ffu) {
  		value /= 10u;
-@@ -663,11 +676,22 @@
+@@ -663,11 +677,22 @@
  	uint8_t check[32];
  	OpdUfsPolicy pol;
  
@@ -69,7 +70,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	}
  	if (c->own != 0u) {
  		slot = c->own - 1u;
-@@ -740,6 +764,21 @@
+@@ -740,6 +765,21 @@
  	{
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
@@ -91,7 +92,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  		if (c->own != 0u) {
  			g_q.done_mask &= ~(1u << slot);
  		}
-@@ -825,15 +864,20 @@
+@@ -825,15 +865,20 @@
  	}
  
  	if (!done) {
@@ -115,7 +116,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  			ufs_forget(slot);
  		}
  		if (c->own == 0u) ufs_release_slot(slot, true);
-@@ -927,6 +971,364 @@
+@@ -927,6 +972,371 @@
  	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
  }
  
@@ -477,10 +478,17 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
 +	g_link_lost = true;
 +}
 +
++/* The storage was given up (old data, or a reset that failed): nothing but a restart brings it back. */
++int
++sm8845_ufs_gone(void)
++{
++	return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) != 0u && g_dead ? 1 : 0;
++}
++
  static bool
  setup_own_list(uint32_t hw_nutrs)
  {
-@@ -993,6 +1395,20 @@
+@@ -993,6 +1403,20 @@
  		wr32(utrd + 24u, opd_ufs_utrd_dw6());
  		wr32(utrd + 28u, opd_ufs_utrd_dw7(0u));
  	}
@@ -501,7 +509,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	dsb_sy();
  	opd_ufs_q_init(&g_q, g_qd);
  
-@@ -1569,6 +1985,7 @@
+@@ -1569,6 +1993,7 @@
  		    pwr, p_ok, txg, t_ok, rxg, r_ok);
  	}
  
@@ -509,7 +517,7 @@ diff -urN a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
  	if (!setup_own_list((cap & 0x1fu) + 1u)) {
  		ufs_log("ownlist setup failed, stopping\n");
  		lck_mtx_unlock(&ufs_mtx);
-@@ -1797,6 +2214,9 @@
+@@ -1797,6 +2222,9 @@
  {
  	const uint8_t *in = (const uint8_t *)src;
  	uint32_t done = 0u;

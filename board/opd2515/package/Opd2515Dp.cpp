@@ -424,7 +424,9 @@ bool dpEdidDelayMs(void *ctx, uint32_t ms) {
     IOLockUnlock(gDp.lock);
     IOSleep(ms);
     IOLockLock(gDp.lock);
-    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
+    // Meanwhile the screen may have gone off and opd2515_dp_rest() ended everything, before the display loses its power.
+    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) == 0u &&
+                       __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u;
     if (!hpdOk) {
         DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
         if (c) c->hpdAborts++;
@@ -1416,6 +1418,7 @@ void reconcileLocked(const char *why) {
     // Step 1: Ensure S1 (AUX + DPCD + EDID)
     if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u || !gDp.edid.valid) {
         if (!s1RunProbeLocked(rev, combo, why)) return;
+        if (__atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u) return;   // it let go of the lock meanwhile; the change is queued
     }
     if (mode == 1) {
         stopDpuAndWaitLocked("mode=1");
@@ -1707,17 +1710,17 @@ extern "C" bool opd2515_dp_is_idle(void) {
 // Before the display loses its power: with the screen off the stream is gone or on its way, but the side channel (AUX) of a connected screen
 // stays up. It is ended here as if the screen had been unplugged; "screen on" finds it again. Returns whether everything rests.
 extern "C" bool opd2515_dp_rest(void) {
-    if (!gDp.inited || !gDp.lock || opd2515_dp_is_idle()) return true;
-    if (__atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) == 0u) return false;
-    IOLockLock(gDp.lock);
-    if (!opd2515_dp_is_idle()) {
+    if (!gDp.inited || !gDp.lock) return true;
+    IOLockLock(gDp.lock);   // always: the worker may be in the middle of finding a screen, before anything counts as active
+    if (!opd2515_dp_is_idle() && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u) {
         stopDpuAndWaitLocked("sleep");
         s2TeardownLocked("sleep");
         s1TeardownLocked("sleep");
         setStage("sleep");
     }
+    const bool idle = opd2515_dp_is_idle();
     IOLockUnlock(gDp.lock);
-    return opd2515_dp_is_idle();
+    return idle;
 }
 
 extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {
