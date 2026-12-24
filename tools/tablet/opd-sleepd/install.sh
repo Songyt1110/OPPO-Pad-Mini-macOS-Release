@@ -9,7 +9,7 @@ install)
     sysctl -n kern.opd2515.screen_wait > /dev/null 2>&1 || { echo "this kernel cannot do it"; exit 1; }
     src=$2; shift 2; launchctl bootout system/$L 2> /dev/null
     mkdir -p /usr/local/libexec && install -m 755 -o root -g wheel "$src" $B || exit 1
-    args="<string>/bin/sh</string><string>-c</string><string>/usr/sbin/sysctl -w kern.opd2515.sleep_depth=3; exec $B $*</string>"
+    args="<string>/bin/sh</string><string>-c</string><string>grep -q '^sleep.depth ' '/Library/Application Support/org.unixnu.OPDTune/settings' || /usr/sbin/sysctl -w kern.opd2515.sleep_depth=3; exec $B $*</string>"
     cat > $P <<X
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

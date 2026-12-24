@@ -5,7 +5,7 @@
 // itself. This daemon waits inside the kernel (kern.opd2515.screen_wait, no polling) for the screen to change, looks who holds a power
 // assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem.
 //
-// It passes macOS's Low Power Mode on to the kernel, which then keeps the processor at the clocks Android holds under a lasting load.
+// The control centre's settings (../opd-tuned/opd-settings.h) win over the options: sleep.auto, sleep.after, sleep.adapter.
 //
 // It also turns the screen off when nobody touched the tablet for as long as System Settings > Lock Screen says ("Turn display off when
 // inactive", pmset displaysleep; 0 = never), after 8 s at a fifth of the brightness. A program that keeps the display on (a film) is respected.
@@ -14,6 +14,8 @@
 //     -g  grace after the screen went off or after a wake with the screen still off (10)     -r  look again this often while something is busy (30)
 //     -a  also on external power (without it only on battery)                                -n  only say what would happen
 // Build on the tablet: clang -O2 -Wall -o opd-sleepd opd-sleepd.c -framework IOKit -framework CoreFoundation
+#include "../opd-tuned/opd-settings.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
@@ -86,23 +88,6 @@ static double displayLimit(void) {
     if (v) CFNumberGetValue(v, kCFNumberIntType, &minutes);
     CFRelease(all);
     return minutes > 0 ? minutes * 60.0 : 0;
-}
-
-// macOS's Low Power Mode ("LowPowerMode" of the power source in use) limits the processor clocks. The kernel only hears of changes.
-static void tellLowPower(void) {
-    static int told = -1;
-    int on = 0;
-    CFDictionaryRef all = IOPMCopyActivePMPreferences();
-    if (!all) return;
-    CFDictionaryRef one = CFDictionaryGetValue(all, onBattery() ? CFSTR(kIOPMBatteryPowerKey) : CFSTR(kIOPMACPowerKey));
-    CFNumberRef v = one ? CFDictionaryGetValue(one, CFSTR("LowPowerMode")) : NULL;
-    if (v) CFNumberGetValue(v, kCFNumberIntType, &on);
-    CFRelease(all);
-    on = on == 1;   // 2 = High Power Mode
-    if (on == told) return;
-    if (on || told > 0) say("low power mode", on ? "on" : "off");
-    told = on;
-    console(on ? "s6 pm low 1" : "s6 pm low 0");
 }
 
 // The first process that needs the system (display = 0) or the display (1) awake, as text; 0 = nobody. powerd's own assertion for the
@@ -201,7 +186,6 @@ int main(int argc, char **argv) {
     say("started", dry ? "dry run" : "");
     double since = upSeconds();
     for (;;) {
-        tellLowPower();   // at least once a minute while the screen is on
         if (!(state & 1u)) {
             const uint32_t was = state;
             if (lit(&state, since, dry) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
@@ -209,13 +193,19 @@ int main(int argc, char **argv) {
             continue;
         }
         const uint32_t dark = state;
-        uint32_t wait = grace;
+        // the control centre's settings, read whenever the screen goes dark
+        char text[4096];
+        opdSettingsRead(text, sizeof(text));
+        const int may = (int)opdSetting(text, "sleep.auto", 0, 1, 1), plugged = (int)opdSetting(text, "sleep.adapter", 0, 1, ac);
+        const uint32_t after = (uint32_t)opdSetting(text, "sleep.after", 3, 3600, grace);
+        uint32_t wait = after;
         while (state == dark) {
             if (screenWait(dark, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }
             if (state != dark) { since = upSeconds(); break; }
             char who[224];
             wait = again;
-            if (!ac && !onBattery()) { say("stays awake", "external power"); continue; }
+            if (!may) { say("stays awake", "automatic sleep is off"); continue; }
+            if (!plugged && !onBattery()) { say("stays awake", "external power"); continue; }
             if (busy(0, who, sizeof(who))) { say("stays awake", who); continue; }
             if (dry) { say("would sleep", ""); continue; }
             freeAudio();
@@ -224,7 +214,7 @@ int main(int argc, char **argv) {
             if (rc != kIOReturnSuccess) { snprintf(who, sizeof(who), "0x%x", rc); say("refused", who); continue; }
             sleep(5);   // the call returns before the system is down; the clock of this wait stands still while it sleeps
             say("awake again", "");
-            wait = grace;
+            wait = after;
         }
     }
 }
