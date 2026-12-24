@@ -400,6 +400,8 @@ struct FastChgState {
     volatile uint32_t sessionActive = 0u; // 1 while in SuperVOOC or PPS CP session
     volatile uint32_t busUser = kBusFree;
     DirectOver over = {};
+    uint8_t plugCapWas = opd2515_plug::kCapFull;
+    uint8_t adapterHot = 0u;
     uint8_t masterId = kScId8547D;
     uint8_t slaveId  = kScId8547D;
     bool masterCpOn = false;
@@ -919,6 +921,19 @@ uint8_t curveNow(uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, uint32_t i
     return level;
 }
 
+// The USB socket's temperature: the most current it allows (100 mA), 0 = not through the pumps and not above 5 V.
+__attribute__((noinline))
+uint8_t plugCap(bool *fine = nullptr) {
+    Opd2515PlugState p = {};
+    opd2515_battery_get_plug(&p);
+    if (fine) *fine = p.fine != 0u;
+    if (p.cap != gFc.plugCapWas) {
+        traceAppendLine("USB PLUG %u->%u00mA (%d/%d C/10, read %u)", gFc.plugCapWas, p.cap, p.deciC[0], p.deciC[1], p.ok);
+        gFc.plugCapWas = p.cap;
+    }
+    return p.cap;
+}
+
 __attribute__((noinline))
 void runSvoocSession(uint8_t initLevel) {
     __atomic_store_n(&gFc.activeMode, kFcModeSvooc, __ATOMIC_RELEASE);
@@ -991,6 +1006,7 @@ void runSvoocSession(uint8_t initLevel) {
         if (arm == 0u) { exitReason = "user-off"; break; }
         uint8_t effTarget = (arm < sessionCap) ? static_cast<uint8_t>(arm) : sessionCap;
         if (thermalCap < effTarget) effTarget = thermalCap;
+        if (gFc.plugCapWas < effTarget) effTarget = gFc.plugCapWas;
         effTarget = svoocKeepLimit(returns, effTarget);
         if (effTarget != lastEffTarget) {
             traceAppendLine("TARGET %u->%u (arm=%u curve=%u therm=%u)",
@@ -1156,6 +1172,7 @@ void runSvoocSession(uint8_t initLevel) {
             if (!batteryFit(t, "while charging")) { exitReason = "battery-unknown"; break; }
             if (gFc.masterCpOn && !t.watch.plug) { exitReason = "unplugged"; break; }
             if (buckStaysOn()) { exitReason = "buck-stays-on"; break; }
+            if (plugCap() == 0u) { exitReason = "usb-plug-hot"; break; }
             int32_t effTemp = 0;
             const bool tOk = batTemp(t, &effTemp);
             if (gFc.masterCpOn) traceBatTemp(t);
@@ -1686,6 +1703,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
     uint32_t wayMa = kPpsHardMaxMa;          // what cable and plugs allow, UFCS only
     uint8_t deaf = 0u;
     gFc.over = {};
+    gFc.adapterHot = 0u;
 
     while (true) {
         IOSleep(200);
@@ -1730,6 +1748,9 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
         if (!t.watch.plug) { exitReason = "unplugged"; break; }
         if (!batteryFit(t, "while charging")) { exitReason = "battery-unknown"; break; }
         if (buckStaysOn()) { exitReason = "buck-stays-on"; break; }
+        bool plugFine = false;
+        const uint32_t plugMa = plugCap(&plugFine) * 100u;
+        if (plugMa == 0u) { exitReason = "usb-plug-hot"; break; }
         int32_t effTemp = 0;
         const bool tOk = batTemp(t, &effTemp);
         traceBatTemp(t);
@@ -1750,12 +1771,18 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
             // Every round, as the stock driver: is the adapter still there, and how much is lost on the way?
             if (ufcsSource(*ufcs)) {
                 deaf = 0u;
-                if (ufcs->way.add(ufcs->src.mv, gFc.masterAdc.vbusMv, totIb)) {
-                    const uint32_t lim = ufcs->way.limitMa();
-                    if (lim != wayMa && (lim < kPpsHardMaxMa || wayMa < kPpsHardMaxMa)) traceAppendLine("UFCS way %u mOhm (first %u): %u mA", ufcs->way.mohm, ufcs->way.first, lim);
-                    wayMa = lim;
+                (void)ufcs->way.add(ufcs->src.mv, gFc.masterAdc.vbusMv, totIb);
+                const uint32_t lim = ufcs->way.limitMa(plugFine);
+                if (lim != wayMa && (lim < kPpsHardMaxMa || wayMa < kPpsHardMaxMa)) {
+                    traceAppendLine("UFCS way %u mOhm (first %u), plug %s: %u mA", ufcs->way.mohm, ufcs->way.first, plugFine ? "fine" : "unknown or warm", lim);
                 }
+                wayMa = lim;
                 if (wayMa == 0u) { exitReason = "ufcs-way"; break; }
+                if (opd2515_plug::adapterHot(gFc.adapterHot, ufcs->src.plugC, t.ibatMa)) {
+                    traceAppendLine("UFCS adapter's plug %dC", ufcs->src.plugC);
+                    exitReason = "adapter-plug-hot";
+                    break;
+                }
             } else if ((ufcs->errors & opd2515_ufcs::kFlagHardReset) != 0u || ++deaf >= 3u) {
                 exitReason = "ufcs-lost";
                 break;
@@ -1802,6 +1829,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
         if (static_cast<uint32_t>(thermalCap) * 100u < curTgt) curTgt = static_cast<uint32_t>(thermalCap) * 100u;
         if (pdoMaxMa < curTgt) curTgt = pdoMaxMa;
         if (wayMa < curTgt) curTgt = wayMa;
+        if (plugMa < curTgt) curTgt = plugMa;
         if (curTgt < kPpsMinTargetMa) { exitReason = "target-handoff"; break; }
         if (curTgt != lastLoggedTgt) {
             traceAppendLine("PPS TARGET %u->%umA (arm=%u curve=%u therm=%u)",
@@ -1860,6 +1888,7 @@ bool runUfcsSession(uint8_t initLevel) {
     using namespace opd2515_ufcs;
     __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
+    gFc.adapterHot = 0u;
     BbI2cBus mb;
     PdSelection sel = {};
     UfcsLink l{mb};
@@ -1885,10 +1914,13 @@ bool runUfcsSession(uint8_t initLevel) {
     l.quiet = true;
     gFc.ppsFailStreak = 0u;
     runPpsSession(initLevel, sel, mb, &l);
-    const bool bad = l.way.mohm != 0u && l.way.limitMa() == 0u;
+    bool plugFine = false;
+    (void)plugCap(&plugFine);
+    const bool bad = (l.way.mohm != 0u && l.way.limitMa(plugFine) == 0u) || gFc.adapterHot >= opd2515_plug::kLooks;
     const bool ok = gFc.ppsFailStreak == 0u && !bad;
     gFc.ppsFailStreak = 0u;
     if (bad) __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);          // no SuperVOOC through this cable either
+    if (gFc.adapterHot >= opd2515_plug::kLooks) gFc.ufcsFails = kUfcsMaxFails;
     if (mb.active) {                                                       // too warm or nearly full at this moment
         directEnd(mb, &l, "ufcs-not-started");
         gFc.ufcsNotBeforeMs = nowMs() + 30000ULL;
@@ -1950,7 +1982,7 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
         }
         return;
     }
-    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, armedLevel, limPaused);
+    const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, plugCap() != 0u ? armedLevel : 0u, limPaused);
     if (!plan.enableCharging) {
         if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u) {
             (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
@@ -2051,7 +2083,7 @@ void svoocWorker() {
             // Until the first quick round is in the values may be older than a session allows.
             const bool fit = opd2515_watch::judge(t.watch) == opd2515_watch::kFine && opd2515_watch::restOver(gFc.sampleRest, nowMs());
             const bool limPaused = (opd2515_battery_charging_paused() != 0u);
-            const bool gateOk = thermalGateAllows(gFc.gate, tOk, effTemp);
+            const bool gateOk = thermalGateAllows(gFc.gate, tOk, effTemp) && plugCap() != 0u;
             SvoocCurveState curveTry;
             const bool curveOk = fit && gateOk && (svoocCurveSelect(curveTry, t.socPct, effTemp, vbat, gChargeFast != 0u) > 0u);
             const bool svoocOk = __atomic_load_n(&gFc.usbBad, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u &&
@@ -2285,6 +2317,9 @@ void diagAppendBuck(uint32_t *pos) {
     char line[128] = {};
     (void)opd2515_battery_guard_line(line, sizeof(line));
     diagAppend(pos, "buck: %s\n", line);   // a question mark: not confirmed yet
+    Opd2515PlugState p = {};
+    opd2515_battery_get_plug(&p);
+    diagAppend(pos, "usb plug: %d/%d C/10 read=%u fine=%u cap=%u off=%u\n", p.deciC[0], p.deciC[1], p.ok, p.fine, p.cap, p.off);
 }
 
 __attribute__((noinline))

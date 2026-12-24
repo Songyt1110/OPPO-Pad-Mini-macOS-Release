@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "Opd2515PlugTemp.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +60,7 @@ void opd2515_battery_set_icl(int32_t ua);      // agreed with a PD charger, -1 =
 int  opd2515_battery_before_sleep(void);       // a last look and everything confirmed; 1 = there is a charger
 void opd2515_battery_after_sleep(void);
 int  opd2515_battery_guard_line(char *out, uint32_t size);
+void opd2515_battery_get_plug(Opd2515PlugState *out);   // the USB socket's temperature: Opd2515PlugTemp.h
 int  opd2515_fastchg_sleep(int on);            // 1: ends a session and waits for its end (0 = ended), none begins until 0
 void opd2515_thermal_battery_off(int32_t batCentiC);   // the tablet goes off: the battery is too hot
 

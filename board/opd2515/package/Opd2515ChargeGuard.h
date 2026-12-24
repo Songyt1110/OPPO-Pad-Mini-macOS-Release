@@ -90,6 +90,7 @@ struct Look {
     bool     screenOn;
     bool     session;      // direct charging: the pumps go past the charger, whose input is off
     bool     userOff;      // running from the battery on request
+    bool     plugOff;      // the plug stays hot at 5 V too
     bool     atLimit;      // the charge limit
     bool     sleeping;     // about to sleep: what is not known now stays unknown for minutes
     bool     newTemp, newCurr;   // read since the last look
@@ -175,7 +176,7 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     const bool stop = g.noTemp || l.atLimit;
     if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
-    const bool inputOff = l.session || l.userOff || (g.noTemp && !runOn);
+    const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
     if (inputOff || l.iclUa >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : l.iclUa);
     return ev;
 }
