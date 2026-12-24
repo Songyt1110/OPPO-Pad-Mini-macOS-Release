@@ -93,9 +93,9 @@ static inline PlugNews plugNews(const PlugSeen &seen, const PlugSeen &now) {
 
 // ---- The charger after somebody else has had it ----
 // A session leaves three things behind when nobody ends it because its kernel has died: the firmware believes that pumps charge the battery
-// (property 34), a PD charger stays at the voltage that was agreed last, and the input is off. So in this order: the pumps are over; 5 V (a
-// charger without PD refuses that, no matter); a look at VBUS; and the input last. That one in any case: an empty tablet must not stay
-// without it.
+// (property 34), a PD charger stays at the voltage that was agreed last, and the input is off. So in this order: the pumps are over; 5 V, if
+// VBUS is higher (a computer or a plain charger is not asked, as in the stock driver); a look at VBUS; and the input last. That one in any
+// case: an empty tablet must not stay without it.
 constexpr int32_t  kGiveLowMv = 6000;
 constexpr uint32_t kGiveWaitMs = 2000u;
 // And what the last kernel knew of the USB socket's temperature is gone: little current until it has been read, but not for ever.
@@ -104,6 +104,7 @@ constexpr uint32_t kBlindMs = 5000u;
 struct GiveBack {
     bool     due;          // the input waits for it, and the charging thread as well
     bool     blind;        // nobody has read the socket yet
+    bool     asked;        // 5 V
     uint64_t toldAt, blindAt;   // 0 = not yet
 };
 enum GiveStep : uint8_t { kGiveNone = 0, kGiveSay, kGiveWait, kGiveNow };
@@ -278,7 +279,7 @@ static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, u
     return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
 }
 
-// The first two messages of a give-back.
+// By hand (below) without a look at VBUS: both.
 template <class Send> static inline void sayPumpsOver(Send send) {
     send(opd2515_fastchg::kPropCpWorkStart, 0);
     send(opd2515_fastchg::kPropFixedPdMv, 5000);
@@ -295,14 +296,24 @@ template <class Send> static inline void inputByHand(bool leaveOff, Send send) {
 template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, Send send) {
     GiveBack &b = g.back;
     if (!b.due) return kGiveNone;
+    // A charger that was away is at 5 V by itself. Asked again at every return, one that answers by going away would never charge the tablet.
+    if (!l.plug && b.toldAt != 0u) b.due = false;
     if (!l.plug || l.session) { b.toldAt = 0u; return kGiveNone; }   // a session ends in the same order by itself
+    const bool low = l.vbusMv > 0 && l.vbusMv < kGiveLowMv;
     if (b.toldAt == 0u) {
         b.toldAt = stamp(l.now);
-        sayPumpsOver(send);
+        b.asked = !low;
+        send(opd2515_fastchg::kPropCpWorkStart, 0);
+        if (b.asked) send(opd2515_fastchg::kPropFixedPdMv, 5000);
         return kGiveSay;
     }
-    const bool low = l.vbusAt > b.toldAt && l.vbusMv > 0 && l.vbusMv < kGiveLowMv;
-    if (!low && !l.sleeping && l.now - b.toldAt < kGiveWaitMs) return kGiveWait;   // nobody looks again during a sleep
+    if (!(low && l.vbusAt > b.toldAt) && !l.sleeping && l.now - b.toldAt < kGiveWaitMs) {   // nobody looks again during a sleep
+        if (!b.asked && !low && l.vbusMv > 0) {   // the first look was from before the plug
+            b.asked = true;
+            send(opd2515_fastchg::kPropFixedPdMv, 5000);
+        }
+        return kGiveWait;
+    }
     b.due = false;
     return kGiveNow;
 }
