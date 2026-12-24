@@ -60,6 +60,39 @@ extern volatile int32_t armcpu_sleep_last_cpu_off_rc;
 void opd2515_buttons_show_plug(void);
 void opd2515_battery_look_for_plug(void);
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+// Is the memory of patch 0071 really ours? Fills it with numbers, or looks whether they are still there. Never while the kernel owns it.
+static void memTry(bool check) {
+    uint32_t outside = 0u;
+    (void)PE_parse_boot_argn("memory-outside", &outside, sizeof(outside));
+    if (outside >= 2u) return;
+    static constexpr struct { uint32_t base, size; } kRuns[] = {{0x8aa00000u, 0x0eb00000u}, {0xf3800000u, 0x09000000u}};
+    constexpr uint32_t kStep = 0x100000u;
+    uint32_t mib = 0u, bad = 0u, first = 0u;
+    for (const auto &run : kRuns) {
+        sm8845_usbcon_printf("[slp] memtry %s 0x%08x +0x%x\r\n", check ? "check" : "fill", run.base, run.size);
+        for (uint32_t at = 0u; at < run.size; at += kStep, ++mib) {
+            IODeviceMemory *mem = IODeviceMemory::withRange(run.base + at, kStep);
+            IOMemoryMap *map = mem ? mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapWriteCombineCache) : nullptr;
+            if (map) {
+                volatile uint64_t *va = reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress());
+                for (uint32_t i = 0u; i < kStep / 8u; ++i) {
+                    const uint64_t v = (static_cast<uint64_t>(run.base + at + i * 8u) * 0x9e3779b97f4a7c15ULL) ^ 0x5a5a5a5aULL;
+                    if (!check) {
+                        va[i] = v;
+                    } else if (va[i] != v) {
+                        if (bad++ == 0u) first = run.base + at + i * 8u;
+                    }
+                }
+                __asm__ volatile("dsb sy");
+                map->release();
+            }
+            if (mem) mem->release();
+            if ((mib & 7u) == 7u) IOSleep(1);
+        }
+    }
+    sm8845_usbcon_printf("[slp] memtry %s: %u MiB, wrong words %u, first at 0x%08x\r\n", check ? "check" : "fill", mib, bad, first);
+}
+
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 int  opd2515_qmp_send(const char *msg);
 int  opd2515_qmp_send_asleep(const char *msg, uint32_t us);
@@ -896,6 +929,8 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
             map->release();
         }
         if (mem) mem->release();
+    } else if (strcmp(what, "memtry") == 0) {   // slp memtry fill|check: memory that memory-outside=2 would adopt; only without that argument
+        memTry(strcmp(a, "check") == 0);
     } else if (strcmp(what, "raw") == 0) {   // slp raw <offset>: 64 words of the sleep statistics window
         const uint32_t from = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 0x3f0u;
         for (uint32_t off = from; gStatsVa && off < from + 0x100u && off < kWindow; off += 16u)

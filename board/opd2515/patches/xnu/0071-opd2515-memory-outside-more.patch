@@ -1,0 +1,23 @@
+memory-outside=2 also adopts the runs of /chosen opd-memory-outside-more: memory the firmware sets aside for parts that this tablet does
+not have (a modem) or that macOS never starts (two guest systems of the hypervisor). Android uses both as ordinary memory.
+
+--- a/osfmk/arm64/arm_vm_init.c	2026-12-24 12:00:00.000000000 +0100
++++ b/osfmk/arm64/arm_vm_init.c	2026-12-24 12:00:00.000000000 +0100
+@@ -682,6 +682,17 @@
+ 		}
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+ 	}
++	/*
++	 * memory-outside=2: also the board's own list of runs. The loader does not call them free, because its firmware sets them aside for
++	 * something this device does not have or start (see the board's device tree).
++	 */
++	if (wanted >= 2 && SecureDTGetProperty(chosen, "opd-memory-outside-more", (void const **)&pairs, &pairs_size) == kSuccess) {
++		for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++			if (end > base && base >= gDramBase && end <= gPhysBase) {
++				arm_vm_outside_add(base, end, NULL, 0, 0);
++			}
++		}
++	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
