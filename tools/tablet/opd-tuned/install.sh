@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # install.sh install <path of the built opd-tuned> | remove | status      run on the tablet as root
 # opd-tuned passes macOS's energy mode to the driver and keeps the hardware settings of the control centre. "remove": the driver's defaults after a restart.
 L=org.unixnu.opd-tuned; P=/Library/LaunchDaemons/$L.plist; B=/usr/local/libexec/opd-tuned; D="/Library/Application Support/org.unixnu.OPDTune"

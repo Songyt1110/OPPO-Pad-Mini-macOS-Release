@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # opd-exit.sh   makes shutdown and restart ~5 s shorter
 # When the system goes down launchd asks every program to end (SIGTERM) and ends those that do not with SIGKILL after several seconds.
 # Driver extensions, the helpers for USB stick file systems and hybridsearchd never react here, so every shutdown waits for that, and

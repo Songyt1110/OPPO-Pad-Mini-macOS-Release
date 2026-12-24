@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # as root on the tablet: install.sh [remove]
 cd "$(dirname "$0")" || exit 1; P=/Library/LaunchDaemons/org.unixnu.opd-exit.plist
 if [ "$1" = remove ]; then launchctl bootout system/org.unixnu.opd-exit 2>/dev/null; rm -f "$P" /usr/local/libexec/opd-exit.sh; echo removed; exit 0; fi

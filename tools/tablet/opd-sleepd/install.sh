@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # install.sh install <path of the built opd-sleepd> [opd-sleepd options] | remove | status      run on the tablet as root
 # Puts automatic sleep in place of org.unixnu.desktop-awake (caffeinate, which keeps the tablet awake for good). "remove" brings that back.
 L=org.unixnu.opd-sleepd; P=/Library/LaunchDaemons/$L.plist; B=/usr/local/libexec/opd-sleepd; OLD=org.unixnu.desktop-awake

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Touch gestures, on-screen keyboard and pen are login agents. launchd holds those back until loginwindow has reopened the last
 # session's windows (about 15 s after the desktop is there); a named start is not held back.
 n=0

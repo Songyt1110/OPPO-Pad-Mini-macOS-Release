@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # as root on the tablet: install.sh [remove]
 cd "$(dirname "$0")" || exit 1; P=/Library/LaunchAgents/org.unixnu.opd-chime.plist; U=$(stat -f %u /dev/console)
 [ "$U" = 0 ] && U=$(id -u "$(defaults read /Library/Preferences/com.apple.loginwindow lastUserName 2>/dev/null)" 2>/dev/null)
