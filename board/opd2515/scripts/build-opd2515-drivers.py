@@ -2214,6 +2214,16 @@ config_case = """        case 31: // aks_get_configuration
                 kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
             break;
 """
+# Opd2515KeyStoreCalls.cpp sees every call first; one that is switched off comes back as it was.
+aks_dispatch = '        else switch (selector) {\n'
+aks_prototype = 'extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);\n'
+require(keyevents_text.count(aks_dispatch) == 1 and keyevents_text.count(aks_prototype) == 1
+        and '        default: break;\n        }\n        native_aks_call(selector, (int32_t)rc);\n' in keyevents_text,
+        'AppleKeyStoreState dispatch changed: recheck opd2515_aks_route')
+keyevents_text = keyevents_text.replace(
+    aks_dispatch, '        else switch (opd2515_aks_route(selector, args, &rc)) {\n').replace(
+    aks_prototype, aks_prototype
+    + 'extern "C" uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, IOReturn *rc);\n')
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + state_labels)
@@ -2223,6 +2233,9 @@ keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
+
+keystore_calls_src = KITS / 'Opd2515KeyStoreCalls.cpp'
+compile_cpp(keystore_calls_src, BOARD_OUT / 'Opd2515KeyStoreCalls.o')
 
 # 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
@@ -3209,6 +3222,7 @@ objects = [
     gop_late,
     OUT / 'KeyStoreProbe.o',
     keyevents_late,
+    BOARD_OUT / 'Opd2515KeyStoreCalls.o',
     aes_late,
     AES_OUT / 'aes-bindings.o',
     AES_OUT / 'aes-addresses.o',
@@ -3329,6 +3343,10 @@ sources = [
     keyevents_src,
     KITS / 'Opd2515KeyStoreState.h',
     KITS / 'Opd2515KeyStoreConfig.h',
+    KITS / 'Opd2515KeyStoreCodec.h',
+    KITS / 'Opd2515KeyStoreSwitch.h',
+    KITS / 'Opd2515KeyStoreToken.h',
+    keystore_calls_src,
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     ram_block_src,
