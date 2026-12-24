@@ -56,6 +56,7 @@ constexpr uint32_t kRingSlots       = 16u;
 constexpr uint32_t kMaxMsg          = OPD2515_GLINK_MAX_MSG;
 constexpr uint32_t kReqTimeoutMs    = 1500u;
 constexpr uint32_t kRefreshMs       = 5000u;
+constexpr uint32_t kRestRefreshMs   = 20000u;   // on battery, as a Mac does it: a charger tells of itself, and every round wakes powerd and its listeners
 constexpr uint32_t kFastRefreshMs   = 500u;     // while fast charging: the adapter is told the voltage, the stock driver reads it as often
 constexpr uint32_t kKeptRefreshMs   = 200u;     // VBUS is away, the plug still in: back within 3 s or unplugged
 constexpr uint32_t kFastFullEvery   = 10u;
@@ -149,6 +150,7 @@ constexpr uint32_t kPollPlug = (1u << kIdxStatus) | (1u << 4) | (1u << kIdxOnlin
 
 // Notifications of the charger side after which the stock driver looks at the plug at once (handle_notification in oplus_hal_adsp.c):
 // USB status, OTG off, CID, Type-C state, plug-in interrupt, charger type known.
+constexpr char kPackSerial[] = "OPD2515BATTERY0001";
 constexpr uint32_t kPlugWoke = 0x100u;   // not a notification: the charge pump ended a sleep
 static inline bool isPlugNews(uint32_t code) {
     return code == 0x32u || code == 0x51u || code == 0x53u || code == 0x55u || code == 0x57u || code == 0x58u;
@@ -290,7 +292,8 @@ class Opd2515Battery : public IOPMPowerSource {
         if (kept) return kKeptRefreshMs;
         if (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE)) return kFastRefreshMs;
         if (uptimeMs() < plugWatchUntil) return kKeptRefreshMs;
-        return __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 2000u : kRefreshMs;
+        if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
+        return wasOnline ? kRefreshMs : kRestRefreshMs;
     }
 
     static void onSuspTimeout(OSObject *owner, IOTimerEventSource *) {
@@ -779,7 +782,8 @@ class Opd2515Battery : public IOPMPowerSource {
         if (fresh) {
             AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
             AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
-            if (p && b && p->init() && b->init() && p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
+            // Without a serial number powerd starts its battery record anew at every round, with seven errors in the log each time.
+            if (p && b && p->init() && b->init() && p->setProperty("Serial", kPackSerial) && b->setProperty("Serial", kPackSerial) && p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
                 b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
                 pack = p;
                 bank = b;

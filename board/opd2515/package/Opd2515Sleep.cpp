@@ -556,6 +556,7 @@ void goDown(void) {
     gParkRc = gGpuPark && gDepth >= 3u ? opd2515_gpu_park(1, 600u) : 1;
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
     gPlugRc[0] = opd2515_plug_wake_set(1);
+    (void)opd2515_cover_set(1);
     if (gLateCall) {
         uint64_t when = 0;
         clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
@@ -570,6 +571,7 @@ void comeUp(const char *how) {
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
     gPlugRc[1] = opd2515_plug_wake_set(0);
+    (void)opd2515_cover_set(0);
     if (gLongestOurs != 0u) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, 0u); }
     gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
