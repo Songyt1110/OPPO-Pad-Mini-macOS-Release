@@ -409,6 +409,25 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(svoocCurveSelect(cs, 40u, 1800, 4000u) == 40u);
     assert(svoocCurveBandLeft(cs, 2100) && !svoocCurveBandLeft(cs, 1550) && svoocCurveBandLeft(cs, 1499));
 
+    // "Fast": by the cell voltage alone, no time limits, on up to 97 %; never more at a voltage than the stock curve of that temperature allows
+    {
+        SvoocCurveState stock = {}, fast = {};
+        assert(svoocCurveSelect(stock, 60u, 2500, 4100u) == 30u && svoocCurveSelect(fast, 60u, 2500, 4100u, true) == 61u);
+        assert(svoocCurveSelect(fast, 60u, 2500, 4200u, true) == 56u && svoocCurveSelect(fast, 60u, 2500, 4300u, true) == 45u);
+        assert(svoocCurveSelect(stock, 94u, 2500, 4400u) == 0u && svoocCurveSelect(fast, 94u, 2500, 4520u, true) == 29u);
+        assert(svoocCurveSelect(fast, 98u, 2500, 4400u, true) == 0u && svoocCurveSelect(fast, 50u, 4501, 4000u, true) == 0u);
+        assert(svoocCurveSelect(fast, 50u, 499, 4000u, true) == 0u && svoocCurveSelect(fast, 50u, 2500, 4551u, true) == 0u);
+        for (int32_t t = 500; t <= 4500; t += 100)
+            for (uint32_t mv = 3300u; mv <= 4560u; mv += 5u) {
+                const uint8_t f = svoocCurveSelect(fast, 50u, t, mv, true), s0 = svoocCurveSelect(stock, 10u, t, mv);
+                assert(f == s0);   // what the stock driver gives an empty battery at this voltage
+            }
+        assert(svoocCurveSelect(fast, 40u, 2500, 4000u, true) == 61u);
+        for (uint32_t i = 0; i < 1000u; ++i) assert(svoocCurveStep(fast, 4100u, 6000u, 500u, true) == 61u);
+        assert(checkFastChgSafety(true, 2u, 3000, 4400u, 94u, 0u, false, true, true) == kSafeOk);
+        assert(checkFastChgSafety(true, 2u, 4501, 4400u, 94u, 0u, false, true, true) == kSafeRejectTemp);
+        assert(checkFastChgSafety(true, 2u, 3000, 4561u, 94u, 0u, false, true, true) == kSafeRejectVbat);
+    }
     // Above 75 / 85 % the heat limit rises again only up to 3.0 / 2.0 A
     uint8_t hold = 61u;
     assert(svoocHoldThermalCap(hold, 35u, 60u) == 35u && svoocHoldThermalCap(hold, 61u, 60u) == 61u);

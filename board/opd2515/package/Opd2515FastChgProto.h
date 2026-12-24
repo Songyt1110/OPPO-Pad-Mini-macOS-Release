@@ -915,6 +915,13 @@ constexpr int32_t  kSvoocMaxIbatMa           = 13600; // the stock driver's limi
 constexpr int32_t  kSvoocMinIbatMa           = -3000; // too much, or empties while it should charge
 constexpr uint8_t  kSvoocOddCurrTicks        = 14u;   // of 500 ms
 constexpr uint32_t kSafeMaxSocPct            = 90u;
+// Two ways to charge, the user's choice (kern.opd2515.charge_mode). 0: the stock driver's rules. 1, "fast": the current is chosen by the cell
+// voltage alone, not by the state of charge at which the plug went in, a row has no time limit, a warm case takes nothing away until the
+// battery itself has 43 C, and it goes on above 90 %. At no voltage and no temperature is more asked for than by the stock curves, and the
+// limits for the battery (45 C, cell voltage, current) are the same in both.
+constexpr uint32_t kFastMaxSocPct            = 97u;
+constexpr int32_t  kFastCaseFromCentiC       = 4300;
+static inline uint32_t chargeMaxSoc(bool fast) { return fast ? kFastMaxSocPct : kSafeMaxSocPct; }
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 
 // When a fast session ends badly the adapter takes VBUS away for a moment and begins anew. The stock driver (state_keep.c and
@@ -1164,14 +1171,14 @@ static inline uint8_t svoocTempBand(int32_t batCentiC) {
 static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return kSvoocRows[st.row].ibusLevel; }
 
 // Highest level (100 mA) that a session may begin with, 0 = no fast charging now.
-static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv) {
+static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, bool fast = false) {
     st = {};
-    if (socPct > kSafeMaxSocPct || batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
+    if (socPct > chargeMaxSoc(fast) || batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
     st.band = svoocTempBand(batCentiC);
     const SvoocCurveBand &b = kSvoocCurves[st.band];
     if (vbatMv > b.fullMv) return 0u;
     const uint8_t s = (socPct <= 20u) ? 0u : (socPct <= 35u) ? 1u : (socPct <= 55u) ? 2u : (socPct <= 75u) ? 3u : (socPct <= 85u) ? 4u : 5u;
-    st.row = static_cast<uint8_t>(b.first + b.start[s]);
+    st.row = static_cast<uint8_t>(b.first + (fast ? 0u : b.start[s]));
     while (st.row < b.last && vbatMv > kSvoocRows[st.row].vbatMv) st.row++;
     return svoocCurveLevel(st);
 }
@@ -1186,7 +1193,7 @@ static inline bool svoocCurveBandLeft(const SvoocCurveState &st, int32_t batCent
 }
 
 // Level for now (100 mA), 0 = full. vbatMv is the gauge's.
-static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint32_t ibusMa, uint32_t dtMs) {
+static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint32_t ibusMa, uint32_t dtMs, bool fast = false) {
     const SvoocCurveBand &b = kSvoocCurves[st.band];
     st.restMs += dtMs;
     if (st.restMs < kSvoocCurveTickMs) return svoocCurveLevel(st);
@@ -1201,7 +1208,7 @@ static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint3
     const SvoocCurveRow &r = kSvoocRows[st.row];
     if (st.ticks < 0xffffu) st.ticks++;
     const bool volt = vbatMv > r.vbatMv && ibusMa < static_cast<uint32_t>(r.ibusLevel) * 100u + kSvoocCurveOverMa;
-    if (volt || (r.ticks != 0u && st.ticks >= r.ticks)) {
+    if (volt || (!fast && r.ticks != 0u && st.ticks >= r.ticks)) {
         if (++st.streak > 3u) {
             st.streak = 0u;
             st.ticks = 0u;
@@ -1256,12 +1263,12 @@ static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool s
 static inline SafetyReject checkFastChgSafety(bool usbOnline, uint32_t chgType,
                                               int32_t batCentiC, uint32_t vbatMv,
                                               uint32_t socPct, uint32_t cpFaultMask,
-                                              bool limitPaused, bool requiresDpdmSwitch) {
+                                              bool limitPaused, bool requiresDpdmSwitch, bool fast = false) {
     if (!usbOnline) return kSafeRejectUnplugged;
     if (requiresDpdmSwitch && isUsbDataHostType(chgType)) return kSafeRejectUsbHost;
     if (batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return kSafeRejectTemp;
     if (vbatMv < kSafeMinVbatMv || vbatMv > kSafeMaxVbatMv) return kSafeRejectVbat;
-    if (socPct > kSafeMaxSocPct) return kSafeRejectSoc;
+    if (socPct > chargeMaxSoc(fast)) return kSafeRejectSoc;
     if (cpFaultMask != 0u) return kSafeRejectCpFault;
     if (limitPaused) return kSafeRejectLimitPaused;
     return kSafeOk;
