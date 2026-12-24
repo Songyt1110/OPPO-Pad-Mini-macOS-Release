@@ -727,6 +727,8 @@ static volatile uint32_t gLayout         = 0;   // 0=32x48 (row=0..31->X, col=0.
 static volatile uint32_t gSmooth         = 2;   // EMA weight / 8 (0=raw, 2=25% prev + 75% new)
 static volatile uint32_t gCmrMode        = 2;   // common-mode rejection: 0=off, 1=row, 2=row+col trimmed mean (+-8 idle noise)
 static volatile uint32_t gRecalReq       = 0;
+static volatile uint32_t gHdrGood = 0u, gHdrBad = 0u;
+static volatile uint32_t gChipSelfResets = 0u, gChipResetFlags = 0u, gChipResetWhy = 0u;
 static volatile uint32_t gPenTrace       = 0;
 static volatile uint32_t gPenTraceAll    = 0;
 static volatile uint32_t gPenFrameCnt    = 0;
@@ -1423,6 +1425,8 @@ static int opd2515TouchUsbconCmd(const char *line) {
         if (arg[9] == ' ' && (arg[10] == '0' || arg[10] == '1')) gChipSleepOn = arg[10] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[touch] controller sleeps with the panel: on=%u asleep=%u sleeps=%u wakes=%u failed=%u last wake %u ms\r\n", gChipSleepOn, gChipAsleep,
                              gChipSleeps, gChipWakes, gChipWakeFails, gChipWakeMs);
+        sm8845_usbcon_printf("[touch] headers: %u right in a row, %u wrong; restarts by itself: %u (flag seen %u, last reason %u)\r\n", gHdrGood, gHdrBad,
+                             gChipSelfResets, gChipResetFlags, gChipResetWhy);
         return 1;
     }
     if (strcmp(arg, "reset") == 0) {
@@ -1740,6 +1744,38 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
 }
 
 bool goodixChecksumValid(const uint8_t *buf, size_t len);
+
+// The first 14 bytes of a frame end in their own checksum. Only believed after it has been right many times in a row: another firmware may
+// lay the header out differently. A header that is wrong then is a disturbed transfer: read again.
+static bool goodixHeaderOk(const uint8_t *h) {
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < 12u; ++i) sum += h[i];
+    if ((sum & 0xffffu) == le16(h + 12)) {
+        if (gHdrGood < 1000u) gHdrGood = gHdrGood + 1u;
+        return true;
+    }
+    if (gHdrGood < 1000u) { gHdrGood = 0u; return true; }
+    gHdrBad = gHdrBad + 1u;
+    return false;
+}
+
+// The controller restarted (flag in the frame header). The reason lies in its status word: 1 = we asked for it; 4 = an error, 8 = its own
+// watchdog. Then fingers and pen are gone and the reference picture is taken anew, or touches would stick where they were.
+__attribute__((noinline))
+static bool goodixRestarted(GoodixSession &s) {
+    uint8_t st[8] = {};
+    const uint8_t zero = 0u;
+    const uint32_t at = s.touchDataAddr ? s.touchDataAddr : 0x10274u;
+    const bool ok = goodixSpiRead(s, at, st, sizeof(st), s.dummyLen);
+    goodixSpiWrite(s, at, &zero, 1);
+    gChipResetFlags = gChipResetFlags + 1u;
+    if (!ok || st[0] != 0x40u || st[2] != 0x06u) return false;
+    gChipResetWhy = st[3];
+    if (st[3] == 0x01u) return false;
+    gChipSelfResets = gChipSelfResets + 1u;
+    sm8845_usbcon_printf("\r\n[touch] the controller restarted by itself (reason %u), new reference picture\r\n", st[3]);
+    return true;
+}
 
 __attribute__((noinline))
 static void extractPenUplink(const uint8_t *fbuf, size_t readLen) {
@@ -2362,6 +2398,23 @@ void touchBringupThread(void *, wait_result_t) {
             uint64_t retryAbs = 0ULL;
             nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
             clock_delay_until(mach_absolute_time() + retryAbs);
+            continue;
+        }
+
+        if (!goodixHeaderOk(hdrPeek)) {
+            IOSleep(1);
+            continue;
+        }
+        if ((hdrPeek[9] & 0x80u) != 0u && gHdrGood >= 1000u) {
+            const uint8_t none = 0u;
+            const bool again = goodixRestarted(*s);
+            goodixSpiWrite(*s, s->frameDataAddr, &none, 1);
+            if (again) {
+                s->lastFrameSeq = 0xffffu;
+                s->downStreak = 0u;
+                __atomic_store_n(&gRecalReq, 1u, __ATOMIC_RELEASE);
+            }
+            IOSleep(again ? 10 : 2);
             continue;
         }
 
