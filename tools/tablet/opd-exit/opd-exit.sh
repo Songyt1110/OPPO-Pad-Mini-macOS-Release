@@ -17,7 +17,8 @@ for again in 1 2 3; do
     end 'DriverExtensions/.*[.]dext/'
     end '/usr/libexec/hybridsearchd'
     # A stick that can be written is left to its helper: it may still have data for it.
-    mount | grep fskit | grep -qv read-only || end 'com[.]apple[.]fskit[.]'
+    # Without an answer from mount nobody knows, and it is left alone too.
+    if list=$(mount) && [ -n "$list" ] && ! grep fskit <<<"$list" | grep -qv read-only; then end 'com[.]apple[.]fskit[.]'; fi
     sleep 0.2
 done
 echo "$(date '+%F %T') desktop gone after $i x 0.1 s, ended:$ended, left: $(ps axo comm | sed 1d | grep -vE 'defunct|^\(' | awk -F/ '{print $NF}' | grep -vE '^(launchd|bash|ps|sed|grep|awk|tr)$' | tr '\n' ' ')" >> /var/log/opd-exit.log
