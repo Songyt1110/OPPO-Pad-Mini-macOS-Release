@@ -924,7 +924,7 @@ constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 // one and the count begins at zero.
 constexpr uint32_t kSvoocKeepMaxMs    = 3000u;
 constexpr uint32_t kSvoocKeepForgetMs = 360000u;
-constexpr uint32_t kSvoocSettleMs     = 8000u;     // a session is beginning, the gauge has not seen the current yet
+constexpr uint32_t kSvoocSettleMs     = 8000u;     // just plugged in or a session is beginning: charging, though the gauge has not seen the current yet
 constexpr uint8_t  kSvoocKeepOff      = 14u;
 static constexpr uint8_t kSvoocKeepLevel[kSvoocKeepOff] = { 0u, 0u, 70u, 70u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u };   // 100 mA, 0 = no limit
 
@@ -935,7 +935,7 @@ struct SvoocKeep {
     uint64_t backMs;     // the last such return
 };
 
-enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged };
+enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged, kKeepPlugged };
 
 // contact: 1 = plugged in, 0 = not, -1 = not known. fast: a fast session has begun since the plug was put in.
 static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now) {
@@ -945,8 +945,9 @@ static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contac
         k.kept = fast && contact != 0;
         if (k.kept) return kKeepLost;
     } else if (!k.kept) {            // the unplugging has been told already
-        if (online) k.lostMs = 0ULL;
-        return kKeepNone;
+        if (!online) return kKeepNone;
+        k.lostMs = 0ULL;
+        return kKeepPlugged;
     } else if ((now - k.lostMs) <= kSvoocKeepMaxMs && (online || contact != 0)) {
         if (!online) return kKeepNone;
         k.lostMs = 0ULL;

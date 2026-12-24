@@ -553,10 +553,11 @@ static void testSvoocKeep(void) {
     assert(svoocKeepStep(k, true, 1, true, 1000u) == kKeepNone);
     assert(svoocKeepStep(k, false, 0, true, 2000u) == kKeepUnplugged && !k.kept);
     assert(svoocKeepStep(k, false, 0, false, 2200u) == kKeepNone);
-    assert(svoocKeepStep(k, true, 1, false, 9000u) == kKeepNone && k.returns == 0u);
+    assert(svoocKeepStep(k, true, 1, false, 9000u) == kKeepPlugged && k.returns == 0u);
     // Without a fast session it is told at once too, whatever the contact says.
     assert(svoocKeepStep(k, false, 1, false, 10000u) == kKeepUnplugged);
-    assert(svoocKeepStep(k, true, 1, false, 11000u) == kKeepNone);
+    assert(svoocKeepStep(k, true, 1, false, 11000u) == kKeepPlugged);
+    assert(svoocKeepStep(k, true, 1, false, 11200u) == kKeepNone);   // told once
     // The adapter begins anew: kept, counted; the table goes down two returns at a time.
     uint64_t t = 20000u;
     const uint8_t want[14] = { 61u, 61u, 61u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u, 20u };
@@ -572,7 +573,7 @@ static void testSvoocKeep(void) {
     // Pulled while kept, or away for more than 3 s: everything begins again.
     assert(svoocKeepStep(k, false, 1, true, t) == kKeepLost);
     assert(svoocKeepStep(k, false, 0, true, t + 300u) == kKeepUnplugged && !k.kept && k.returns == 0u);
-    assert(svoocKeepStep(k, true, 1, true, t + 5000u) == kKeepNone);
+    assert(svoocKeepStep(k, true, 1, true, t + 5000u) == kKeepPlugged);
     assert(svoocKeepStep(k, false, 1, true, t + 6000u) == kKeepLost);
     assert(svoocKeepStep(k, true, 1, true, t + 9500u) == kKeepUnplugged && k.lostMs == 0u);
     assert(svoocKeepStep(k, true, 1, true, t + 9700u) == kKeepNone);

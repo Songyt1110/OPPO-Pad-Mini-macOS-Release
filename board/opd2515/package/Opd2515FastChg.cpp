@@ -2289,6 +2289,11 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
         __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.maxAnswerUs, 0u, __ATOMIC_RELEASE);
     }
+    // Android shows "charging" with the plug, not only when the gauge has seen the current.
+    if (ev == kKeepPlugged || (ev == kKeepUnplugged && online != 0)) {
+        traceAppendLine("VBUS there: plugged in");
+        __atomic_store_n(&gFc.settleUntilMs, now + kSvoocSettleMs, __ATOMIC_RELEASE);
+    }
     return (gFc.keep.kept ? kOpdFastChgHold : 0u) |
            (online && now < __atomic_load_n(&gFc.settleUntilMs, __ATOMIC_ACQUIRE) ? kOpdFastChgSettle : 0u);
 }
