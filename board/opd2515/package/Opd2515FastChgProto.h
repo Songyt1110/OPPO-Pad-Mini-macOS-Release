@@ -119,6 +119,7 @@ enum FastChgMode : uint8_t {
     kFcModeSvooc   = 1,
     kFcModeFixedPd = 2,
     kFcModePps     = 3,
+    kFcModeUfcs    = 4,
 };
 
 static inline void putLe32(uint8_t *p, uint32_t v) {
@@ -923,6 +924,10 @@ constexpr uint32_t kFastMaxSocPct            = 97u;
 constexpr int32_t  kFastCaseFromCentiC       = 4300;
 static inline uint32_t chargeMaxSoc(bool fast) { return fast ? kFastMaxSocPct : kSafeMaxSocPct; }
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
+// UFCS once SuperVOOC has shown that it does not work with this adapter and cable: the adapter has called the cable bad so often, or
+// has not answered. (The stock system asks for UFCS first; an OPPO adapter then only gives 3 A to a stranger, SuperVOOC gives 6 A.)
+constexpr uint32_t kUfcsAfterBadCable        = 2u;
+constexpr uint32_t kUfcsMaxFails             = 2u;
 
 // When a fast session ends badly the adapter takes VBUS away for a moment and begins anew. The stock driver (state_keep.c and
 // vooc_disconnect_detection.c in OPPO's published source, both switched on in this tablet's device tree) looks at the plug's own contact then:

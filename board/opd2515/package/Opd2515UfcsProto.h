@@ -170,6 +170,56 @@ inline bool parseSourceInfo(const Msg &m, SourceInfo &s) {
     return true;
 }
 
+struct Refusal { uint8_t number = 0u, type = 0u, command = 0u, reason = 0u; };
+
+inline bool parseRefusal(const Msg &m, Refusal &r) {
+    if (m.type != kTypeData || m.command != kRefuse || m.len != 4u) return false;
+    r.number = m.data[0] & 15u;
+    r.type = m.data[1] & 7u;
+    r.command = m.data[2];
+    r.reason = m.data[3];
+    return true;
+}
+
+// The pumps halve the voltage, so the adapter has to follow twice the battery's: about 6.6 to 9.4 V. Of the modes that reach over all
+// of it the one with the most current; nullptr when there is none.
+inline const Mode *pickMode(const Mode *modes, uint32_t n, uint32_t lowMv, uint32_t highMv) {
+    const Mode *best = nullptr;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const Mode &m = modes[i];
+        if (m.minMv <= lowMv && m.maxMv >= highMv && (best == nullptr || m.maxMa > best->maxMa)) best = &m;
+    }
+    return best;
+}
+
+// ---- The way from the adapter to the pump ----
+// What the adapter measures at its end less what the pump measures here, divided by the current: cable and plugs. The current allowed
+// for it is the stock device tree's (ufcs_input_impedance, current_drop_table): it keeps a bad cable cool now that nobody else looks.
+struct ImpedanceStep { uint16_t mohm, ma; };
+constexpr ImpedanceStep kImpedance[] = {{125u, 10000u}, {130u, 8000u}, {190u, 5000u}, {250u, 4000u}, {340u, 3000u}, {380u, 2000u}, {480u, 0u}};
+constexpr uint32_t kImpedanceFreeMa = 6100u, kImpedanceAvg = 10u, kImpedanceFromMa = 1000u;
+
+inline uint32_t impedanceLimitMa(uint32_t mohm) {
+    uint32_t ma = kImpedanceFreeMa;
+    for (const ImpedanceStep &s : kImpedance) {
+        if (mohm >= s.mohm) ma = s.ma;
+    }
+    return ma < kImpedanceFreeMa ? ma : kImpedanceFreeMa;
+}
+
+struct Impedance {
+    uint32_t sum = 0u, n = 0u, mohm = 0u;
+    // True when a new average is there.
+    bool add(uint32_t sourceMv, uint32_t pumpMv, uint32_t ma) {
+        if (ma < kImpedanceFromMa) return false;
+        sum += (sourceMv > pumpMv) ? (sourceMv - pumpMv) * 1000u / ma : 0u;
+        if (++n < kImpedanceAvg) return false;
+        mohm = sum / n;
+        sum = n = 0u;
+        return true;
+    }
+};
+
 }  // namespace opd2515_ufcs
 
 #endif

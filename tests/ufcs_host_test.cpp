@@ -77,10 +77,45 @@ static void testParse() {
     assert(!parse(odd, sizeof(odd), m));
 }
 
+static void testModeAndCable() {
+    // What an OPPO adapter offered on 2026-12-24: 3.3-5 V and 5-11 V, 3 A each.
+    const uint8_t caps[] = {0x40, 0x09, 0x01, 0x10, 0x19, 0x01, 0xf4, 0x01, 0x4a, 0x01, 0x2c, 0x14, 0x29, 0x04, 0x4c, 0x01, 0xf4, 0x01, 0x2c, 0x14};
+    Msg m;
+    Mode md[kMaxModes];
+    assert(parse(caps, sizeof(caps), m));
+    const uint32_t n = parseCaps(m, md, kMaxModes);
+    assert(n == 2 && md[0].minMv == 3300 && md[0].maxMv == 5000 && md[1].minMv == 5000 && md[1].maxMv == 11000 && md[1].maxMa == 3000);
+    const Mode *p = pickMode(md, n, 6600, 9400);
+    assert(p == &md[1]);
+    assert(pickMode(md, 1, 6600, 9400) == nullptr && pickMode(md, 0, 6600, 9400) == nullptr);
+    md[0] = md[1];
+    md[0].maxMa = 2000;
+    assert(pickMode(md, 2, 6600, 9400) == &md[1]);
+
+    // refused: message 5, a data message, REQUEST, out of range
+    const uint8_t no[] = {0x42, 0x09, 0x09, 0x04, 0x05, 0x01, 0x02, 0x04};
+    Refusal r;
+    assert(parse(no, sizeof(no), m) && parseRefusal(m, r));
+    assert(r.number == 5 && r.type == kTypeData && r.command == kRequest && r.reason == 4);
+
+    // the device tree's table
+    assert(impedanceLimitMa(0) == 6100 && impedanceLimitMa(189) == 6100);
+    assert(impedanceLimitMa(190) == 5000 && impedanceLimitMa(249) == 5000 && impedanceLimitMa(250) == 4000);
+    assert(impedanceLimitMa(340) == 3000 && impedanceLimitMa(380) == 2000 && impedanceLimitMa(479) == 2000 && impedanceLimitMa(480) == 0);
+    // 9.00 V there, 8.40 V here, 3 A: 200 mOhm, known after ten rounds; too little current says nothing
+    Impedance im;
+    for (int i = 0; i < 9; ++i) assert(!im.add(9000, 8400, 3000));
+    assert(!im.add(9000, 5000, 999));
+    assert(im.add(9000, 8400, 3000) && im.mohm == 200);
+    for (int i = 0; i < 9; ++i) assert(!im.add(8400, 8420, 2000));
+    assert(im.add(8400, 8420, 2000) && im.mohm == 0);
+}
+
 int main() {
     assert(flagWord(0x40, 0x01, 0x80) == (kFlagHandshakeOk | kFlagHardReset | kFlagConflict));
     testBuild();
     testParse();
+    testModeAndCable();
     printf("ufcs_host_test: ALL PASSED\n");
     return 0;
 }
