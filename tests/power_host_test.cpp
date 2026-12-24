@@ -960,6 +960,24 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+static void testPowerModes() {
+    // Stock: 24 levels, limit at 13. Full speed for 50 ms, then a step every 50..60 ms down to the limit, never below; up again after rest.
+    CpuBounce b = {};
+    uint32_t cap = 23u, ms = 0u;
+    while (cap > 13u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false); ms += 12u; if (ms < 48u) assert(cap == 23u); }
+    assert(cap == 13u && ms >= 500u && ms <= 700u);   // recorded on Android: 0.6 s
+    for (uint32_t i = 0; i < 100u; ++i) assert(cpuBounceStep(b, 23u, 13u, 13u, 12u, false) == 13u);
+    ms = 0u;
+    while (cap < 23u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, 2u, 12u, false); ms += 12u; }
+    assert(cap == 23u && ms >= 500u && ms <= 1000u);
+    for (uint32_t i = 0; i < 100u; ++i) cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false);
+    assert(cap == 13u && cpuBounceStep(b, 23u, 13u, cap, 12u, true) == 23u && b.accMs == 0u);   // a touch lifts it at once
+    assert(cpuBounceStep(b, 10u, 13u, 10u, 12u, false) == 10u);
+    // Free: later than every other profile, but the case still counts and the trips stay below the emergency shutdown
+    const ThermalPolicyParams &f = thermalPolicyParams(kThermalProfileFree), &n = thermalPolicyParams(kThermalProfileBalanced);
+    assert(f.dieSoftDeciC > n.dieSoftDeciC && f.dieHotDeciC <= 960 && f.dieTripDeciC[2] < kThermalShutdownDie && f.shellOffsetDeciC == -60);
+}
+
 int main() {
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
@@ -971,6 +989,7 @@ int main() {
     assert(screenOffCeiling(dk,5,1,true,1u,9000u)==1 && screenOffCeiling(dk,5,4,false,1u,0u)==4);
     testTsensV2();
     testScmiPerf();
+    testPowerModes();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

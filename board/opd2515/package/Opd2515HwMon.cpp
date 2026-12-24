@@ -50,6 +50,10 @@ void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeM
                                        uint32_t *outDdrKbps);
 uint32_t opd2515_thermal_get_profile(void);
 int      opd2515_thermal_set_profile(uint32_t p);
+uint32_t opd2515_power_mode_get(void);
+int      opd2515_power_mode_set(uint32_t mode);
+uint32_t opd2515_fastchg_get_mode(void);
+int      opd2515_fastchg_set_mode(uint32_t mode);
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -153,6 +157,8 @@ static struct sysctl_oid       gOidChargeLimit = {};
 static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
+static struct sysctl_oid       gOidPowerMode = {};
+static struct sysctl_oid       gOidChargeMode = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
@@ -625,6 +631,20 @@ static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_
     return err;
 }
 
+static int sysctlPowerMode(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_power_mode_get());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_power_mode_set(static_cast<uint32_t>(val)) != 0)) return EINVAL;
+    return err;
+}
+
+static int sysctlChargeMode(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_fastchg_get_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL && (val < 0 || opd2515_fastchg_set_mode(static_cast<uint32_t>(val)) != 0)) return EINVAL;
+    return err;
+}
+
 static int sysctlDdrAuto(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_ddr_get_auto() ? 1 : 0;
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1076,6 +1096,8 @@ static void registerSysctls() {
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidPowerMode,   "power_mode",   kRwInt,    sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only)");
+    regChild(&gOidChargeMode,  "charge_mode",  kRwInt,    sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");

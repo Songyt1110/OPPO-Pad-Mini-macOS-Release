@@ -451,6 +451,7 @@ enum ThermalProfile : uint8_t {
     kThermalProfileBalanced = 0u,
     kThermalProfilePerf     = 1u,
     kThermalProfileLegacy   = 2u,
+    kThermalProfileFree     = 3u,   // power mode "free": only the protections are left
 };
 
 struct ThermalPolicyParams {
@@ -500,6 +501,18 @@ inline const ThermalPolicyParams &thermalPolicyParams(uint8_t profile) {
         false, 1050, 1000,
         { 0u, 795u, 646u, 403u },
     };
+    // The die may work up to where the firmware's own limit begins (95 C), the case caps start at 45 C, where the stock system's high
+    // temperature protection takes its first step (43..48 C). Emergency shutdown is the same in every profile.
+    static constexpr ThermalPolicyParams kFree = {
+        900, 930, 960,
+        { 980, 1040, 1080 },
+        940,
+        { 0u, 0u },
+        -60,
+        true, 980, 930,
+        { 0u, 0u, 732u, 403u },
+    };
+    if (profile == kThermalProfileFree)   return kFree;
     if (profile == kThermalProfilePerf)   return kPerf;
     if (profile == kThermalProfileLegacy) return kLegacy;
     return kBalanced;
@@ -687,6 +700,28 @@ inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
     const uint32_t khz = busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
     const uint32_t cap = scmiLevelAtMostKhz(levels, count, khz);
     return cap < ceiling ? cap : ceiling;
+}
+
+// How far the processor may go, the user's choice (kern.opd2515.power_mode).
+enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u };
+constexpr uint32_t kStockHoldKhz[kScmiMaxDomains] = { 2361600u, 2227200u };   // where the stock system holds a lasting load
+constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]  = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
+
+// The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step
+// every 50 ms, not below the limit; rest lets it rise again at the same pace. Time decides, not temperature. The stock scheduler lifts it while
+// an app starts; here a touch or a key within the last 0.4 s does ("lifted").
+struct CpuBounce {
+    uint32_t accMs, sinceMs, down;   // down: steps below the highest level
+};
+inline uint32_t cpuBounceStep(CpuBounce &st, uint32_t maxIdx, uint32_t limitIdx, uint32_t curIdx, uint32_t dtMs, bool lifted) {
+    if (lifted || limitIdx >= maxIdx) { st = {}; return maxIdx; }
+    st.accMs = curIdx >= limitIdx ? (st.accMs + dtMs < 1000u ? st.accMs + dtMs : 1000u) : st.accMs * 80u / 100u;
+    st.sinceMs = st.sinceMs + dtMs < 1000u ? st.sinceMs + dtMs : 1000u;
+    if (st.sinceMs >= 50u) {
+        if (st.accMs >= 50u) { if (st.down < maxIdx - limitIdx) { st.down++; st.sinceMs = 0u; } }
+        else if (st.down != 0u) { st.down--; st.sinceMs = 0u; }
+    }
+    return maxIdx - st.down;
 }
 
 struct CpuGovDomainState {

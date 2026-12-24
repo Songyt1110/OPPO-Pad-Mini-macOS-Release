@@ -524,6 +524,10 @@ static void ufsPreReadDdrBoost(void);
 static volatile uint32_t gIoFloorKhz = 1700000u;   // freq io <kHz>, 0 = off
 static volatile uint32_t gFrameFloorKhz = 1862400u;
 static volatile uint32_t gLowPower;   // s6 pm low <0|1>
+static volatile uint32_t gPowerMode;  // kern.opd2515.power_mode, PowerMode
+static CpuBounce gBounce[kScmiMaxDomains];
+extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0070
+static bool powerSaver(void) { return gLowPower != 0u || gPowerMode == kPowerSaver; }
 extern "C" void opd2515_gpu_wake_on_input(void);
 
 __attribute__((noinline))
@@ -669,6 +673,7 @@ static void dumpDdrStatus() {
 }
 
 static const char *thermalProfileName(uint8_t p) {
+    if (p == kThermalProfileFree)   return "free";
     if (p == kThermalProfilePerf)   return "perf";
     if (p == kThermalProfileLegacy) return "legacy";
     return "bal";
@@ -676,7 +681,7 @@ static const char *thermalProfileName(uint8_t p) {
 
 __attribute__((noinline))
 static void applyThermalProfile(uint8_t p) {
-    if (p > kThermalProfileLegacy) p = kThermalProfileBalanced;
+    if (p > kThermalProfileFree) p = kThermalProfileBalanced;
     const ThermalPolicyParams &pol = thermalPolicyParams(p);
     if (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gMcHotCapKhz[0], pol.mcHotCapKhz[0], __ATOMIC_RELEASE);
@@ -1137,16 +1142,24 @@ static void govTickOnce() {
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const uint64_t spanMs = absDeltaMs(nowAbs, nowAbs - spanAbs);
+        const uint32_t tickMs = spanMs < 200ULL ? static_cast<uint32_t>(spanMs) : 200u;
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
                 if (bidx < effShellCap) effShellCap = bidx;
             }
-            if (gLowPower != 0u) {   // the two clocks Android itself holds under a lasting load: about half the heat for two thirds of the speed
-                const uint32_t lidx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, d == 0u ? 2361600u : 2227200u);
-                if (lidx < effShellCap) effShellCap = lidx;
+            const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
+            uint32_t modeIdx = gScmi.dom[d].numLevels > 0u ? gScmi.dom[d].numLevels - 1u : 0u;
+            if (powerSaver()) {
+                modeIdx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, kSaverCapKhz[d]);
+            } else if (gPowerMode == kPowerStock) {
+                modeIdx = cpuBounceStep(gBounce[d], modeIdx, scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, kStockHoldKhz[d]),
+                                        gGov.dom[d].curIdx, tickMs, !off && inputActive);
             }
+            if (modeIdx < effShellCap) effShellCap = modeIdx;
+            gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
             if (allCoreHot) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
@@ -1156,9 +1169,10 @@ static void govTickOnce() {
             }
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
+            const uint32_t darkMs = darkBusyMs(d, busiest[d], pacedOff, nowAbs);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff,
-                d, darkBusyMs(d, busiest[d], pacedOff, nowAbs));
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx,
+                pacedOff && !(gPowerMode == kPowerFree && !powerSaver() && darkMs >= kDarkBusyMs), d, darkMs);
             const uint32_t prev  = gGov.dom[d].curIdx;
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],
@@ -2298,7 +2312,8 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
     if (outPressure)     *outPressure     = press;
     if (outPassiveDeciC) *outPassiveDeciC = pol.gpuPassiveDeciC;
     if (outCoolDeciC)    *outCoolDeciC    = pol.gpuCoolDeciC;
-    if (outCapTable)     *outCapTable     = pol.gpuShellCapMhz;
+    static constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };
+    if (outCapTable)     *outCapTable     = powerSaver() ? kSaverGpuMhz : pol.gpuShellCapMhz;
 }
 
 extern "C" uint32_t opd2515_thermal_get_profile(void) {
@@ -2313,6 +2328,24 @@ extern "C" int opd2515_thermal_set_profile(uint32_t p) {
     if (p > kThermalProfileLegacy) return -1;
     __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
     applyThermalProfile(static_cast<uint8_t>(p));
+    return 0;
+}
+
+// The mode and macOS's Low Power Mode, which counts as "saver" while it is on.
+static void powerModeApply(void) {
+    opd2515_amp_busy = powerSaver() ? 0u : 1u;
+    const uint8_t want = (gPowerMode == kPowerFree && !powerSaver()) ? kThermalProfileFree : kThermalProfileBalanced;
+    if (__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE) != want) applyThermalProfile(want);
+    static const char *const kNames[3] = { "stock", "saver", "free" };
+    sm8845_usbcon_printf("\r\n[freq] power mode: %s%s\r\n", kNames[gPowerMode], gLowPower != 0u ? ", low power mode of macOS on" : "");
+}
+
+extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
+
+extern "C" int opd2515_power_mode_set(uint32_t mode) {
+    if (mode > kPowerFree) return -1;
+    gPowerMode = mode;
+    powerModeApply();
     return 0;
 }
 
@@ -2416,7 +2449,7 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     }
     if (strcmp(arg, "pm low 1") == 0 || strcmp(arg, "pm low 0") == 0) {   // macOS's Low Power Mode, told by opd-sleepd
         gLowPower = arg[7] == '1' ? 1u : 0u;
-        sm8845_usbcon_printf("\r\n[freq] low power mode: %u\r\n", gLowPower);
+        powerModeApply();
         return 1;
     }
     if (strcmp(arg, "pm chg_resume") == 0) {
