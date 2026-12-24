@@ -1298,4 +1298,50 @@ struct AwdlEngineState {
     }
 };
 
+// Returns 5 GHz 80 MHz center frequency (MHz) for primary 20 MHz channel, or 0 if not in an 80 MHz block.
+inline constexpr uint32_t awdlVht80CenterMhz(uint32_t primaryMhz) {
+    if (primaryMhz >= 5180u && primaryMhz <= 5240u) return 5210u; // ch 36..48
+    if (primaryMhz >= 5260u && primaryMhz <= 5320u) return 5290u; // ch 52..64
+    if (primaryMhz >= 5500u && primaryMhz <= 5560u) return 5530u; // ch 100..112
+    if (primaryMhz >= 5580u && primaryMhz <= 5640u) return 5610u; // ch 116..128
+    if (primaryMhz >= 5660u && primaryMhz <= 5720u) return 5690u; // ch 132..144
+    if (primaryMhz >= 5745u && primaryMhz <= 5805u) return 5775u; // ch 149..161
+    return 0u;
+}
+
+// True when AWDL (vdev 1) and STA (vdev 0) use DIFFERENT primary 20 MHz channels inside the
+// SAME 5 GHz 80 MHz subband (e.g., en0 ch 157 / 5785 MHz vs awdl0 ch 149 / 5745 MHz).
+inline constexpr bool awdlHasOverlapping80MhzBlock(uint32_t awdlFreqMhz,
+                                                   bool staActive,
+                                                   uint32_t staFreqMhz) {
+    if (!staActive || staFreqMhz == 0u || staFreqMhz == awdlFreqMhz) return false;
+    const uint32_t awdlCf80 = awdlVht80CenterMhz(awdlFreqMhz);
+    return awdlCf80 != 0u && awdlCf80 == awdlVht80CenterMhz(staFreqMhz);
+}
+
+// Single-MAC WCN7750 (macPhy=1) overlapping-80MHz MCC bandwidth guard for AWDL vdev 1:
+// Allow VHT80 when STA is disconnected, on the exact same primary channel (SCC), or on a
+// non-overlapping band/80 MHz block (e.g. 2.4 GHz or UNII-1 while AWDL is on ch 149) so
+// AirDrop keeps full VHT80 throughput. Cap vdev 1 to HT20 only when STA and AWDL share the
+// same 5 GHz 80 MHz block on different primary channels (e.g. en0@5785 vs awdl0@5745),
+// which empirically triggers WCN7750 `PCSS watchdog timeout PHY0 IU`.
+inline constexpr bool awdlShouldUseVht80(uint32_t awdlFreqMhz,
+                                         bool staActive,
+                                         uint32_t staFreqMhz) {
+    if (awdlVht80CenterMhz(awdlFreqMhz) == 0u) return false;
+    return !awdlHasOverlapping80MhzBlock(awdlFreqMhz, staActive, staFreqMhz);
+}
+
+// True when an active VHT80 AWDL vdev 1 must be reconciled down to HT20 after STA joins
+// a different primary channel inside the same 80 MHz block.
+inline constexpr bool awdlNeedsBwReconcile(bool awdlEnabled,
+                                           bool awdlVdevUp,
+                                           bool currentVht80,
+                                           uint32_t awdlFreqMhz,
+                                           bool staActive,
+                                           uint32_t staFreqMhz) {
+    return awdlEnabled && awdlVdevUp && currentVht80 &&
+           !awdlShouldUseVht80(awdlFreqMhz, staActive, staFreqMhz);
+}
+
 } // namespace opd2515_awdl

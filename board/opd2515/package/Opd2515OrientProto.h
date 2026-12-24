@@ -960,4 +960,35 @@ static inline int32_t mapDeviceOrientMilli(int32_t valMilli, bool oneBased, uint
     return q;
 }
 
+// Auto-mode (`orientSource == 0`) arbitration between on-change ADSP `device_orient`
+// and streaming `accel` debounce filter:
+//   - Always skips if `accelOrient` is invalid or already matches `pubOrient`.
+//   - orientSource == 2: accel-only (publish immediately whenever accelOrient != pubOrient).
+//   - orientSource == 1: device_orient-only (never publish accel).
+//   - orientSource == 0 (auto):
+//       * If `device_orient` is inactive or has never emitted a valid 0..3 value yet,
+//         publish accel immediately.
+//       * Otherwise (`device_orient` is on-change and stays silent while stationary),
+//         let `device_orient` lead; fail over to accel only if accel has held a
+//         different `accelOrient != pubOrient` for at least `failoverMs` since
+//         `accelCommitMs` AND `device_orient` has not emitted any newer valid event
+//         at or after `accelCommitMs`.
+static inline bool shouldPublishAccelOrient(uint32_t orientSource,
+                                            bool devOrientActive,
+                                            bool devOrientHasValid,
+                                            int32_t pubOrient,
+                                            uint64_t devOrientLastValidMs,
+                                            int32_t accelOrient,
+                                            uint64_t accelCommitMs,
+                                            uint64_t nowMs,
+                                            uint64_t failoverMs = 2000ULL) {
+    if (accelOrient < 0 || accelOrient > 3) return false;
+    if (accelOrient == pubOrient) return false;
+    if (orientSource == 2u) return true;
+    if (orientSource != 0u) return false;
+    if (!devOrientActive || !devOrientHasValid) return true;
+    if (devOrientLastValidMs >= accelCommitMs) return false;
+    return (nowMs >= accelCommitMs && (nowMs - accelCommitMs) >= failoverMs);
+}
+
 } // namespace opd2515_orient

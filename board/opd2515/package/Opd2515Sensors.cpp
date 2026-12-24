@@ -6,6 +6,7 @@
 //   - iPadOS-grade 4-way orientation debounce (Opd2515OrientProto.h) + serial hot-toggle `s6 sns ...`
 #include "Opd2515Sensors.h"
 #include "Opd2515Rproc.h"
+#include "Opd2515RprocProto.h"
 #include "Opd2515OrientProto.h"
 #include "Opd2515AuxProto.h"
 
@@ -43,8 +44,9 @@ static constexpr uint64_t kSmmuSize      = 0x00100000ULL;
 static constexpr uint32_t kFrpcCbar      = 0x0001f300u; // Stage-1 + CBAR attrs matching Audio CB7/Iceland
 static constexpr uint64_t kFrpcIova      = 0x10000000ULL;
 static constexpr uint32_t kFrpcBufSize   = 65536u;      // 16 x 4 KiB slots
-static constexpr uint32_t kServlocPort   = 1u;
-static constexpr uint32_t kSnsClientPort = 0x4201u;
+static constexpr uint32_t kServlocPort    = 1u;
+static constexpr uint32_t kSnsClientPort  = 0x4201u;
+static constexpr uint32_t kSsctlClientPort = 0x4202u;
 
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
     uint32_t v = 0;
@@ -155,11 +157,21 @@ struct SensorState {
     uint32_t servlocReqs;
     uint32_t svcCount;
     QrtrSvcRec svcs[48];
+    opd2515_rproc::QrtrResumeQueue qrtrResumeQ;
 
     // Discovered SNS_CLIENT_SVC (0x190) endpoint
     volatile uint32_t snsNode;
     volatile uint32_t snsPort;
     volatile uint32_t snsInst;
+
+    // Discovered ADSP QMI SSCTL (0x002b) endpoint & non-blocking txn state
+    volatile uint32_t ssctlNode;
+    volatile uint32_t ssctlPort;
+    volatile uint32_t ssctlInst;
+    volatile uint32_t ssctlNextTxn;
+    volatile uint32_t ssctlDoneTxn;
+    volatile uint32_t ssctlLastRes;
+    volatile uint32_t ssctlLastErr;
 
     // SMMU compute-cb@1 (FastRPC)
     MmioWin smmu;
@@ -221,6 +233,9 @@ struct SensorState {
     // Orientation state
     OrientFilterState orientFilter;
     uint32_t orientSource;   // 0=auto (prefer device_orient if valid else accel), 1=device_orient, 2=accel
+    bool     devOrientHasValid;
+    uint64_t devOrientLastValidMs;
+    uint64_t accelOrientCommitMs;
     volatile int32_t  pubOrient;     // -1 unknown, or 0..3
     volatile uint32_t pubOrientSeq;
     volatile int32_t  fakeOrient;    // -1 off, or 0..3
@@ -317,11 +332,29 @@ static void publishOrient(int32_t orient, const char *srcTag) {
     if (cb) cb(orient, seq);
 }
 
+static void flushAdspQrtrResumeQueue() {
+    if (!gSns || !gSnsLock || !gSns->ipcrtrChan || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return;
+    for (uint32_t tries = 0u; tries < opd2515_rproc::kQrtrResumeQueueCap; ++tries) {
+        opd2515_rproc::QrtrResumeEntry re = {};
+        IOLockLock(gSnsLock);
+        const bool have = opd2515_rproc::qrtrResumeQueuePeek(&gSns->qrtrResumeQ, &re);
+        IOLockUnlock(gSnsLock);
+        if (!have) break;
+        uint8_t rtx[52];
+        buildQrtrResumeTx(re.srcNode, re.srcPort, re.dstPort, rtx);
+        if (opd2515_glink_send(gSns->ipcrtrChan, rtx, sizeof(rtx)) != 0) break;
+        IOLockLock(gSnsLock);
+        opd2515_rproc::qrtrResumeQueuePop(&gSns->qrtrResumeQ);
+        IOLockUnlock(gSnsLock);
+    }
+}
+
 // ---- QRTR TX helpers (caller holds gSnsLock or serializes on qrtrTxBuf) ----
 static int adspQrtrSendRaw(uint32_t type, uint32_t srcPort, uint32_t dstNode, uint32_t dstPort,
                            const void *payload, uint32_t len) {
     if (!gSns || !gSns->ipcrtrChan || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return -1;
     if (kQrtrHdrSize + len > OPD2515_GLINK_MAX_MSG) return -2;
+    flushAdspQrtrResumeQueue();
     IOLockLock(gSnsLock);
     QrtrHdr h = { kQrtrVer1, type, kQrtrNodeLocal, srcPort, 0u, len, dstNode, dstPort };
     encodeQrtrHdr(h, gSns->qrtrTxBuf);
@@ -497,14 +530,28 @@ static void handleSnsQmiData(const uint8_t *data, uint32_t len) {
         if (match == kKindDevOrient && sl.lastValCount >= 1u) {
             int32_t q = mapDeviceOrientMilli(sl.lastVals[0], false, gSns->orientFilter.cfg.swapLr);
             sm8845_usbcon_printf("[sns] device_orient event raw=%d -> q=%d\r\n", sl.lastVals[0], q);
-            if (q >= 0 && gSns->orientSource != 2u) {
-                publishOrient(q, "device_orient");
+            if (q >= 0) {
+                gSns->devOrientHasValid = true;
+                gSns->devOrientLastValidMs = tMs;
+                if (gSns->orientSource != 2u) {
+                    publishOrient(q, "device_orient");
+                }
             }
         } else if (match == kKindAccel && sl.lastValCount >= 3u) {
             bool chg = orientFilterUpdateAccel(gSns->orientFilter,
                                                sl.lastVals[0], sl.lastVals[1], sl.lastVals[2], tMs);
-            if (chg && (gSns->orientSource == 2u ||
-                        (gSns->orientSource == 0u && !gSns->slots[kKindDevOrient].active))) {
+            if (chg) {
+                gSns->accelOrientCommitMs = tMs;
+            }
+            const int32_t pub = __atomic_load_n(&gSns->pubOrient, __ATOMIC_ACQUIRE);
+            if (shouldPublishAccelOrient(gSns->orientSource,
+                                         gSns->slots[kKindDevOrient].active,
+                                         gSns->devOrientHasValid,
+                                         pub,
+                                         gSns->devOrientLastValidMs,
+                                         gSns->orientFilter.currentOrient,
+                                         gSns->accelOrientCommitMs,
+                                         tMs)) {
                 publishOrient(gSns->orientFilter.currentOrient, "accel");
             }
         }
@@ -562,22 +609,45 @@ static void adspIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
             __atomic_store_n(&gSns->snsInst, inst, __ATOMIC_RELEASE);
             sm8845_usbcon_printf("[sns] ADSP QRTR NEW_SERVER SNS_CLIENT_SVC (0x190): node=%u port=0x%x inst=0x%x\r\n",
                                  node, port, inst);
+        } else if (svc == opd2515_rproc::kQmiSvcSsctl) {
+            __atomic_store_n(&gSns->ssctlNode, node, __ATOMIC_RELEASE);
+            __atomic_store_n(&gSns->ssctlPort, port, __ATOMIC_RELEASE);
+            __atomic_store_n(&gSns->ssctlInst, inst, __ATOMIC_RELEASE);
         }
         return;
     }
 
     if (h.type == kQrtrTypeData) {
         gSns->qrtrDataCnt++;
+        flushAdspQrtrResumeQueue();
         if (h.confirmRx && gSns->ipcrtrChan) {
             uint8_t rtx[52];
             buildQrtrResumeTx(h.srcNode, h.srcPort, h.dstPort, rtx);
-            (void)opd2515_glink_send(gSns->ipcrtrChan, rtx, sizeof(rtx));
+            if (opd2515_glink_send(gSns->ipcrtrChan, rtx, sizeof(rtx)) != 0) {
+                bool queued = false;
+                uint32_t drops = 0u;
+                IOLockLock(gSnsLock);
+                queued = opd2515_rproc::qrtrResumeQueuePush(&gSns->qrtrResumeQ, h.srcNode, h.srcPort, h.dstPort);
+                drops = gSns->qrtrResumeQ.drops;
+                IOLockUnlock(gSnsLock);
+                if (!queued) {
+                    sm8845_usbcon_printf("[sns] WARNING: ADSP QRTR RESUME_TX retry queue full (drops=%u)\r\n", drops);
+                }
+            }
         }
         const uint8_t *pay = data + kQrtrHdrSize;
         if (h.dstPort == kServlocPort) {
             handleServlocReq(h.srcNode, h.srcPort, pay, h.size);
         } else if (h.dstPort == kSnsClientPort) {
             handleSnsQmiData(pay, h.size);
+        } else if (h.dstPort == kSsctlClientPort) {
+            uint16_t txnId = 0u, res = 0xffffu, err = 0xffffu;
+            if (opd2515_rproc::decodeQmiRespResult(pay, h.size, opd2515_rproc::kQmiSsctlSubsysEventReq,
+                                                   &txnId, &res, &err)) {
+                __atomic_store_n(&gSns->ssctlLastRes, res, __ATOMIC_RELAXED);
+                __atomic_store_n(&gSns->ssctlLastErr, err, __ATOMIC_RELAXED);
+                __atomic_store_n(&gSns->ssctlDoneTxn, txnId, __ATOMIC_RELEASE);
+            }
         }
     }
 }
@@ -1433,11 +1503,12 @@ extern "C" void opd2515_sensors_init(void) {
     (void)PE_parse_boot_argn("opd-als", &bootAls, sizeof(bootAls));
     if (bootAls != 0u) gSns->alsState.enabled = true;
     gSns->pubOrient  = -1;
+    gSns->accelOrientCommitMs = 0ULL;
     gSns->fakeOrient = -1;
     gSns->snsAccelHz = 10u;
 
     const OpdGlinkClient ipcrtrCb = { adspIpcrtrStateCb, adspIpcrtrRecvCb };
-    gSns->ipcrtrChan = opd2515_glink_register(OPD_EDGE_ADSP, "IPCRTR", 4096u, 8u, 0, &ipcrtrCb, nullptr);
+    gSns->ipcrtrChan = opd2515_glink_register(OPD_EDGE_ADSP, "IPCRTR", 4096u, 16u, 0, &ipcrtrCb, nullptr);
 
     const OpdGlinkClient frpcCb = { frpcStateCb, frpcRecvCb };
     gSns->frpcChan = opd2515_glink_register(OPD_EDGE_ADSP, "fastrpcglink-apps-dsp", 512u, 8u, 0, &frpcCb, nullptr);
@@ -1611,6 +1682,27 @@ extern "C" uint32_t opd2515_sensors_get_cb_fsr(void) {
     return mmioRd32(gSns->smmu.va, gSns->smmuCbOff + 0x58u);
 }
 
+extern "C" void opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_accel_active,
+                                           uint8_t *out_sleeping, uint32_t *out_accel_samples,
+                                           uint64_t *out_last_sample_ms, uint32_t *out_resume_drops) {
+    if (!gSns) {
+        if (out_ipcrtr_up)      *out_ipcrtr_up      = 0u;
+        if (out_accel_active)   *out_accel_active   = 0u;
+        if (out_sleeping)       *out_sleeping       = 0u;
+        if (out_accel_samples)  *out_accel_samples  = 0u;
+        if (out_last_sample_ms) *out_last_sample_ms = 0ULL;
+        if (out_resume_drops)   *out_resume_drops   = 0u;
+        return;
+    }
+    const SnsSlot &acc = gSns->slots[kKindAccel];
+    if (out_ipcrtr_up)      *out_ipcrtr_up      = __atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (out_accel_active)   *out_accel_active   = acc.active ? 1u : 0u;
+    if (out_sleeping)       *out_sleeping       = __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (out_accel_samples)  *out_accel_samples  = acc.samples;
+    if (out_last_sample_ms) *out_last_sample_ms = acc.lastSampleMs;
+    if (out_resume_drops)   *out_resume_drops   = __atomic_load_n(&gSns->qrtrResumeQ.drops, __ATOMIC_RELAXED);
+}
+
 extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
                                              int8_t *outOrient,
                                              uint8_t *outAlsOn,
@@ -1648,6 +1740,34 @@ extern "C" int opd2515_sensors_set_als_enable(int enable) {
     gSns->alsState.enabled = (enable != 0);
     if (enable != 0) gSns->alsState.anchorMilliLux = -1;
     if (gSnsLock) IOLockUnlock(gSnsLock);
+    return 1;
+}
+
+extern "C" int opd2515_sensors_ssctl_begin(const char *subsys_name, uint32_t event, uint32_t driven,
+                                           uint16_t *out_txn_id) {
+    if (!gSns || !__atomic_load_n(&gSns->ipcrtrUp, __ATOMIC_ACQUIRE)) return -19;
+    const uint32_t node = __atomic_load_n(&gSns->ssctlNode, __ATOMIC_ACQUIRE);
+    const uint32_t port = __atomic_load_n(&gSns->ssctlPort, __ATOMIC_ACQUIRE);
+    if (!node || !port) return -19;
+    uint16_t txn = 0u;
+    do {
+        uint32_t next = __atomic_fetch_add(&gSns->ssctlNextTxn, 1u, __ATOMIC_RELAXED) + 1u;
+        txn = static_cast<uint16_t>(next & 0xffffu);
+    } while (txn == 0u);
+    uint8_t qmi[48];
+    const uint32_t qlen = opd2515_rproc::encodeQmiSsctlSubsysEventReq(txn, subsys_name, event, driven,
+                                                                      qmi, sizeof(qmi));
+    if (!qlen) return -22;
+    __atomic_store_n(&gSns->ssctlDoneTxn, 0u, __ATOMIC_RELEASE);
+    if (out_txn_id) *out_txn_id = txn;
+    return adspQrtrSendRaw(kQrtrTypeData, kSsctlClientPort, node, port, qmi, qlen);
+}
+
+extern "C" int opd2515_sensors_ssctl_poll(uint16_t txn_id, uint16_t *out_result, uint16_t *out_err) {
+    if (!gSns || !txn_id) return 0;
+    if (__atomic_load_n(&gSns->ssctlDoneTxn, __ATOMIC_ACQUIRE) != txn_id) return 0;
+    if (out_result) *out_result = static_cast<uint16_t>(__atomic_load_n(&gSns->ssctlLastRes, __ATOMIC_RELAXED));
+    if (out_err)    *out_err    = static_cast<uint16_t>(__atomic_load_n(&gSns->ssctlLastErr, __ATOMIC_RELAXED));
     return 1;
 }
 

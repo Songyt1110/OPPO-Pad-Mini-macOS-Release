@@ -30,6 +30,7 @@ extern "C" {
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
+#include "Opd2515RprocProto.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Sleep.h"
 #include "Opd2515Usb.h"
@@ -376,16 +377,36 @@ static void sampleAudio(void *, Opd2515SubsysEntryV1 *e) {
     uint8_t spk = 0, mic = 0;
     uint64_t bad = 0;
     opd2515_audio_get_hwmon(&clients, &running, &spk, &mic, &rate, &bad);
+    uint8_t glinkBroken = 0, audRun = 0;
+    uint32_t inFlight = 0, glinkDrop = 0;
+    uint64_t lastDoneMs = 0, overruns = 0;
+    opd2515_adsp_get_health(nullptr, &glinkBroken, &audRun, &inFlight,
+                            nullptr, &lastDoneMs, &overruns, &glinkDrop);
+    uint64_t stallMs = 0ULL;
+    const bool stalled = opd2515_rproc::isAudioStalled(
+        audRun != 0u, inFlight, 4u, lastDoneMs, hwmonNowMs(),
+        opd2515_rproc::kAudioStallThreshMs, &stallMs);
     e->smmuFsr = opd2515_adsp_get_cb7_fsr();
-    e->health = (clients > 0u || spk || mic) ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_SLEEP;
-    snprintf(e->summary, sizeof(e->summary), "扬声器=%s · 麦克风=%s · %u Hz",
-             spk ? "活跃" : "空闲", mic ? "活跃" : "空闲", rate);
+    if (glinkBroken) {
+        e->health = OPD_SUBSYS_HEALTH_FAULT;
+        snprintf(e->summary, sizeof(e->summary), "ADSP GLINK 异常 · drop=%u · overrun=%llu",
+                 glinkDrop, (unsigned long long)overruns);
+    } else if (stalled) {
+        e->health = OPD_SUBSYS_HEALTH_WARN;
+        snprintf(e->summary, sizeof(e->summary), "ADSP 音频停流 %llus · inflight=%u · overrun=%llu",
+                 (unsigned long long)(stallMs / 1000ULL), inFlight, (unsigned long long)overruns);
+    } else {
+        e->health = (clients > 0u || spk || mic) ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_SLEEP;
+        snprintf(e->summary, sizeof(e->summary), "扬声器=%s · 麦克风=%s · %u Hz",
+                 spk ? "活跃" : "空闲", mic ? "活跃" : "空闲", rate);
+    }
     addKvU32(e, "spk", spk, "");
     addKvU32(e, "mic", mic, "");
     addKvU32(e, "clients", clients, "");
     addKvU32(e, "running", running, "");
     addKvU32(e, "rate", rate, "Hz");
-    addKvU64(e, "bad", bad, "");
+    if (stalled || glinkBroken) addKvU64(e, "stall", stallMs, "ms");
+    else addKvU64(e, "bad", bad, "");
 }
 
 __attribute__((noinline))
@@ -410,15 +431,38 @@ static void sampleSensors(void *, Opd2515SubsysEntryV1 *e) {
     int8_t orient = -1;
     uint8_t alsOn = 0, hallOn = 0, hallClosed = 0;
     int ok = opd2515_sensors_get_telemetry(acc, &orient, &alsOn, &lux, &hallOn, &hallClosed);
+    uint8_t accActive = 0, sleeping = 0, glinkBroken = 0;
+    uint32_t accSamples = 0;
+    uint64_t lastSampleMs = 0ULL;
+    opd2515_sensors_get_health(nullptr, &accActive, &sleeping, &accSamples, &lastSampleMs, nullptr);
+    opd2515_adsp_get_health(nullptr, &glinkBroken, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    uint64_t staleMs = 0ULL;
+    const bool stalled = opd2515_rproc::isSensorStalled(
+        accActive != 0u, sleeping != 0u, accSamples, lastSampleMs, hwmonNowMs(),
+        opd2515_rproc::kSensorStallThreshMs, &staleMs);
     e->smmuFsr = opd2515_sensors_get_cb_fsr();
-    e->health = ok ? OPD_SUBSYS_HEALTH_OK : OPD_SUBSYS_HEALTH_OFF;
-    snprintf(e->summary, sizeof(e->summary), "ALS=%s(%d lux) · Hall=%s · orient=%d",
-             alsOn ? "ON" : "OFF", lux, hallClosed ? "合盖" : "展开", orient);
+    if (!ok) {
+        e->health = OPD_SUBSYS_HEALTH_OFF;
+        snprintf(e->summary, sizeof(e->summary), "传感器未就绪");
+    } else if (glinkBroken) {
+        e->health = OPD_SUBSYS_HEALTH_FAULT;
+        snprintf(e->summary, sizeof(e->summary), "ADSP GLINK 异常 · ALS=%s · orient=%d",
+                 alsOn ? "ON" : "OFF", orient);
+    } else if (stalled) {
+        e->health = OPD_SUBSYS_HEALTH_WARN;
+        snprintf(e->summary, sizeof(e->summary), "传感器停流 %llus · ALS=%s · orient=%d",
+                 (unsigned long long)(staleMs / 1000ULL), alsOn ? "ON" : "OFF", orient);
+    } else {
+        e->health = OPD_SUBSYS_HEALTH_OK;
+        snprintf(e->summary, sizeof(e->summary), "ALS=%s(%d lux) · Hall=%s · orient=%d",
+                 alsOn ? "ON" : "OFF", lux, hallClosed ? "合盖" : "展开", orient);
+    }
     addKvU32(e, "als", alsOn, "");
     addKvI32(e, "lux", lux, "lux");
     addKvU32(e, "hall_en", hallOn, "");
     addKvU32(e, "hall_closed", hallClosed, "");
     addKvI32(e, "orient", orient, "");
+    addKvU64(e, "stale_ms", staleMs, "ms");
 }
 
 __attribute__((noinline))

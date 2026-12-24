@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C host unit tests (ASan + UBSan) for Opd2515TelemetryProto.h.
 #include "Opd2515TelemetryProto.h"
+#include "glink_rproc_tests.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -219,8 +220,9 @@ int main() {
     test_psci_residency();
     test_registry_32_slots();
     test_klog_ring_helpers();
+    gFails += opd_glink_rproc_test::run_all();
     if (gFails == 0) {
-        std::printf("PASS: telemetry_host_test (7/7 suites)\n");
+        std::printf("PASS: telemetry_host_test (8/8 suites incl. QcomGlink + Opd2515RprocProto)\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL: telemetry_host_test (%d failures)\n", gFails);

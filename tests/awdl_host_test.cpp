@@ -648,6 +648,45 @@ void test_continuity_service_allowlist_and_priority() {
     assert(pos_drop < pos_comp); // Tier 1 AirDrop strictly precedes Tier 2 companion-link
 }
 
+void test_single_mac_mcc_vht80_guard() {
+    // 1. 5 GHz 80 MHz block mapping
+    assert(awdlVht80CenterMhz(5745u) == 5775u); // ch 149
+    assert(awdlVht80CenterMhz(5785u) == 5775u); // ch 157 (same 80 MHz block!)
+    assert(awdlVht80CenterMhz(5220u) == 5210u); // ch 44
+    assert(awdlVht80CenterMhz(2437u) == 0u);    // 2.4 GHz ch 6
+
+    // 2. Exact OPD2515 crash reproduction: en0 on ch 157 (5785 MHz) vs awdl0 on ch 149 (5745 MHz)
+    //    and other different primary channels inside the same 80 MHz block (ch 153/161; US ch 36 vs 44)
+    assert(awdlHasOverlapping80MhzBlock(5745u, true, 5785u));
+    assert(!awdlShouldUseVht80(5745u, true, 5785u));
+    assert(!awdlShouldUseVht80(5745u, true, 5765u));
+    assert(!awdlShouldUseVht80(5745u, true, 5805u));
+    assert(!awdlShouldUseVht80(5220u, true, 5180u));
+    assert(awdlNeedsBwReconcile(true, true, true, 5745u, true, 5785u));
+    assert(!awdlNeedsBwReconcile(true, true, false, 5745u, true, 5785u));
+
+    // 3. Same primary channel (SCC): VHT80 permitted, no overlap conflict, no reconcile needed
+    assert(!awdlHasOverlapping80MhzBlock(5745u, true, 5745u));
+    assert(awdlShouldUseVht80(5745u, true, 5745u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, true, 5745u));
+
+    // 4. Disconnected STA: VHT80 permitted for full AirDrop speed
+    assert(!awdlHasOverlapping80MhzBlock(5745u, false, 0u));
+    assert(awdlShouldUseVht80(5745u, false, 0u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, false, 0u));
+
+    // 5. Cross-band / non-overlapping 5 GHz block: preserve VHT80 AirDrop throughput (only cap overlapping 80 MHz blocks)
+    assert(!awdlHasOverlapping80MhzBlock(5745u, true, 5220u));
+    assert(awdlShouldUseVht80(5745u, true, 5220u));
+    assert(awdlShouldUseVht80(5745u, true, 2437u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, true, 5220u));
+    assert(!awdlNeedsBwReconcile(true, true, true, 5745u, true, 2437u));
+
+    // 6. Disabled/down AWDL vdev never asks for reconcile
+    assert(!awdlNeedsBwReconcile(false, true, true, 5745u, true, 5785u));
+    assert(!awdlNeedsBwReconcile(true, false, true, 5745u, true, 5785u));
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +698,7 @@ int main() {
     test_iouc_ring_and_core_ioctls();
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
-    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority ASan+UBSan) 100%% OK!\n");
+    test_single_mac_mcc_vht80_guard();
+    std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
     return 0;
 }

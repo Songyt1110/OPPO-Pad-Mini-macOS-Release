@@ -53,12 +53,13 @@ struct QcomGlinkChannel {
     char name[QCOM_GLINK_NAME];
     uint16_t lcid, rcid;
     uint8_t used, initiator, open_sent, open_acked, remote_open, up, intent_asked;
+    uint32_t intent_asked_size;
     QcomGlinkClient client;
     void *context;
     /* Our receive intents: count buffers of size bytes in storage (count * size). */
     uint8_t *storage;
     uint32_t intent_size, intent_count;
-    struct {uint32_t fill; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
+    struct {uint32_t fill; uint8_t advertised, busy, done_pending;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
     /* The remote's intents we may send into. */
     struct {uint32_t id, size; uint8_t valid, busy;} remote[QCOM_GLINK_MAX_REMOTE_INTENTS];
 };
@@ -72,7 +73,7 @@ typedef struct {
     uint16_t next_lcid;
     QcomGlinkChannel channel[QCOM_GLINK_MAX_CHANNELS];
     /* Counters for the log. */
-    uint32_t rx_messages, tx_messages, rx_data, unknown_opens, dropped;
+    uint32_t rx_messages, tx_messages, rx_data, unknown_opens, dropped, rx_done_retries;
     char last_unknown[QCOM_GLINK_NAME];
     char unknown_names[96];  /* the distinct names of those opens, space separated, as many as fit */
 } QcomGlink;

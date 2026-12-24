@@ -294,6 +294,43 @@ static void testWiseRgbLux() {
     CHECK(!wiseRgbMilliLux(m, &mlux) && mlux == -1, "short event has no lux");
 }
 
+static void testAutoOrientFailover() {
+    // 1. Auto mode + device_orient subscribed but NEVER emitted a valid 0..3 event -> accel takes over immediately!
+    CHECK(shouldPublishAccelOrient(0u, true, false, -1, 0ULL, 1, 1000ULL, 1000ULL),
+          "auto mode fails over to accel when device_orient never emitted valid orient");
+    // 2. Auto mode + device_orient inactive -> accel allowed immediately
+    CHECK(shouldPublishAccelOrient(0u, false, false, -1, 0ULL, 0, 1000ULL, 1000ULL),
+          "auto mode uses accel when device_orient inactive");
+    // 3. Stationary on-change device_orient (last emitted 0 at t=1000, quiet for 10s), then user rotates to 1 at t=11000:
+    //    must NOT immediately override device_orient just because the tablet was stationary >2s!
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 11000ULL),
+          "on-change device_orient idle time does not trigger immediate accel override");
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 12999ULL),
+          "auto mode lets device_orient respond during 2s failover window");
+    // 4. If device_orient stays silent >= 2s after accel commit, accel fails over 0 -> 1!
+    CHECK(shouldPublishAccelOrient(0u, true, true, 0, 1000ULL, 1, 11000ULL, 13000ULL),
+          "auto mode fails over to accel 0 -> 1 when device_orient misses rotation for 2s");
+    // 5. Once pubOrient=1, same accelOrient=1 does not re-publish; rotating BACK 1 -> 0 MUST recover!
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 1, 11000ULL, 13100ULL),
+          "no duplicate publish when accelOrient already equals pubOrient");
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 16500ULL),
+          "rotating back 1 -> 0 waits full failover window before accel takeover");
+    CHECK(shouldPublishAccelOrient(0u, true, true, 1, 1000ULL, 0, 15000ULL, 17000ULL),
+          "rotating back 1 -> 0 recovers cleanly when compared against pubOrient");
+    // 6. If device_orient emitted a newer valid event at/after accelCommitMs, old accel never reverts it
+    CHECK(!shouldPublishAccelOrient(0u, true, true, 2, 16000ULL, 0, 15000ULL, 20000ULL),
+          "older accel commit never overrides newer device_orient verdict");
+    // 7. Explicit mode overrides (1 = do-only, 2 = accel-only) + invalid accel bounds
+    CHECK(!shouldPublishAccelOrient(1u, false, false, -1, 0ULL, 1, 1000ULL, 10000ULL),
+          "do-only mode never publishes accel");
+    CHECK(shouldPublishAccelOrient(2u, true, true, 0, 5000ULL, 1, 5000ULL, 5000ULL),
+          "accel-only mode immediately publishes when accelOrient != pubOrient");
+    CHECK(!shouldPublishAccelOrient(2u, true, true, 1, 5000ULL, 1, 5000ULL, 5000ULL),
+          "accel-only mode skips duplicate publish when accelOrient == pubOrient");
+    CHECK(!shouldPublishAccelOrient(2u, false, false, -1, 0ULL, -1, 5000ULL, 5000ULL),
+          "invalid accel orient rejected");
+}
+
 int main() {
     testSmmuGuard();
     testPathMappingAndArchive();
@@ -302,8 +339,9 @@ int main() {
     testSnsQmiAndProtobuf();
     testOrientDebounceStateMachine();
     testWiseRgbLux();
+    testAutoOrientFailover();
     if (gFails == 0) {
-        std::printf("orient_host_test: ALL 7 SUITES PASS\n");
+        std::printf("orient_host_test: ALL 8 SUITES PASS\n");
         return 0;
     }
     std::fprintf(stderr, "orient_host_test: %d FAILURES\n", gFails);

@@ -5,11 +5,12 @@ Runs 4 mandatory offline checks before any fastboot boot (AGENTS.md Iron Rule #4
   Gate A: Binary object audit (stack frames <= 512 B on all new/Wi-Fi/net drivers,
           0 new ___chkstk_darwin, 0 weak undefined imports, Gunyah EL2 ISV=1 MMIO).
   Gate B: Stock OPD2515 qca_cld3_wcn7750.ko caller+callee ground-truth cross-check
-          against shared production headers & Opd2515Wifi.cpp (CE/HTC/WMI/DP/HTT).
+          against shared production headers & Opd2515Wifi.cpp (CE/HTC/WMI/DP/HTT),
+          plus package-wide sysctl errno contracts.
   Gate C: Real shared-source Mac host C++ unit test suite (tests/wifi_host_test.cpp)
           compiled with -Wall -Wextra -Werror -fsanitize=address,undefined directly
           against production headers (zero copied-code tests!).
-  Gate D: Boot image integrity summary (size & SHA256).
+  Gate D: Final kernel fileset layout and boot image integrity (size & SHA256).
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import platform
 import re
@@ -28,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = ROOT.parent
@@ -84,6 +87,7 @@ POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
+KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
 BOOT_IMG = ROOT / "out/opd2515-stage6b.img"
 GATE_C_CACHE_DIR = ROOT / "board/opd2515/.cache/gate_c"
 GATE_C_CACHE_VERSION = "v1"
@@ -234,6 +238,99 @@ def parse_elf_symbol(ko_bytes, target_sym):
             sh = shdrs[st_shndx]
             return ko_bytes[sh[4] + st_val : sh[4] + st_val + st_size]
     return None
+
+
+def _sysctl_sources(package: Path) -> list[Path]:
+    suffixes = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".m", ".mm"}
+    return sorted(p for p in package.rglob("*") if p.suffix.lower() in suffixes and p.is_file())
+
+
+_C_COMMENTS_AND_LITERALS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.S)
+_ERRNO_FUNCTION = re.compile(
+    r"\b(?:int|int32_t|errno_t|kern_return_t|auto)\s+(?:\w+::)*(\w+)\s*\(([^;{}]*)\)\s*"
+    r"(?:const\s*)?(?:noexcept\s*)?(?:->\s*\w+\s*)?\{"
+)
+_BRACE = re.compile(r"[{}]")
+_SYSCTL_ERRNO = re.compile(r"\b(?:EAGAIN|EWOULDBLOCK|ERESTART|EJUSTRETURN)\b")
+
+
+def _sysctl_macro_handlers(code: str) -> set[str]:
+    """SYSCTL_PROC and SYSCTL_OID take their handler as the seventh argument."""
+    handlers = set()
+    delimiters = re.compile(r"[(),;]")
+    for macro in re.finditer(r"\bSYSCTL_(?:PROC|OID)\s*\(", code):
+        start = macro.end()
+        argument = 1
+        depth = 0
+        for token in delimiters.finditer(code, start):
+            if token[0] == ";" or (token[0] == ")" and depth == 0):
+                break
+            if token[0] == "(":
+                depth += 1
+            elif token[0] == ")":
+                depth -= 1
+            elif depth == 0:
+                if argument == 7:
+                    handlers.update(re.findall(r"\w+", code[start:token.start()]))
+                    break
+                start = token.end()
+                argument += 1
+    return handlers
+
+
+def _audit_sysctl_eagain(package: Path) -> list[str]:
+    """Follow package-local errno helpers from XNU sysctl handlers across source files."""
+    sources = _sysctl_sources(package)
+    if not sources:
+        return [f"Gate B: no sysctl sources found in {package}"]
+    functions: dict[str, list[tuple[Path, str, int]]] = {}
+    pending = {"rejectIdle", "finishWakeWithoutTransition", "renderError"}
+    for path in sources:
+        # Preserve line numbers and hide braces and errno names in diagnostic strings and comments.
+        code = _C_COMMENTS_AND_LITERALS.sub(lambda m: " " + "\n" * m[0].count("\n"), path.read_text())
+        for match in _ERRNO_FUNCTION.finditer(code):
+            name, args = match.groups()
+            functions.setdefault(name, []).append((path, code, match.end()))
+            if name.startswith("sysctl") or re.search(r"\b(?:sysctl_oid|sysctl_req|SYSCTL_HANDLER_ARGS)\b", args):
+                pending.add(name)
+        # Some handlers use unrelated names, or take their errno-producing callee as a template argument.
+        pending.update(_sysctl_macro_handlers(code))
+        pending.update(re.findall(r"\boid_handler\s*=\s*&?\s*(\w+)", code))
+        for args in re.findall(r"\bsysctl\w+\s*<([\w\s,:&]+)>", code):
+            pending.update(re.findall(r"\w+", args))
+
+    errors = []
+    visited = set()
+    while pending:
+        name = pending.pop()
+        visited.add(name)
+        for path, code, start in functions.get(name, ()):
+            depth = 1
+            for brace in _BRACE.finditer(code, start):
+                depth += 1 if brace[0] == "{" else -1
+                if not depth:
+                    break
+            else:
+                errors.append(f"Gate B: {path.relative_to(package)}: cannot locate end of {name}()")
+                continue
+            body = code[start:brace.start()]
+            calls = set(re.findall(r"\b(\w+)\s*(?:<[\w\s,:&*]+>\s*)?\(", body))
+            pending.update((calls & functions.keys()) - visited)
+            # Comparing an internal error to translate it to a user-visible errno is safe.
+            for token in _SYSCTL_ERRNO.finditer(body):
+                before = body[:token.start()].rstrip()
+                after = body[token.end():].lstrip()
+                if before.endswith(("==", "!=")) or after.startswith(("==", "!=")) or re.search(r"\bcase$", before):
+                    continue
+                line = code.count("\n", 0, start + token.start()) + 1
+                if token[0] in ("EAGAIN", "EWOULDBLOCK"):
+                    reason = "XNU userland_sysctl() retries EAGAIN/EWOULDBLOCK indefinitely (use EBUSY for busy requests)"
+                else:
+                    reason = "XNU reserves this value for internal syscall control"
+                errors.append(
+                    f"Gate B: {path.relative_to(package)}:{line}: {name}() uses {token[0]} on a sysctl path. {reason}"
+                )
+    return sorted(errors)
 
 
 def _audit_keyboard_anti_regression(gate_label: str) -> list[str]:
@@ -493,6 +590,9 @@ def gate_b_stock_ko_crosscheck(public_mode: bool = False, allow_skip_ko: bool = 
 
     # 5. Virtual keyboard anti-regression audit (docs/36 K5.2: RC1/RC2/RC3/RC4)
     errs.extend(_audit_keyboard_anti_regression("Gate B"))
+
+    # 6. XNU retries EAGAIN (also EWOULDBLOCK) inside userland_sysctl() without a bound.
+    errs.extend(_audit_sysctl_eagain(PKG_DIR))
 
     if not errs:
         if did_ko_disasm and ko is not None:
@@ -1131,6 +1231,8 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
@@ -1159,6 +1261,8 @@ def gate_c_host_unit_test(
             if py_label in ("test_probe_suite", "test_verify_scenario"):
                 wpaths.extend(all_probe_steps)
                 wpaths.extend(all_probe_suites)
+            if py_label == "test_sysctl_eagain_audit":
+                wpaths.extend(_sysctl_sources(PKG_DIR))
             jobs.append(lambda l=py_label, tp=tpath, wp=wpaths: _run_workspace_unittest(l, tp, wp))
 
     hygiene_test = ROOT / "tests/test_check_pr_hygiene.py"
@@ -1335,10 +1439,138 @@ def gate_c_host_unit_test(
     return errs
 
 
+class _Segment(NamedTuple):
+    vmaddr: int
+    vmsize: int
+    bss_end: int | None = None
+
+    @property
+    def end(self) -> int:
+        return self.vmaddr + self.vmsize
+
+
+def _macho_commands(data: mmap.mmap, offset: int, label: str):
+    """Read a Mach-O 64 header. Fileset file offsets are absolute, including for embedded images."""
+    if offset + 32 > len(data):
+        raise ValueError(f"{label}: truncated Mach-O header at {offset:#x}")
+    magic, _, _, filetype, count, size = struct.unpack_from("<6I", data, offset)
+    if magic != 0xFEEDFACF or (offset == 0 and filetype != 0xC):
+        raise ValueError(f"{label}: invalid Mach-O magic {magic:#x} or MH_FILESET filetype {filetype:#x}")
+    pos = offset + 32
+    end = pos + size
+    if end > len(data) or count > size // 8:
+        raise ValueError(f"{label}: invalid load command table")
+    segments = {}
+    entries = {}
+    for _ in range(count):
+        if pos + 8 > end:
+            raise ValueError(f"{label}: truncated load command")
+        cmd, length = struct.unpack_from("<II", data, pos)
+        if length < 8 or length % 8 or pos + length > end:
+            raise ValueError(f"{label}: invalid cmdsize {length} at {pos:#x}")
+        if cmd == 0x19:  # LC_SEGMENT_64
+            if length < 72:
+                raise ValueError(f"{label}: short LC_SEGMENT_64")
+            raw_name, addr, span = struct.unpack_from("<16sQQ", data, pos + 8)
+            name = raw_name.partition(b"\0")[0].decode("ascii")
+            nsects, = struct.unpack_from("<I", data, pos + 64)
+            if 72 + nsects * 80 > length or addr + span >= 1 << 64 or name in segments:
+                raise ValueError(f"{label}: invalid or duplicate segment {name}")
+            bss_end = None
+            if name == "__DATA":
+                for i in range(nsects):
+                    sect, owner, start, length_bytes = struct.unpack_from("<16s16sQQ", data, pos + 72 + 80 * i)
+                    if sect.partition(b"\0")[0] == b"__bss" and owner.partition(b"\0")[0] == b"__DATA":
+                        bss_end = start + length_bytes
+                        if start < addr or bss_end > addr + span:
+                            raise ValueError(f"{label}: __DATA,__bss outside segment")
+            segments[name] = _Segment(addr, span, bss_end)
+        elif cmd == 0x80000035:  # LC_FILESET_ENTRY
+            if length < 32:
+                raise ValueError(f"{label}: short LC_FILESET_ENTRY")
+            fileoff, idoff = struct.unpack_from("<QI", data, pos + 16)
+            if not 32 <= idoff < length or fileoff < end or fileoff + 32 > len(data):
+                raise ValueError(f"{label}: invalid LC_FILESET_ENTRY offsets at {pos:#x}")
+            nul = data.find(b"\0", pos + idoff, pos + length)
+            if nul <= pos + idoff:
+                raise ValueError(f"{label}: invalid fileset entry ID")
+            ident = data[pos + idoff:nul].decode("utf-8")
+            if ident in entries:
+                raise ValueError(f"{label}: duplicate fileset entry {ident}")
+            entries[ident] = fileoff
+        pos += length
+    if pos != end:
+        raise ValueError(f"{label}: inconsistent sizeofcmds")
+    return segments, entries
+
+
+def _check_fileset(data: mmap.mmap) -> list[str]:
+    root, entries = _macho_commands(data, 0, "root")
+    errors = []
+    if "__NATIVE_DATA" in root:
+        errors.append("Gate D: root __NATIVE_DATA present (XnuPrelink native __DATA overflow fallback)")
+    if "__DATA" not in root:
+        errors.append("Gate D: missing root __DATA")
+    if "com.apple.kernel" not in entries:
+        return errors + ["Gate D: missing com.apple.kernel"]
+    kernel, _ = _macho_commands(data, entries.pop("com.apple.kernel"), "com.apple.kernel")
+    for name in ("__DATA", "__PRELINK_DATA"):
+        if name not in kernel:
+            errors.append(f"Gate D: missing com.apple.kernel {name}")
+    if "__DATA" not in root or "__DATA" not in kernel or "__PRELINK_DATA" not in kernel:
+        return errors
+
+    kc, native, prelink = root["__DATA"], kernel["__DATA"], kernel["__PRELINK_DATA"]
+    # arm_vm_init.c:2461-2464 requires the empty marker to lie in KC __DATA,
+    # allowing equality at either boundary.
+    if not prelink.vmaddr:
+        errors.append("Gate D: segPRELINKDATAB == 0")
+    if prelink.vmsize:
+        errors.append(f"Gate D: segSizePRELINKDATA != 0 ({prelink.vmsize:#x})")
+    if kc.vmaddr > prelink.vmaddr:
+        errors.append(f"Gate D: segKCDATAB > segPRELINKDATAB ({kc.vmaddr:#x} > {prelink.vmaddr:#x})")
+    if kc.end < prelink.end:
+        errors.append("Gate D: segKCDATAB + segSizeKCDATA < segPRELINKDATAB + segSizePRELINKDATA "
+                      f"({kc.end:#x} < {prelink.end:#x}, overrun={prelink.end - kc.end:#x})")
+
+    # The first non-empty kext segment in KC __DATA (com.apple.kec.Libm on
+    # OPD2515) bounds the leading hole, independent of entry order or relocation.
+    relocated = "__NATIVE_DATA" in root
+    start = kc.vmaddr if relocated else native.vmaddr
+    limit, owner = kc.end, "root __DATA end"
+    for ident, fileoff in entries.items():
+        segments, _ = _macho_commands(data, fileoff, ident)
+        for segment in segments.values():
+            if segment.vmsize and kc.vmaddr <= segment.vmaddr < limit:
+                limit, owner = segment.vmaddr, ident
+    hole = limit - start
+    if not relocated and (start < kc.vmaddr or native.end > limit):
+        errors.append(f"Gate D: native __DATA outside root hole [{kc.vmaddr:#x}, {limit:#x})")
+    # vmsize includes alignment padding. __bss is the last native data section.
+    used = native.vmsize if native.bss_end is None else native.bss_end - native.vmaddr
+    remaining = hole - used
+    bss = "absent (using vmsize)" if native.bss_end is None else hex(native.bss_end)
+    print(f"  native __DATA vmaddr={native.vmaddr:#x} vmsize={native.vmsize:#x} __bss end={bss}")
+    print(f"  root __DATA [{kc.vmaddr:#x}, {kc.end:#x}) __PRELINK_DATA={prelink.vmaddr:#x}")
+    print(f"  next={owner} at {limit:#x} hole={hole:#x} ({hole} B) remaining={remaining} B")
+    if remaining < 4096:
+        print(f"  WARNING: native __DATA headroom below 4096 B ({remaining} B remaining)")
+    return errors
+
+
+def audit_fileset_layout(path: Path) -> list[str]:
+    try:
+        with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _check_fileset(data)
+    except (OSError, ValueError, struct.error) as error:
+        return [f"Gate D: cannot audit fileset {path}: {error}"]
+
+
 def gate_d_image_check():
-    print("[Gate D] Boot image integrity check...")
+    print("[Gate D] Kernel fileset and boot image integrity check...")
+    errors = audit_fileset_layout(KERNEL_MACHO)
     if not BOOT_IMG.is_file():
-        return [f"Gate D: missing boot image {BOOT_IMG}"]
+        return errors + [f"Gate D: missing boot image {BOOT_IMG}"]
     sz = BOOT_IMG.stat().st_size
     hasher = hashlib.sha256()
     with BOOT_IMG.open("rb") as f:
@@ -1346,9 +1578,10 @@ def gate_d_image_check():
             hasher.update(chunk)
     h = hasher.hexdigest()
     if sz < 100 * 1024 * 1024 or sz > 256 * 1024 * 1024:
-        return [f"Gate D: unexpected boot image size {sz}"]
-    print(f"  PASS: {BOOT_IMG.name} ({sz} B = {sz // (1024*1024)} MiB, SHA256={h})")
-    return []
+        return errors + [f"Gate D: unexpected boot image size {sz}"]
+    status = "Boot image" if errors else "PASS"
+    print(f"  {status}: {BOOT_IMG.name} ({sz} B = {sz // (1024*1024)} MiB, SHA256={h})")
+    return errors
 
 
 def main():

@@ -71,6 +71,8 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
                            uint32_t *readback, uint64_t *router);
 }
 
+#include "Opd2515RprocProto.h"
+
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
 namespace {
@@ -129,9 +131,8 @@ constexpr uint16_t kItemGlinkTx    = 479u;
 constexpr uint16_t kItemGlinkRx    = 480u;
 constexpr uint32_t kGlinkFifoSize  = 0x4000u;
 
-constexpr uint32_t kSmp2pFatal     = 1u << 0;
-constexpr uint32_t kSmp2pReady     = 1u << 1;
-constexpr uint32_t kSmp2pHandover  = 1u << 2;
+constexpr uint32_t kSmp2pFatal     = opd2515_rproc::kSmp2pFatal;
+constexpr uint32_t kSmp2pReady     = opd2515_rproc::kSmp2pReady;
 
 constexpr uint32_t kEvAop          = 1u << 0;
 constexpr uint32_t kEvRsc          = 1u << 1;
@@ -145,7 +146,7 @@ constexpr uint32_t kEvWpssSmp2p    = 1u << 8;
 constexpr uint32_t kEvWpssGlink    = 1u << 9;
 
 constexpr unsigned kMaxClients     = 8u;
-constexpr unsigned kQueueDepth     = 24u;
+constexpr unsigned kQueueDepth     = 48u;
 
 // Gunyah EL2 ISV=1 safe single-instruction MMIO load/store (zero post-increment writeback)
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
@@ -226,6 +227,9 @@ struct EdgeState {
     int wakeEntry;
     uint32_t slaveBits;
     bool handedOver;
+    bool booting;
+    bool sawResetClear;
+    bool brokenLogged;
     QcomGlink glink;
     bool glinkStarted;
     uint32_t rxIrqs;
@@ -233,9 +237,9 @@ struct EdgeState {
 };
 
 EdgeState gEdges[3] = {
-    { OPD_EDGE_SOCCP, "soccp", kPidSoccp, kClientSoccp, kSoccpSmp2pIn, kSoccpSmp2pOut, {}, false, {}, -1, -1, 0, false, {}, false, 0, 0 },
-    { OPD_EDGE_ADSP,  "adsp",  kPidAdsp,  kClientAdsp,  kAdspSmp2pIn,  kAdspSmp2pOut,  {}, false, {}, -1, -1, 0, false, {}, false, 0, 0 },
-    { OPD_EDGE_WPSS,  "wpss",  kPidWpss,  kClientWpss,  kWpssSmp2pIn,  kWpssSmp2pOut,  {}, false, {}, -1, -1, 0, false, {}, false, 0, 0 },
+    { OPD_EDGE_SOCCP, "soccp", kPidSoccp, kClientSoccp, kSoccpSmp2pIn, kSoccpSmp2pOut, {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
+    { OPD_EDGE_ADSP,  "adsp",  kPidAdsp,  kClientAdsp,  kAdspSmp2pIn,  kAdspSmp2pOut,  {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
+    { OPD_EDGE_WPSS,  "wpss",  kPidWpss,  kClientWpss,  kWpssSmp2pIn,  kWpssSmp2pOut,  {}, false, {}, -1, -1, 0, false, false, true, false, {}, false, 0, 0 },
 };
 
 OpdGlinkHandle gClients[kMaxClients];
@@ -243,6 +247,8 @@ uint32_t gClientCount = 0;
 IOLock *gClientLock = nullptr;
 uint8_t *gWpssBigTxBuf = nullptr;
 uint32_t gWpssBigTxLen = 0;
+opd2515_rproc::QrtrResumeQueue gWpssResumeQ = {};
+bool gInAudioPump = false;
 
 volatile uint32_t gPending = 0;
 volatile uint32_t gRscDone = 0;
@@ -674,6 +680,8 @@ void dumpSmemPartitionScan(const char *tag, const QcomSmemPartition &p) {
 
 // ---- Forward declarations for event pumping ----
 void serviceEvents(uint32_t bits);
+void serviceBackgroundPeers();
+bool isAudioRunning();
 
 template <typename F>
 bool waitUntil(uint32_t ms, F done) {
@@ -685,8 +693,10 @@ bool waitUntil(uint32_t ms, F done) {
         uint64_t leftNs = 0;
         absolutetime_to_nanoseconds(deadline - now, &leftNs);
         uint32_t waitMs = static_cast<uint32_t>(leftNs / 1000000ULL) + 1u;
-        if (waitMs > 50u) waitMs = 50u;
+        const uint32_t sliceCap = isAudioRunning() ? 10u : 50u;
+        if (waitMs > sliceCap) waitMs = sliceCap;
         serviceEvents(waitEvents(waitMs));
+        serviceBackgroundPeers();
     }
     return true;
 }
@@ -901,6 +911,8 @@ int loadFwSegments(FwImg &img, uint64_t base, uint64_t size) {
             if (opd2515_fw_read(img.file, s.file_offset + done, bounce, n)) { rc = -5; break; }
             memcpy(to + done, bounce, n);
             done += n;
+            // Keep ADSP audio + sensors GLINK serviced while loading multi-MiB WPSS firmware!
+            serviceBackgroundPeers();
         }
         if (!rc && s.memory_size > s.file_size) {
             bzero(to + s.file_size, static_cast<size_t>(s.memory_size - s.file_size));
@@ -957,6 +969,16 @@ void pumpEdgeSends(EdgeState &e) {
             IOLockUnlock(gClientLock);
         }
         if (e.id == OPD_EDGE_WPSS && strcmp(c.name, "IPCRTR") == 0) {
+            // Flush any deferred WPSS QRTR RESUME_TX replies first so remote flow-control never stalls.
+            opd2515_rproc::QrtrResumeEntry re = {};
+            while (opd2515_rproc::qrtrResumeQueuePeek(&gWpssResumeQ, &re)) {
+                uint32_t res[13] = {
+                    1u, 7u, 1u, re.dstPort, 0u, 20u, re.srcNode, re.srcPort,
+                    7u, 1u, re.dstPort, 0u, 0u
+                };
+                if (qcom_glink_send(&e.glink, c.glink, res, sizeof(res)) != QcomGlinkOk) break;
+                opd2515_rproc::qrtrResumeQueuePop(&gWpssResumeQ);
+            }
             IOLockLock(gClientLock);
             uint32_t bigLen = gWpssBigTxLen;
             uint8_t *bigBuf = gWpssBigTxBuf;
@@ -978,6 +1000,28 @@ void pumpEdgeSends(EdgeState &e) {
     }
 }
 
+__attribute__((noinline))
+void resetEdgeGlinkSmem(EdgeState &e) {
+    if (!e.partValid) return;
+    uint32_t descSz = 0u, txSz = 0u;
+    volatile uint8_t *desc = findSmemItem(e.part, kItemGlinkDesc, &descSz);
+    volatile uint8_t *txf  = findSmemItem(e.part, kItemGlinkTx, &txSz);
+    if (desc && descSz >= 16u) {
+        // Zero all 4 SMEM GLINK descriptor indices (tx.tail, tx.head, rx.tail, rx.head)
+        // while remoteproc is OFF so freshly booted firmware never reads stale pre-crash TX_DATA!
+        mmioWr32(desc, 0u, 0u);
+        mmioWr32(desc, 4u, 0u);
+        mmioWr32(desc, 8u, 0u);
+        mmioWr32(desc, 12u, 0u);
+    }
+    if (txf && txSz >= 4u) {
+        for (uint32_t off = 0u; off + 4u <= txSz; off += 4u) {
+            mmioWr32(txf, off, 0u);
+        }
+    }
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+
 void serviceEdgeSmp2p(EdgeState &e) {
     if (!e.partValid) return;
     if (!e.p2p.in) {
@@ -990,13 +1034,16 @@ void serviceEdgeSmp2p(EdgeState &e) {
         kickEdgeSmp2p(e);
     }
     __atomic_store_n(&e.slaveBits, val, __ATOMIC_RELEASE);
+    if (e.booting && !e.sawResetClear && (val & opd2515_rproc::kSmp2pBootMask) == 0u) {
+        e.sawResetClear = true;
+    }
     if (changed) {
         sm8845_usbcon_printf("[rproc] %s SMP2P slave-kernel=0x%x (chg=0x%x)\r\n", e.label, val, changed);
-        if (e.id == OPD_EDGE_WPSS) {
+        if (e.id == OPD_EDGE_WPSS && (!e.booting || e.sawResetClear)) {
             opd_wifi_fault_note((val & kSmp2pFatal) ? WF_FATAL : WF_SLAVE, val, gWpssInWlanLast);
         }
     }
-    if ((changed & val & kSmp2pFatal)) {
+    if (opd2515_rproc::shouldLogFatalDump(changed, val, e.booting, e.sawResetClear)) {
         const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
                             (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
         dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
@@ -1027,13 +1074,15 @@ void serviceEdgeSmp2p(EdgeState &e) {
             }
         }
     }
-    if (e.id == OPD_EDGE_ADSP && (val & kSmp2pHandover) && !e.handedOver) {
+    if (e.id == OPD_EDGE_ADSP &&
+        opd2515_rproc::shouldReleaseHandover(val, e.handedOver, e.booting, e.sawResetClear)) {
         e.handedOver = true;
         voteAdspRails(0, 0);
         voteBcm("LP0", gLp0.address, false);
         voteBcm("CE0", gCe0.address, false);
     }
-    if (e.id == OPD_EDGE_WPSS && (val & kSmp2pHandover) && !e.handedOver) {
+    if (e.id == OPD_EDGE_WPSS &&
+        opd2515_rproc::shouldReleaseHandover(val, e.handedOver, e.booting, e.sawResetClear)) {
         e.handedOver = true;
         voteWpssRails(0, 0);
         voteBcm("CE0", gCe0.address, false);
@@ -1051,7 +1100,13 @@ void serviceEdgeGlink(EdgeState &e) {
     }
     const uint32_t prevUnknown = e.glink.unknown_opens;
     const uint8_t prevVer = e.glink.version_agreed;
-    qcom_glink_poll(&e.glink);
+    const int pollRc = qcom_glink_poll(&e.glink);
+    if ((pollRc == QcomGlinkCorrupt || e.glink.broken) && !e.brokenLogged) {
+        e.brokenLogged = true;
+        sm8845_usbcon_printf("[rproc] ERROR: %s GLINK CORRUPT (rc=%d rxMsg=%u txMsg=%u drop=%u rxDoneRetry=%u)\r\n",
+                             e.label, pollRc, e.glink.rx_messages, e.glink.tx_messages,
+                             e.glink.dropped, e.glink.rx_done_retries);
+    }
     pumpEdgeSends(e);
     if (!prevVer && e.glink.version_agreed) {
         sm8845_usbcon_printf("[rproc] %s GLINK VERSION AGREED (feat=0x%x)\r\n", e.label, e.glink.features);
@@ -1111,10 +1166,13 @@ void inspectPartitionReadOnly(const char *label, uint16_t pid, uint16_t smpIn, u
                          label, pid, p.offset, p.size, smpIn, szIn, smpOut, szOut,
                          static_cast<unsigned>(slaveVal), szDesc, szTx, szRx);
     if (vDesc && szDesc >= 16) {
-        sm8845_usbcon_printf("[rproc]   %s glink desc: tx(h=%u t=%u) rx(h=%u t=%u)\r\n",
-                             label,
-                             mmioRd32(vDesc, 0), mmioRd32(vDesc, 4),
-                             mmioRd32(vDesc, 8), mmioRd32(vDesc, 12));
+        opd2515_rproc::GlinkDescDecoded gd = {};
+        opd2515_rproc::decodeGlinkDesc(mmioRd32(vDesc, 0), mmioRd32(vDesc, 4),
+                                       mmioRd32(vDesc, 8), mmioRd32(vDesc, 12),
+                                       szTx, szRx, &gd);
+        sm8845_usbcon_printf("[rproc]   %s glink desc: tx(h=%u t=%u pend=%u) rx(h=%u t=%u pend=%u)\r\n",
+                             label, gd.txHead, gd.txTail, gd.txPending,
+                             gd.rxHead, gd.rxTail, gd.rxPending);
     }
 }
 
@@ -1291,7 +1349,10 @@ void shutdownAdsp(bool dtb, bool mainImg) {
 
 // Forward declarations for GLINK clients pre-registered before edge bring-up
 void ensureGprChannelRegistered();
+void ensureAdspGlinkSsrRegistered();
 bool ensureWpssIpcrtrRegistered();
+void notifyAdspGlinkSsr(const char *subsysName);
+void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven);
 
 void runAdspBringup() {
     sm8845_usbcon_printf("\r\n[rproc] === ADSP PAS Bring-Up (PAS 36+1, 0x9f080000/0x9f100000, IPCC client 3) ===\r\n");
@@ -1333,6 +1394,7 @@ void runAdspBringup() {
         releaseFwImg(gDtbImg);
         releaseFwImg(gMainImg);
         ensureGprChannelRegistered();
+        ensureAdspGlinkSsrRegistered();
         startEdgeGlink(e);
         return;
     }
@@ -1451,6 +1513,7 @@ void runAdspBringup() {
                          (unsigned long long)(ns / 1000000ULL), e.slaveBits, e.handedOver ? 1u : 0u);
 
     ensureGprChannelRegistered();
+    ensureAdspGlinkSsrRegistered();
     if (!startEdgeGlink(e)) return;
     waitUntil(1500, [&] { return e.glink.version_agreed != 0 && e.glink.rx.data != nullptr; });
     serviceEdgeGlink(e);
@@ -1593,17 +1656,33 @@ bool startWpssFirmware() {
         releaseFwImg(gWpssImg);
         return false;
     }
-    // Snapshot any stale SMEM slave-kernel bits (e.g. 0x107 from crash or 0x10e from warm restart) BEFORE
-    // PAS_AUTH_AND_RESET so the boot wait loop only reacts to fresh SMP2P transitions from the newly started WPSS!
+    // Reset stale SMEM GLINK descriptor indices + TX FIFO BEFORE PAS_AUTH_AND_RESET(6) so newly
+    // started WPSS never consumes pre-crash TX_DATA (fixes glink_core_intent.c:874 crash!).
+    resetEdgeGlinkSmem(e);
+    e.brokenLogged = false;
+
+    // Notify ADSP SSCTL BEFORE_POWERUP("wpss") when ADSP is already online (Linux sysmon_prepare order).
+    notifyAdspSsctl("wpss", opd2515_rproc::kSsctlBeforePowerup, opd2515_rproc::kSsctlDrivenForced);
+
+    // Guard SMP2P side-effects (fatal re-dump & premature rail/CE0 handover release) while
+    // snapshotting stale pre-reset SMEM slave-kernel bits (e.g. 0x107 or 0x10e).
+    struct BootingReset {
+        EdgeState &edge;
+        ~BootingReset() { edge.booting = false; }
+    };
+    e.booting = true;
+    BootingReset bootingReset{e};
+    e.sawResetClear = false;
     serviceEdgeSmp2p(e);
     const uint32_t preResetSlave = e.slaveBits;
     __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
     e.handedOver = false;
-    bool sawResetClear = (preResetSlave & (kSmp2pReady | kSmp2pFatal)) == 0;
+    e.sawResetClear = (preResetSlave & opd2515_rproc::kSmp2pBootMask) == 0u;
 
     const uint64_t t0 = mach_absolute_time();
     ScmResult r = callScm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasWpss, 0, 0);
     if (r.x0 != 0 || r.x1 != 0) {
+        e.booting = false;
         sm8845_usbcon_printf("[rproc] wpss PAS 6 AUTH_AND_RESET failed x0=%lld x1=0x%llx\r\n",
                              (long long)r.x0, (unsigned long long)r.x1);
         voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
@@ -1613,15 +1692,10 @@ bool startWpssFirmware() {
     sm8845_usbcon_printf("[rproc] wpss PAS 6 started, waiting for SMP2P ready...\r\n");
     const bool ready = waitUntil(8000, [&] {
         serviceEdgeSmp2p(e);
-        if (!sawResetClear) {
-            if ((e.slaveBits & (kSmp2pReady | kSmp2pFatal)) == 0) {
-                sawResetClear = true;
-            } else {
-                return false;
-            }
-        }
+        if (!e.sawResetClear) return false;
         return (e.slaveBits & (kSmp2pReady | kSmp2pFatal)) != 0;
     });
+    e.booting = false;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     releaseFwImg(gWpssImg);
@@ -1642,6 +1716,10 @@ bool startWpssFirmware() {
     sm8845_usbcon_printf("[rproc] WPSS GLINK: ver=%u rxFifo=%uB rxMsg=%u txMsg=%u opens='%s'\r\n",
                          e.glink.version_agreed, e.glink.rx.length,
                          e.glink.rx_messages, e.glink.tx_messages, e.glink.unknown_names);
+    if (linked) {
+        // Notify ADSP SSCTL AFTER_POWERUP("wpss") so ADSP re-attaches pt[15] (WPSS<->ADSP) cleanly.
+        notifyAdspSsctl("wpss", opd2515_rproc::kSsctlAfterPowerup, opd2515_rproc::kSsctlDrivenForced);
+    }
     return linked;
 }
 
@@ -1709,6 +1787,7 @@ struct AudioPipeState {
     uint64_t writesDone = 0;
     uint64_t writeErrs = 0;
     uint64_t nonZeroPeriods = 0;
+    volatile uint64_t lastWriteDoneMs = 0;
 
     // Beep generator (safe -24 dBFS 440 Hz stereo sine)
     volatile uint32_t beepFramesLeft = 0;
@@ -1885,6 +1964,7 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
             if (gAud.inFlight > 0) gAud.inFlight--;
         }
         gAud.writesDone++;
+        __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
         if (ans.status != 0u) gAud.writeErrs++;
         return;
     }
@@ -1919,6 +1999,81 @@ void ensureGprChannelRegistered() {
         const OpdGlinkClient cb = { gprStateCb, gprRecvCb };
         gGprChan = opd2515_glink_register(OPD_EDGE_ADSP, "adsp_apps", 512u, 20u, 0, &cb, nullptr);
     }
+}
+
+// ---- ADSP "glink_ssr" channel + QMI SSCTL peer SSR coordination ----
+OpdGlinkHandle *gAdspSsrChan = nullptr;
+volatile bool gAdspSsrUp = false;
+uint32_t gAdspSsrSeq = 0u;
+volatile uint32_t gAdspSsrDoneSeq = 0u;
+
+void adspGlinkSsrStateCb(void *, int up) {
+    __atomic_store_n(&gAdspSsrUp, up != 0, __ATOMIC_RELEASE);
+}
+
+void adspGlinkSsrRecvCb(void *, const uint8_t *data, uint32_t len) {
+    uint32_t seq = 0u;
+    if (opd2515_rproc::decodeGlinkSsrCleanupDone(data, len, &seq)) {
+        __atomic_store_n(&gAdspSsrDoneSeq, seq, __ATOMIC_RELEASE);
+    }
+}
+
+void ensureAdspGlinkSsrRegistered() {
+    if (!gAdspSsrChan) {
+        const OpdGlinkClient cb = { adspGlinkSsrStateCb, adspGlinkSsrRecvCb };
+        gAdspSsrChan = opd2515_glink_register(OPD_EDGE_ADSP, "glink_ssr", 128u, 4u, 0, &cb, nullptr);
+    }
+}
+
+__attribute__((noinline))
+void notifyAdspGlinkSsr(const char *subsysName) {
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted || !gAdspSsrChan ||
+        !__atomic_load_n(&gAdspSsrUp, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint8_t msg[opd2515_rproc::kGlinkSsrDoCleanupBytes];
+    const uint32_t seq = ++gAdspSsrSeq;
+    const uint32_t n = opd2515_rproc::encodeGlinkSsrDoCleanup(seq, subsysName, msg);
+    if (!n) return;
+    const uint64_t t0 = mach_absolute_time();
+    if (opd2515_glink_send(gAdspSsrChan, msg, n) != 0) {
+        sm8845_usbcon_printf("[rproc] WARNING: ADSP glink_ssr DO_CLEANUP('%s') seq=%u enqueue failed\r\n",
+                             subsysName, seq);
+        return;
+    }
+    pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
+    const bool done = waitUntil(1000u, [&] {
+        return __atomic_load_n(&gAdspSsrDoneSeq, __ATOMIC_ACQUIRE) == seq;
+    });
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    sm8845_usbcon_printf("[rproc] ADSP glink_ssr DO_CLEANUP('%s') seq=%u -> %s (%llu ms)\r\n",
+                         subsysName, seq, done ? "CLEANUP_DONE" : "TIMEOUT",
+                         (unsigned long long)(ns / 1000000ULL));
+}
+
+__attribute__((noinline))
+void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven) {
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted) return;
+    uint16_t txn = 0u;
+    const int rc = opd2515_sensors_ssctl_begin(subsysName, event, driven, &txn);
+    if (rc == -19) return; // ADSP IPCRTR / SSCTL (0x002b) not yet discovered
+    if (rc != 0) {
+        sm8845_usbcon_printf("[rproc] WARNING: ADSP SSCTL('%s', ev=%u) send failed rc=%d\r\n",
+                             subsysName, event, rc);
+        return;
+    }
+    const uint64_t t0 = mach_absolute_time();
+    pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
+    uint16_t res = 0xffffu, err = 0xffffu;
+    const bool ok = waitUntil(500u, [&] {
+        return opd2515_sensors_ssctl_poll(txn, &res, &err) != 0;
+    });
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    sm8845_usbcon_printf("[rproc] ADSP SSCTL('%s', ev=%u) txn=%u -> %s (res=%u err=%u, %llu ms)\r\n",
+                         subsysName, event, txn, ok ? "OK" : "TIMEOUT",
+                         res, err, (unsigned long long)(ns / 1000000ULL));
 }
 
 bool sendArSync(const uint8_t *pkt, uint32_t n, const char *label, ArAnswer *outAns = nullptr) {
@@ -2437,6 +2592,7 @@ bool runAudioStart() {
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.nextSlot = 0;
     gAud.inFlight = 0;
+    __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(opd2515AudioSink);
@@ -2800,7 +2956,12 @@ void wpssIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
                 1u, 7u, 1u, dstPort, 0u, 20u, srcNode, srcPort,
                 7u, 1u, dstPort, 0u, 0u
             };
-            (void)opd2515_glink_send(gWpssIpcrtrChan, res, sizeof(res));
+            if (opd2515_glink_send(gWpssIpcrtrChan, res, sizeof(res)) != 0) {
+                if (!opd2515_rproc::qrtrResumeQueuePush(&gWpssResumeQ, srcNode, srcPort, dstPort)) {
+                    sm8845_usbcon_printf("[rproc] WARNING: WPSS QRTR RESUME_TX retry queue full (drops=%u)\r\n",
+                                         gWpssResumeQ.drops);
+                }
+            }
         }
         WpssQrtrDataCb cb = __atomic_load_n(&gWpssQrtrDataCb, __ATOMIC_ACQUIRE);
         uint32_t payLen = (32u + size <= len) ? size : (len - 32u);
@@ -2817,26 +2978,42 @@ void wpssIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
 }
 
 void runWpssStop() {
-    sm8845_usbcon_printf("\r\n[rproc] === Clean WPSS Stop (SMP2P stop -> PAS_SHUTDOWN(6) -> AOSS wpss=off) ===\r\n");
+    sm8845_usbcon_printf("\r\n[rproc] === Clean WPSS Stop (SSCTL -> SMP2P -> PAS_SHUTDOWN(6) -> glink_ssr -> AOSS) ===\r\n");
+    // 1. Notify ADSP BEFORE_SHUTDOWN("wpss") (Linux sysmon_stop order)
+    notifyAdspSsctl("wpss", opd2515_rproc::kSsctlBeforeShutdown, opd2515_rproc::kSsctlDrivenForced);
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
     if (e.p2p.out && e.stopEntry >= 0) {
-        if (qcom_smp2p_update(&e.p2p, e.stopEntry, 1u, 1u)) { // master-kernel stop bit
-            kickEdgeSmp2p(e);
+        if (opd2515_rproc::shouldWaitWpssStopAck(e.slaveBits)) {
+            if (qcom_smp2p_update(&e.p2p, e.stopEntry, 1u, 1u)) { // master-kernel stop bit
+                kickEdgeSmp2p(e);
+            }
+            waitUntil(1000, [&] {
+                serviceEdgeSmp2p(e);
+                return (e.slaveBits & opd2515_rproc::kSmp2pStopAck) != 0; // stop-ack
+            });
+            sm8845_usbcon_printf("[rproc] WPSS SMP2P stop-ack slave=0x%x\r\n", e.slaveBits);
+        } else {
+            sm8845_usbcon_printf("[rproc] WPSS already fatal/stopped (slave=0x%x), skipping 1000ms stop-ack wait\r\n",
+                                 e.slaveBits);
         }
-        waitUntil(1000, [&] {
-            serviceEdgeSmp2p(e);
-            return (e.slaveBits & (1u << 3)) != 0; // stop-ack
-        });
-        sm8845_usbcon_printf("[rproc] WPSS SMP2P stop-ack slave=0x%x\r\n", e.slaveBits);
     }
     ScmResult sr = callScm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasWpss, 0, 0);
     sm8845_usbcon_printf("[rproc] PAS_SHUTDOWN(wpss=6): x0=%lld\r\n", (long long)sr.x0);
+    // WPSS is now powered OFF: clear pt[14] SMEM GLINK descriptor + TX FIFO, then tell ADSP
+    // via "glink_ssr" DO_CLEANUP("wpss") + SSCTL AFTER_SHUTDOWN to tear down pt[15] (WPSS<->ADSP)
+    // so fresh WPSS never hits glink_core_intent.c:874 and ADSP never deadlocks on stale pt[15]!
+    resetEdgeGlinkSmem(e);
+    notifyAdspGlinkSsr("wpss");
+    notifyAdspSsctl("wpss", opd2515_rproc::kSsctlAfterShutdown, opd2515_rproc::kSsctlDrivenForced);
     qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: wpss, val: off}");
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
     }
     e.glinkStarted = false;
     e.handedOver = false;
+    e.booting = false;
+    e.sawResetClear = true;
+    e.brokenLogged = false;
     __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
     bzero(&e.p2p, sizeof(e.p2p));
     e.stopEntry = -1;
@@ -2849,6 +3026,7 @@ void runWpssStop() {
     gWpssInWlanLast = 0u;
     gWpssInSocWakeLast = 0u;
     bzero(&e.glink, sizeof(e.glink));
+    opd2515_rproc::qrtrResumeQueueReset(&gWpssResumeQ);
     if (gWpssIpcrtrChan) {
         IOLockLock(gClientLock);
         gWpssIpcrtrChan->glink = nullptr;
@@ -2880,14 +3058,36 @@ void runQmpSendCmd() {
 __attribute__((noinline))
 bool runWpssBringup() {
     const bool ok = startWpssFirmware();
+    gEdges[OPD_EDGE_WPSS].booting = false;
     gWpssTickets.complete(ok);
     return ok;
+}
+
+bool isAudioRunning() {
+    return __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void serviceBackgroundPeers() {
+    if (gEdges[OPD_EDGE_ADSP].glinkStarted) {
+        applyEdgeClients(gEdges[OPD_EDGE_ADSP]);
+        serviceEdgeGlink(gEdges[OPD_EDGE_ADSP]);
+    }
+    if (gEdges[OPD_EDGE_SOCCP].glinkStarted) {
+        applyEdgeClients(gEdges[OPD_EDGE_SOCCP]);
+        serviceEdgeGlink(gEdges[OPD_EDGE_SOCCP]);
+    }
+    if (!gInAudioPump && __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE)) {
+        gInAudioPump = true;
+        audioPumpTick();
+        gInAudioPump = false;
+    }
 }
 
 void runWpssRestart() {
     runWpssStop();
     voteWpssRails(0, 0);
-    IOSleep(250);
+    // Cooperative 250 ms cooldown: keeps ADSP audio/sensors & SOCCP GLINK active instead of raw IOSleep(250)!
+    (void)waitUntil(250u, [] { return false; });
     gWpssForceColdBoot = true;
     runWpssBringup();
 }
@@ -4731,6 +4931,21 @@ extern "C" int opd2515_audio_sleep(int sleeping) {
         IOSleep(10);
     }
     return -60;
+}
+
+extern "C" void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
+                                        uint8_t *out_aud_running, uint32_t *out_aud_inflight,
+                                        uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
+                                        uint64_t *out_aud_overruns, uint32_t *out_glink_dropped) {
+    const EdgeState &adsp = gEdges[OPD_EDGE_ADSP];
+    if (out_glink_up)        *out_glink_up        = (adsp.glinkStarted && adsp.glink.version_agreed) ? 1u : 0u;
+    if (out_glink_broken)    *out_glink_broken    = adsp.glink.broken ? 1u : 0u;
+    if (out_aud_running)     *out_aud_running     = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (out_aud_inflight)    *out_aud_inflight    = gAud.inFlight;
+    if (out_aud_done)        *out_aud_done        = gAud.writesDone;
+    if (out_aud_last_done_ms)*out_aud_last_done_ms= __atomic_load_n(&gAud.lastWriteDoneMs, __ATOMIC_ACQUIRE);
+    if (out_aud_overruns)    *out_aud_overruns    = __atomic_load_n(&gAud.sinkOverruns, __ATOMIC_RELAXED);
+    if (out_glink_dropped)   *out_glink_dropped   = adsp.glink.dropped;
 }
 
 extern "C" void opd2515_rproc_dp_audio_allow(int allow) {

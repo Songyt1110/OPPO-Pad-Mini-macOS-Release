@@ -4427,9 +4427,17 @@ bool wifiAwdlDoStart(uint32_t freqMhz) {
         sm8845_usbcon_printf("[awdl] WMI VDEV 1 BSS peer created (status=0)\r\n");
     }
 
-    // 2. Start or Restart vdev 1 on target social channel (prefer 5 GHz VHT80 per stock seq 736, fallback HT20)
-    uint32_t cfreq1 = vht80CenterFreqMhz(freqMhz);
+    // 2. Start or Restart vdev 1 on target social channel (prefer 5 GHz VHT80 when SCC/disconnected/non-overlapping;
+    //    cap to HT20 when en0 & awdl0 share the same 80 MHz block on different primary channels)
+    const bool staActive = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u);
+    const bool allowVht80 = opd2515_awdl::awdlShouldUseVht80(freqMhz, staActive, gWifi.connFreqMhz);
+    uint32_t cfreq1 = allowVht80 ? vht80CenterFreqMhz(freqMhz) : 0u;
     bool tryVht80 = (cfreq1 != 0u);
+    if (!allowVht80 && vht80CenterFreqMhz(freqMhz) != 0u) {
+        sm8845_usbcon_printf("[awdl] single-MAC MCC (en0=%u MHz != awdl=%u MHz, ovl80=%u): capping vdev 1 to HT20\r\n",
+                             gWifi.connFreqMhz, freqMhz,
+                             opd2515_awdl::awdlHasOverlapping80MhzBlock(freqMhz, staActive, gWifi.connFreqMhz) ? 1u : 0u);
+    }
     uint32_t pmode = tryVht80 ? kWmiPhyMode11acVht80 : ((freqMhz >= 5000u) ? 4u : 5u);
     bool startOk = false;
     for (uint32_t attempt = 0; attempt < 2u; ++attempt) {
@@ -4528,8 +4536,11 @@ bool wifiAwdlRecoverVdev() {
         gWifi.awdlVdevUp = false;
     }
     memset(gWifi.awdlOffSlotBusy, 0, sizeof(gWifi.awdlOffSlotBusy));
-    uint32_t cfreq1 = gWifi.awdlVht80 ? vht80CenterFreqMhz(freqMhz) : 0u;
+    const bool staActive = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u);
+    const bool allowVht80 = opd2515_awdl::awdlShouldUseVht80(freqMhz, staActive, gWifi.connFreqMhz);
+    uint32_t cfreq1 = (gWifi.awdlVht80 && allowVht80) ? vht80CenterFreqMhz(freqMhz) : 0u;
     uint32_t pmode = (cfreq1 != 0u) ? kWmiPhyMode11acVht80 : ((freqMhz >= 5000u) ? 4u : 5u);
+    gWifi.awdlVht80 = (cfreq1 != 0u);
     gWifi.gotAwdlVdevStartResp = false;
     gWifi.awdlVdevStartStatus = 0xffu;
     uint32_t slen = buildWmiVdevStartCmd(gWifi.awdlCmdScratch, 1u, freqMhz, pmode, nullptr, 0u, 100u, 0u, cfreq1);
@@ -4753,6 +4764,18 @@ void wifiAwdlTickWorker(uint64_t nowMs) {
 
     // Pause AWDL TX while vdev 0 is running an off-channel background scan or actively joining (AUTH/ASSOC/KEYS)!
     if (gWifi.scanActive || (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) return;
+
+    // Single-MAC WCN7750 MCC guard: if AWDL started in VHT80 before en0 joined a different primary
+    // channel inside the same 80 MHz block (e.g. en0@5785 vs awdl0@5745), downgrade vdev 1 in-place
+    // to HT20 so PHY0 never oscillates between conflicting overlapping subbands.
+    const bool staUpForAwdl = (gWifi.staState >= OPD_STA_UP && gWifi.connFreqMhz != 0u);
+    if (opd2515_awdl::awdlNeedsBwReconcile(gWifi.awdlEnabled, gWifi.awdlVdevUp, gWifi.awdlVht80,
+                                           gWifi.awdlFreqMhz, staUpForAwdl, gWifi.connFreqMhz)) {
+        const bool ok = wifiAwdlRecoverVdev();
+        sm8845_usbcon_printf("[awdl] MCC reconcile vdev1 VHT80->HT20 (en0=%u MHz, awdl=%u MHz) -> ok=%u bw=%u\r\n",
+                             gWifi.connFreqMhz, gWifi.awdlFreqMhz, ok ? 1u : 0u, gWifi.awdlVht80 ? 80u : 20u);
+        nowMs = wifiNowMs();
+    }
 
     // Self-healing watchdog: if WPSS ever discards >= 6 consecutive vdev 1 Mgmt TX frames (e.g., after off-channel
     // scan completion), cleanly bounce VDEV_DOWN->STOP->START->UP in-place while preserving peers & service TLVs!

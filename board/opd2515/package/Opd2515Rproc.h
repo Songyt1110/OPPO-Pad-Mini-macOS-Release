@@ -92,6 +92,10 @@ int  opd2515_adsp_send_gpr_raw(const uint8_t *pkt, uint32_t len);
 int  opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_dsp_addr, uint32_t *out_map_handle);
 void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t bytes, uint32_t status));
 uint32_t opd2515_adsp_get_cb7_fsr(void);
+void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
+                             uint8_t *out_aud_running, uint32_t *out_aud_inflight,
+                             uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
+                             uint64_t *out_aud_overruns, uint32_t *out_glink_dropped);
 
 // A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
 void opd2515_rproc_dp_audio_allow(int allow);
