@@ -245,7 +245,15 @@ void dogSet(uint32_t mode) {
 }
 void dogThread(void *, wait_result_t) {
     for (;;) {
-        if (gDog == 1u && (gHang == 0u || gSleeping == 0u)) (void)smcCall(kVwdtPing, 0, 0, nullptr, nullptr);
+        // While a guard is armed only the sleep's own code feeds it: a wake that hangs must run into it although this thread lives.
+        if (gDog == 1u && gGuardArmed == 0u) {
+            uint64_t ctl = 0, since = 0;
+            const int32_t fed = smcCall(kVwdtPing, 0, 0, nullptr, nullptr), told = smcCall(kVwdtStatus, 0, 0, &ctl, &since);
+            if (gGuardArmed == 0u && (fed != 0 || (told == 0 && since > kDogFeedMs / 2u))) {   // or it would restart a healthy tablet every minute
+                IOLog("opd2515 watchdog: cannot be fed (%d, %d, %llu ms), switched off\n", fed, told, since);
+                dogSet(0u);
+            }
+        }
         IOSleep(kDogFeedMs);
     }
 }
@@ -1196,6 +1204,7 @@ extern "C" void opd2515_sleep_init(void) {
         thread_t feeder = nullptr;
         if (kernel_thread_start(dogThread, nullptr, &feeder) == KERN_SUCCESS) thread_deallocate(feeder);
         else dogSet(0u);
+        IOLog("opd2515 watchdog: %s, rc=%d, %u ms\n", gDog != 0u && gDogRc == 0 ? "on" : "OFF", gDogRc, kDogMs);
         if (IODeviceMemory *mem = IODeviceMemory::withRange(kGicrPhys, kGicrCores * kGicrStride)) {   // both stay for good
             IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) | kIOMapInhibitCache);
             gGicr = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
