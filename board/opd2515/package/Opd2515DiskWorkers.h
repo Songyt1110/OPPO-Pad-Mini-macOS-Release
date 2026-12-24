@@ -47,9 +47,10 @@ constexpr uint64_t kPage = 4096u;
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/storage/IOStorage.h>
 
-extern "C" volatile int opd2515_disk_async_kb = 256;   // kern.opd2515.disk_async_kb
-extern "C" volatile int opd2515_disk_zero_copy = 1;    // kern.opd2515.disk_zero_copy
-extern "C" volatile uint64_t opd2515_disk_zero_count[2] = {};   // requests without a copy, requests that needed one although it was asked for
+// Defined in Opd2515RootWindows.cpp.
+extern "C" volatile int opd2515_disk_async_kb;          // kern.opd2515.disk_async_kb
+extern "C" volatile int opd2515_disk_zero_copy;         // kern.opd2515.disk_zero_copy
+extern "C" volatile uint64_t opd2515_disk_zero_count[2];   // requests without a copy, requests that needed one although it was asked for
 extern "C" int opd2515_store_pages(uint64_t rel, uint32_t blocks, const uint64_t *pages, int write, int fua);
 
 // The memory of a request, one physical address per 4 KB. false: it is not made of whole pages.
@@ -64,6 +65,7 @@ inline bool opd2515_disk_pages(IOMemoryDescriptor *buffer, uint64_t bytes, uint6
 }
 
 struct Opd2515DiskJob {
+    void *disk;
     IOMemoryDescriptor *buffer;
     uint64_t offset, bytes, entered, waited;
     IOStorageCompletion done;
@@ -71,17 +73,15 @@ struct Opd2515DiskJob {
 
 struct Opd2515DiskWorkers {
     static constexpr unsigned kThreads = 4u;
-    using Run = void (*)(void *disk, const Opd2515DiskJob &job);
+    using Run = void (*)(const Opd2515DiskJob &job);
     IOLock *lock = nullptr;
     opd2515_disk::JobRing<Opd2515DiskJob, 32u> ring;
-    void *disk = nullptr;
     Run run = nullptr;
     unsigned up = 0u;
 
-    // Once, before the first request in direct mode. The disk lives as long as the system.
-    void start(void *owner, Run how) {
+    // Once, before the first request. The threads stay; so do the disks they serve.
+    void start(Run how) {
         if (lock || !(lock = IOLockAlloc())) return;
-        disk = owner;
         run = how;
         for (unsigned i = 0u; i < kThreads; ++i) {
             thread_t t = THREAD_NULL;
@@ -91,8 +91,8 @@ struct Opd2515DiskWorkers {
         }
     }
     // false: the caller does it (small, switched off, no thread, 32 are waiting already).
-    bool give(const Opd2515DiskJob &job) {
-        if (up == 0u || !opd2515_disk::forWorkers(job.bytes, opd2515_disk_async_kb)) return false;
+    bool give(const Opd2515DiskJob &job, int limitKb) {
+        if (up == 0u || !opd2515_disk::forWorkers(job.bytes, limitKb)) return false;
         IOLockLock(lock);
         const bool ok = ring.push(job);
         if (ok) IOLockWakeup(lock, &ring, true);
@@ -106,7 +106,7 @@ struct Opd2515DiskWorkers {
             IOLockLock(w->lock);
             while (!w->ring.pop(&job)) IOLockSleep(w->lock, &w->ring, THREAD_UNINT);
             IOLockUnlock(w->lock);
-            w->run(w->disk, job);
+            w->run(job);
         }
     }
 };

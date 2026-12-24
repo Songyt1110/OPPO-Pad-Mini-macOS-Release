@@ -31,6 +31,7 @@
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
+#include "Opd2515DiskWorkers.h"
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
@@ -57,6 +58,10 @@ volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+
+volatile int opd2515_disk_async_kb = 256;
+volatile int opd2515_disk_zero_copy = 1;
+volatile uint64_t opd2515_disk_zero_count[2] = {};
 }
 
 namespace {
@@ -345,6 +350,8 @@ struct VrootWindowOps {
     }
 };
 
+Opd2515DiskWorkers gWindowWorkers;   // for all windows
+
 }  // namespace
 
 class Opd2515RootWindow : public IOBlockStorageDevice {
@@ -375,6 +382,7 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
     unsigned acquireBuf(unsigned char **outBuf);
     void releaseBuf(unsigned slot);
     IOReturn readVerified(uint64_t sector, uint32_t bytes, unsigned char *buf);
+    void serve(const Opd2515DiskJob &job);
     bool cachedEnvelopeDigest(uint8_t out[kDigestBytes]) const;
     bool configureCachedTable(const uint8_t *manifest, uint64_t hashBytes, uint64_t at);
     void cachedTableUndo();
@@ -628,6 +636,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         if (!snapshotPool[i]) return false;
     }
     poolInUseMask = 0;
+    gWindowWorkers.start([](const Opd2515DiskJob &job) { static_cast<Opd2515RootWindow *>(job.disk)->serve(job); });
     return true;
 }
 
@@ -760,6 +769,17 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
         count > capacity - block || buffer->getLength() < count * 512) return kIOReturnBadArgument;
     if (buffer->getDirection() != kIODirectionIn) return kIOReturnNotWritable;
 
+    // Reading, checking and copying one piece of a file while the next is on its way: Opd2515DiskWorkers.h. The check makes every byte dearer
+    // than on the Data disk, so smaller requests are worth handing over.
+    const Opd2515DiskJob job = {this, buffer, block * 512, count * 512, 0, 0, *completion};
+    if (!gWindowWorkers.give(job, opd2515_disk_async_kb / 4)) serve(job);
+    return kIOReturnSuccess;
+}
+
+void Opd2515RootWindow::serve(const Opd2515DiskJob &job)
+{
+    IOMemoryDescriptor *const buffer = job.buffer;
+    const uint64_t block = job.offset / 512, count = job.bytes / 512;
     uint64_t actual = 0;
     IOReturn result = kIOReturnNotReady;
     const uint32_t seq = __atomic_add_fetch(&traceReads, 1u, __ATOMIC_RELAXED);
@@ -783,8 +803,7 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
               seq, label, (unsigned long long)block, (unsigned long long)count,
               result, (unsigned long long)actual);
     }
-    completion->action(completion->target, completion->parameter, result, actual);
-    return kIOReturnSuccess;
+    job.done.action(job.done.target, job.done.parameter, result, actual);
 }
 
 void Opd2515RootWindow::free()

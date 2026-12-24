@@ -3069,7 +3069,7 @@ ram_block_patches = [
      '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;\n  Opd2515DiskWorkers workers;\n  void runJob(const Opd2515DiskJob &job);'),
     ('          stageFree = (1u << stageCount) - 1;',
      '          stageFree = (1u << stageCount) - 1;\n'
-     '          workers.start(this, [](void *disk, const Opd2515DiskJob &job) { static_cast<NativeRamBlock *>(disk)->runJob(job); });'),
+     '          workers.start([](const Opd2515DiskJob &job) { static_cast<NativeRamBlock *>(job.disk)->runJob(job); });'),
     ('              if (!self->sparse.pages[i]) {\n'
      '                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));',
      '              if (!self->sparse.pages[i]) {\n'
@@ -3170,8 +3170,8 @@ for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'
     require(old in job_body, f'NativeRamBlock direct request: {old} missing')
     job_body = job_body.replace(old, new)
 ram_block_patched = (ram_block_patched[:job_at] +
-                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
-                     '    if (!workers.give(job)) runJob(job);\n' + ram_block_patched[job_end:])
+                     '    const Opd2515DiskJob job = {this, buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
+                     '    if (!workers.give(job, opd2515_disk_async_kb)) runJob(job);\n' + ram_block_patched[job_end:])
 method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
 require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
 ram_block_patched = ram_block_patched.replace(method_at, 'void NativeRamBlock::runJob(const Opd2515DiskJob &job)\n{\n'

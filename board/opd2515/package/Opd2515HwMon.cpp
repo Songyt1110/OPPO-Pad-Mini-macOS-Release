@@ -1183,7 +1183,7 @@ static void registerSysctls() {
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "OPD2515 platform sleep counters and last wake reason");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep, for tests: 0 off, 1 hypervisor, 2 SoC");
     regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
-    regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more are done by threads of their own; 0: by the caller");
+    regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more (system volume: a quarter of it) are done by threads of their own; 0: by the caller");
     regChild(&gOidScreenWait, "screen_wait", kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: run one console line (tests on battery)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
