@@ -256,7 +256,6 @@ class Opd2515Battery : public IOPMPowerSource {
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
     volatile uint32_t inputHeld = 0, goingToSleep = 0, guardReq = 0;
-    volatile int32_t  iclUa = -1;
     uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
     opd2515_plug::Plug plug = {};                  // work loop only
     uint64_t plugReadAt = 0ULL;
@@ -272,6 +271,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
     volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off
     volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
+    opd2515_guard::Supply supply = { 0u, -1 };
     bool wasUp = false;
     bool published = false;
 
@@ -450,11 +450,12 @@ struct Opd2515Battery : BatteryPollFixture {
         l.plugOff = plug.off;
         l.atLimit = chgLimit.paused;
         l.sleeping = __atomic_load_n(&goingToSleep, __ATOMIC_ACQUIRE) != 0u;
+        if (!l.plug && guard.plug) __atomic_store_n(&fcWatch, 0u, __ATOMIC_RELEASE);   // the next plug need not be a wall charger
         l.newTemp = goodAt[kIdxTemp] != guardSaw[0];
         l.newCurr = goodAt[kIdxCurr] != guardSaw[1];
         guardSaw[0] = goodAt[kIdxTemp];
         guardSaw[1] = goodAt[kIdxCurr];
-        l.iclUa = __atomic_load_n(&iclUa, __ATOMIC_ACQUIRE);
+        l.iclUa = __atomic_load_n(&supply.iclUa, __ATOMIC_ACQUIRE);
         if (plug.tripped && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
         l.s = t.watch;
         const uint32_t ev = guardStep(guard, l);
@@ -600,6 +601,8 @@ struct Opd2515Battery : BatteryPollFixture {
 
     // An answer. The value stays when a later question gets none: how old it is decides what it is still good for.
     void storeSample(unsigned idx, int32_t val) {
+        // A plug that is changed within half a second need not be seen without VBUS: the charger's type is sought anew all the same.
+        if ((idx == kIdxOnline || idx == kIdxUsbIn) && val == 0 && vals[idx] != 0 && goodAt[idx] != 0u) opd2515_guard::supplyGone(supply);
         vals[idx] = val;
         validMask |= 1u << idx;
         goodAt[idx] = nowMs() | 1u;
@@ -656,6 +659,7 @@ public:
         w.hidden = tempWatch.hidden;
         if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
         if (has(11)) out->vbusMv    = vals[11] / 1000;
+        out->vbusAtMs = goodAt[11];
         if (has(12)) out->ibusMa    = vals[12] / 1000;
         if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
@@ -673,7 +677,10 @@ public:
         if (up == wasUp) return;
         wasUp = up;
         resetPoll();
-        if (!up) forgetSamples();
+        if (!up) {
+            forgetSamples();
+            opd2515_guard::supplyGone(supply);   // a firmware that starts again has forgotten what was agreed
+        }
         if (up) {
             chanUpCnt++;
             sendEnableNotif();
@@ -1490,9 +1497,12 @@ public:
         if (__atomic_exchange_n(&inputHeld, on, __ATOMIC_ACQ_REL) != on) requestGuard();
     }
 
-    void setIcl(int32_t ua) {
-        if (__atomic_exchange_n(&iclUa, ua, __ATOMIC_ACQ_REL) != ua) requestGuard();
+    void setIcl(int32_t ua, uint32_t when) {
+        const int32_t was = __atomic_load_n(&supply.iclUa, __ATOMIC_ACQUIRE);
+        if (!opd2515_guard::supplyAgree(supply, ua, when) || was != ua) requestGuard();
     }
+
+    uint32_t supplyCount() const { return __atomic_load_n(&supply.count, __ATOMIC_ACQUIRE); }
 
     bool inputIsOff() const {
         const opd2515_guard::Keep &k = guard.k[opd2515_guard::kInput];
@@ -1839,9 +1849,10 @@ extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusM
     if (gBattery) gBattery->setFastChgInfo(active, vbusMv, ibusMa);
 }
 
-extern "C" void opd2515_battery_watch(uint32_t on) {
-    if (gBattery) gBattery->setFastWatch(on != 0u ? 1u : 0u);
+extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) {
+    if (gBattery && (on == 0u || gBattery->supplyCount() == when)) gBattery->setFastWatch(on != 0u ? 1u : 0u);
 }
+extern "C" uint32_t opd2515_battery_supply(void) { return gBattery ? gBattery->supplyCount() : 0u; }
 
 extern "C" void opd2515_battery_set_pumps(uint32_t on) {
     if (gBattery) gBattery->setPumps(on != 0u ? 1u : 0u);
@@ -1851,8 +1862,8 @@ extern "C" void opd2515_battery_hold_input(uint32_t on) {
     if (gBattery) gBattery->holdInput(on != 0u ? 1u : 0u);
 }
 extern "C" int opd2515_battery_input_is_off(void) { return gBattery && gBattery->inputIsOff() ? 1 : 0; }
-extern "C" void opd2515_battery_set_icl(int32_t ua) {
-    if (gBattery) gBattery->setIcl(ua);
+extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {
+    if (gBattery) gBattery->setIcl(ua, when);
 }
 extern "C" int opd2515_battery_before_sleep(void) { return gBattery ? gBattery->beforeSleep() : 0; }
 extern "C" void opd2515_battery_after_sleep(void) {

@@ -55,6 +55,32 @@ static inline void keepAnswer(Keep &k, int32_t res) {
     k.tries = 0u;
 }
 
+// ---- What was agreed with the charger that is plugged in ----
+// The charging thread agrees with it at its own pace, the battery driver sees when VBUS or the charger's type goes away. What was agreed
+// before is worth nothing for whatever comes next, also when the thread was busy meanwhile.
+struct Supply {
+    volatile uint32_t count;   // so often has it gone away
+    volatile int32_t  iclUa;   // the input current, -1 = none agreed
+};
+static inline void supplyGone(Supply &s) {
+    (void)__atomic_add_fetch(&s.count, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s.iclUa, -1, __ATOMIC_SEQ_CST);
+}
+// when: the count at which the thread has begun to agree. False: that charger is gone, no current is agreed.
+static inline bool supplyAgree(Supply &s, int32_t ua, uint32_t when) {
+    if (ua >= 0 && __atomic_load_n(&s.count, __ATOMIC_SEQ_CST) != when) return false;
+    __atomic_store_n(&s.iclUa, ua, __ATOMIC_SEQ_CST);
+    if (ua < 0 || __atomic_load_n(&s.count, __ATOMIC_SEQ_CST) == when) return true;
+    __atomic_store_n(&s.iclUa, -1, __ATOMIC_SEQ_CST);
+    return false;
+}
+// The thread does not see every change: it sleeps after a session, asks the firmware, waits for a hot battery. It compares two counts.
+struct PlugSeen { uint32_t supply, unplugs; };
+enum PlugNews : uint8_t { kPlugSame = 0, kPlugAway, kPlugOther };   // Away: the charger was gone for a moment, the plug still in
+static inline PlugNews plugNews(const PlugSeen &seen, const PlugSeen &now) {
+    return now.unplugs != seen.unplugs ? kPlugOther : now.supply != seen.supply ? kPlugAway : kPlugSame;
+}
+
 // ---- The guard ----
 enum Setting : uint8_t { kVolt = 0, kCurr, kOutput, kInput, kSettings };   // in the order in which they are sent: the limits before the current
 static inline uint32_t settingProp(unsigned i) {
@@ -182,7 +208,8 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
     const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
-    if (inputOff || l.iclUa >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : l.iclUa);
+    const int32_t icl = l.plug ? l.iclUa : -1;
+    if (inputOff || icl >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : icl);
     return ev;
 }
 

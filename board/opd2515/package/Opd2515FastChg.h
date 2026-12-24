@@ -50,13 +50,16 @@ void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t
 enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u };
 uint32_t opd2515_battery_charging_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
-void opd2515_battery_watch(uint32_t on);       // 1: every 500 ms what charging decides by, because a session may begin
+// So often have VBUS or the charger's type gone away. What is agreed with a charger names the count it began with ("when") and is refused
+// when that charger is gone.
+uint32_t opd2515_battery_supply(void);
+void opd2515_battery_watch(uint32_t on, uint32_t when);   // 1: every 500 ms what charging decides by, because a session may begin
 void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
 // The switches and limits of ordinary charging (properties 5, 66, 70, 104) belong to the battery driver, which sends them until the firmware
 // has confirmed them (Opd2515ChargeGuard.h).
 void opd2515_battery_hold_input(uint32_t on);  // 1: direct charging, the charger's input stays off whoever wants it back
 int  opd2515_battery_input_is_off(void);       // confirmed
-void opd2515_battery_set_icl(int32_t ua);      // agreed with a PD charger, -1 = none
+void opd2515_battery_set_icl(int32_t ua, uint32_t when);   // agreed with a PD charger, -1 = none
 int  opd2515_battery_before_sleep(void);       // a last look and everything confirmed; 1 = there is a charger
 void opd2515_battery_after_sleep(void);
 int  opd2515_battery_guard_line(char *out, uint32_t size);

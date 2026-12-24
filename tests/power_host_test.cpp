@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 
 using namespace opd2515_power;
@@ -1251,6 +1252,32 @@ static void testPlug() {
     assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
 }
 
+// VBUS or the charger's type goes away: counted with the answer that says so, not at the end of a cycle, and the agreed current is gone.
+static void testSupply() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    const uint32_t n = b.supply.count;
+    b.storeSample(kIdxUsbIn, 1);
+    b.storeSample(kIdxOnline, 1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n && opd2515_guard::supplyAgree(b.supply, 3000000, n));
+    b.storeSample(kIdxVolt, 0);
+    assert(b.supply.count == n);
+    // Pulled and put back within half a second: there is VBUS at every look, but the type is not known any more.
+    b.storeSample(kIdxOnline, 0);
+    b.storeSample(kIdxUsbIn, 1);
+    assert(b.supply.count == n + 1u && b.supply.iclUa == -1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n + 1u);
+    b.storeSample(kIdxUsbIn, 0);
+    assert(b.supply.count == n + 2u);
+    // The charger's processor starts again.
+    assert(opd2515_guard::supplyAgree(b.supply, 2000000, n + 2u));
+    b.setChannelUp(false);
+    assert(b.supply.count == n + 3u && b.supply.iclUa == -1);
+}
+
 // What fast charging decides by: read often enough, dated, and gone together with the channel.
 static void testFreshness() {
     using namespace opd2515_watch;
@@ -1330,6 +1357,7 @@ static void testFreshness() {
 int main() {
     battery_test::testPoll();
     battery_test::testPlug();
+    battery_test::testSupply();
     battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;

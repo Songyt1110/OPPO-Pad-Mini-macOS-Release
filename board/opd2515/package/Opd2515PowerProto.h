@@ -29,6 +29,7 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    uint64_t vbusAtMs;     // when vbusMv was read, 0 = never
     opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
 };
 

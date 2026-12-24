@@ -1469,6 +1469,23 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     return p;
 }
 
+// Is the voltage still there that was agreed with a PD charger? One that starts anew, or a plug pulled and put back quickly, is at 5 V again,
+// and nobody has to tell. Two readings from after the agreement.
+constexpr uint32_t kPdSettleMs = 2000u;
+constexpr uint8_t  kPdLowTimes = 3u;   // so often may an agreed voltage be lost, then the charger stays at 5 V until the plug is pulled
+struct PdLow {
+    uint64_t readAt;
+    uint8_t  looks, times;
+};
+static inline bool pdVoltageGone(PdLow &p, uint32_t agreedMv, uint64_t agreedAt, int32_t vbusMv, uint64_t readAt) {
+    if (agreedMv <= 5000u || readAt == p.readAt || readAt < agreedAt + kPdSettleMs) return false;
+    p.readAt = readAt;
+    if (vbusMv < 3500 || static_cast<uint32_t>(vbusMv) * 2u >= agreedMv + 5000u) { p.looks = 0u; return false; }   // below: no VBUS at all
+    if (++p.looks < 2u) return false;
+    p.looks = 0u;
+    return true;
+}
+
 static inline uint32_t ppsAlignMv(uint32_t mv) {
     return (mv / kPpsStepMv) * kPpsStepMv;
 }

@@ -525,6 +525,20 @@ static void testUsbPdAndPpsPolicy(void) {
     const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
 
+    // The charger is at 5 V again and nobody has told: two readings, taken later than the agreement and not the same one twice.
+    PdLow low = {};
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 11000u));          // from before it was up
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 15000u) && !pdVoltageGone(low, 9000u, 10000u, 5010, 15000u));
+    assert(pdVoltageGone(low, 9000u, 10000u, 5010, 20000u));
+    low = {};
+    for (uint64_t at = 15000u; at < 900000u; at += 5000u) {
+        assert(!pdVoltageGone(low, 9000u, 10000u, at % 10000u == 0u ? 5010 : 8600, at));   // one odd reading, and a charger that sags
+        PdLow none = {};
+        assert(!pdVoltageGone(none, 0u, 10000u, 5010, at) && !pdVoltageGone(none, 5000u, 10000u, 5010, at + 1u));   // nothing agreed
+    }
+    low = {};
+    assert(!pdVoltageGone(low, 12000u, 10000u, 0, 15000u) && !pdVoltageGone(low, 12000u, 10000u, 0, 20000u));   // no VBUS: the plug's edge tells it
+
     // 6. PPS pre-positioning & closed-loop voltage-step regulation
     assert(ppsComputePrePosMv(4000u, 5000u, 11000u) == 8200u);
     assert(ppsComputePrePosMv(4450u, 5000u, 20000u) == 9100u);

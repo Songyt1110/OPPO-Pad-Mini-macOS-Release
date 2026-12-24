@@ -197,6 +197,58 @@ void testInputDuringSession() {
     assert(s.fw.v[kInput] == 2000000);
 }
 
+// What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
+void testPlugChange() {
+    // The thread looks every 500 ms, after a session after 3 s, at a hot battery after 15 s; asleep on, asleep off, in all phases.
+    const uint32_t kBlindMs[] = { 500u, 3000u, 15000u }, kAwayMs[] = { 300u, 1500u, 10000u };
+    for (const uint32_t blind : kBlindMs) for (const uint32_t away : kAwayMs) for (uint32_t phase = 0u; phase < blind; phase += blind / 5u) {
+        Sim s;
+        Supply u = { 0u, -1 };
+        PlugSeen seen = {}, now = {};
+        s.l.plug = true;                                       // a PD charger, 9 V and 3 A
+        assert(supplyAgree(u, 3000000, seen.supply));
+        s.l.iclUa = u.iclUa;
+        s.steps(4u, 500u);
+        assert(s.fw.v[kInput] == 3000000);
+        uint32_t look = s.l.now + phase;                       // the thread's next look
+        const uint32_t out = s.l.now + 1000u, in = out + away;  // a computer's port comes after it
+        bool gone = false, second = false, thread = false;
+        for (int i = 0; i < 400; ++i) {
+            const uint32_t t = s.l.now + 100u;
+            if (!gone && t >= out) { gone = true; supplyGone(u); now.supply = u.count; now.unplugs++; s.l.plug = false; }
+            if (!second && t >= in) { second = true; s.l.plug = true; }
+            if (t >= look) {
+                look = t + 500u;
+                if (plugNews(seen, now) == kPlugOther) thread = true;   // it forgets the old charger's profiles, too
+                else if (!thread) (void)supplyAgree(u, 3000000, seen.supply);   // still at work for the old one
+                seen = now;
+            }
+            s.l.iclUa = u.iclUa;
+            s.step(100u);
+            if (second) assert(s.fw.v[kInput] == -1);
+        }
+        assert(gone && second && thread && u.count == 1u);
+    }
+    // Agreeing takes a while: the charger may go before it, in the middle, or after it.
+    Supply u = { 7u, -1 };
+    supplyGone(u);
+    assert(!supplyAgree(u, 3000000, 7u) && u.iclUa == -1);
+    assert(supplyAgree(u, 3000000, 8u) && u.iclUa == 3000000);
+    supplyGone(u);
+    assert(u.iclUa == -1 && u.count == 9u);
+    assert(supplyAgree(u, -1, 0u));                            // nothing agreed is always true
+    // VBUS is away for a moment and the plug still in: only what was agreed goes, not what was learned about the adapter.
+    assert(plugNews({ 3u, 1u }, { 4u, 1u }) == kPlugAway && plugNews({ 3u, 1u }, { 4u, 2u }) == kPlugOther && plugNews({ 3u, 1u }, { 3u, 1u }) == kPlugSame);
+    // Without a plug there is no agreement either.
+    Sim n;
+    n.l.plug = true;
+    n.l.iclUa = 3000000;
+    n.step();
+    n.l.plug = false;
+    n.step();
+    assert(n.fw.v[kInput] == -1);
+}
+
 void testNoTemperature() {
     Sim s;
     s.l.plug = true;
@@ -289,6 +341,7 @@ int main() {
     testLimitsCountOnlyWhenConfirmed();
     testChargeLimitHolds();
     testInputDuringSession();
+    testPlugChange();
     testNoTemperature();
     testPowerOff();
     testSleep();
