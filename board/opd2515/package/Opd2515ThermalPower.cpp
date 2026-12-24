@@ -770,6 +770,15 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     }
 }
 
+// How long a core of this cluster has been fully busy with the screen dark. A load that fills 1.15 GHz still shows 57 % at 2.0: keep it above half.
+static uint32_t darkBusyMs(uint32_t d, uint32_t busyPm, bool dark, uint64_t nowAbs) {
+    static uint64_t since[kScmiMaxDomains] = {};
+    if (!dark || busyPm < (since[d] != 0ULL ? 500u : 900u)) { since[d] = 0ULL; return 0u; }
+    if (since[d] == 0ULL) since[d] = nowAbs;
+    const uint64_t ms = absDeltaMs(nowAbs, since[d]);
+    return ms < 60000ULL ? static_cast<uint32_t>(ms) : 60000u;
+}
+
 __attribute__((noinline))
 static uint32_t govTickBgCap(bool uiActive) {
     const uint32_t q0 = opd2515_cluster_qos_mask(0);
@@ -1148,7 +1157,8 @@ static void govTickOnce() {
             gGov.cfg[d].allowBoost = !pacedOff && (d == 1u) && turbo &&
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
-                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+                thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff,
+                d, darkBusyMs(d, busiest[d], pacedOff, nowAbs));
             const uint32_t prev  = gGov.dom[d].curIdx;
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],

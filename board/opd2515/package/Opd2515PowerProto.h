@@ -678,10 +678,14 @@ struct CpuGovConfig {
 
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
+// With the screen dark: 1.2 GHz for the short work of a waiting machine. Work that goes on (an export, a download being unpacked) gets the clocks
+// Android's urcc service allows with the screen off: 2016 MHz on the middle cores, 2476.8 MHz on the big ones.
+constexpr uint32_t kDarkBusyMs = 300u;
 inline uint32_t screenOffCeiling(const ScmiPerfLevel *levels, uint32_t count,
-                                 uint32_t ceiling, bool off) {
+                                 uint32_t ceiling, bool off, uint32_t domain = 0u, uint32_t busyMs = 0u) {
     if (!off) return ceiling;
-    const uint32_t cap = scmiLevelAtMostKhz(levels, count, 1200000u);
+    const uint32_t khz = busyMs < kDarkBusyMs ? 1200000u : domain == 0u ? 2016000u : 2476800u;
+    const uint32_t cap = scmiLevelAtMostKhz(levels, count, khz);
     return cap < ceiling ? cap : ceiling;
 }
 

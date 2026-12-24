@@ -965,6 +965,10 @@ int main() {
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);
     assert(screenOffCeiling(opp,4,3,false)==3 && screenOffCeiling(opp,4,0,true)==0);
+    ScmiPerfLevel dk[5] = {};   // dark: 1.2 GHz at first, Android's screen-off clocks for work that goes on, never above the thermal ceiling
+    dk[0].khz = 384000; dk[1].khz = 1152000; dk[2].khz = 2016000; dk[3].khz = 2476800; dk[4].khz = 3800000;
+    assert(screenOffCeiling(dk,5,4,true,0u,299u)==1 && screenOffCeiling(dk,5,4,true,0u,300u)==2 && screenOffCeiling(dk,5,4,true,1u,300u)==3);
+    assert(screenOffCeiling(dk,5,1,true,1u,9000u)==1 && screenOffCeiling(dk,5,4,false,1u,0u)==4);
     testTsensV2();
     testScmiPerf();
     testBatteryAndFbPerf();
