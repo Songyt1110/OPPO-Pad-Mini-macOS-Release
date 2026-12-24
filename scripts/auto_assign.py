@@ -73,7 +73,7 @@ APPLE_ECOSYSTEM_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^tests/awdl_host_test\.cpp$"),
     # Keychain / AppleKeyStore (AKS) / Apple ID identity
     re.compile(r"^board/opd2515/package/(KeyStoreProbe\.cpp|Opd2515KeyStore\w+\.(h|cpp))$"),
-    re.compile(r"^tests/keystore_(config|state|token)_host_test\.cpp$"),
+    re.compile(r"^tests/keystore_(config|state|token|refkey)_host_test\.cpp$"),
     # Apple system ecosystem materialization
     re.compile(r"^tools/tablet/opd-materialize-library-apple\.sh$"),
 )

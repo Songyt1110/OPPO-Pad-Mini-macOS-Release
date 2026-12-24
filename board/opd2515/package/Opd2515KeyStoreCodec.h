@@ -3,7 +3,7 @@
 // Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
 //
 // What the software key store calls share: the DER of libaks, HMAC-SHA256 and PBKDF2-HMAC-SHA512. No kernel headers, so that
-// tests/keystore_token_host_test.cpp compiles the same code.
+// tests/keystore_token_host_test.cpp and tests/keystore_refkey_host_test.cpp compile the same code.
 // Adapted from drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), with the
 // working buffers moved off the stack: a driver function has 512 bytes here.
 #pragma once

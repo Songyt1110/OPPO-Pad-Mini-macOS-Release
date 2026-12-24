@@ -7,10 +7,11 @@
 //   74..78, 84, 85   SecureToken: checking and changing a password (Opd2515KeyStoreToken.h)
 //   75 with context  the same check for a dialog that asks for an administrator
 //   142              internal state, for holders of com.apple.keystore.info: the answer of call 17
+//   43               reference keys of identityservicesd, akd and ctkd (Opd2515KeyStoreRefKey.h)
 //   sudo sysctl kern.opd2515_aks_calls=<bits>, kern.opd2515_aks_user=<rule> (Opd2515KeyStoreSwitch.h), kern.opd2515_aks_state
 // Passwords and keys live in one heap block for the time of a call and are never logged.
 // The kernel side follows drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), PR
-// #294 and #415 by snwct.
+// #294, #415 and #416 by snwct.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -26,12 +27,51 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
+#include "Opd2515KeyStoreRefKey.h"
 #include "Opd2515KeyStoreSwitch.h"
 #include "Opd2515KeyStoreToken.h"
 
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 extern "C" uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, IOReturn *rc);
 extern "C" void opd2515_aks_calls_init(void);
+
+// Curves and KEMs of Apple's com.apple.kec.corecrypto in the same kernel collection. The kernel links two archives of its own with these
+// names, so the build gives Apple's another one: opd2515_cc_<name>, from corecrypto-26C5035r.json.
+extern "C" {
+struct ccec_cp;
+struct ccrng_state;
+struct cckem_info;
+const ccec_cp *opd2515_cc_ccec_cp_256(void);
+const ccec_cp *opd2515_cc_ccec_cp_384(void);
+ccrng_state *opd2515_cc_ccrng(int *error);
+int opd2515_cc_ccec_compact_generate_key(const ccec_cp *cp, ccrng_state *rng, void *key);
+void opd2515_cc_ccec_x963_export(int full, void *out, void *key);
+int opd2515_cc_ccec_x963_import_priv(const ccec_cp *cp, size_t n, const void *in, void *key);
+int opd2515_cc_ccec_x963_import_pub(const ccec_cp *cp, size_t n, const void *in, void *key);
+int opd2515_cc_ccec_compact_import_pub(const ccec_cp *cp, size_t n, const void *in, void *key);
+int opd2515_cc_ccec_sign(void *key, size_t digestBytes, const uint8_t *digest, size_t *n, void *signature, ccrng_state *rng);
+int opd2515_cc_ccecdh_compute_shared_secret(void *mine, void *theirs, size_t *n, uint8_t *secret, ccrng_state *rng);
+const cckem_info *opd2515_cc_cckem_kyber768(void);
+const cckem_info *opd2515_cc_cckem_kyber1024(void);
+const cckem_info *opd2515_cc_cckem_mlkem768(void);
+const cckem_info *opd2515_cc_cckem_mlkem1024(void);
+size_t opd2515_cc_cckem_sizeof_full_ctx(const cckem_info *info);
+size_t opd2515_cc_cckem_sizeof_pub_ctx(const cckem_info *info);
+size_t opd2515_cc_cckem_pubkey_nbytes_info(const cckem_info *info);
+size_t opd2515_cc_cckem_privkey_nbytes_info(const cckem_info *info);
+size_t opd2515_cc_cckem_encapsulated_key_nbytes_info(const cckem_info *info);
+size_t opd2515_cc_cckem_shared_key_nbytes_info(const cckem_info *info);
+void opd2515_cc_cckem_full_ctx_init(void *ctx, const cckem_info *info);
+void opd2515_cc_cckem_pub_ctx_init(void *ctx, const cckem_info *info);
+void *opd2515_cc_cckem_public_ctx(void *ctx);
+int opd2515_cc_cckem_generate_key(void *ctx, ccrng_state *rng);
+int opd2515_cc_cckem_encapsulate(const void *ctx, size_t cipherBytes, uint8_t *cipher, size_t n, uint8_t *secret, ccrng_state *rng);
+int opd2515_cc_cckem_decapsulate(const void *ctx, size_t cipherBytes, const uint8_t *cipher, size_t n, uint8_t *secret);
+int opd2515_cc_cckem_export_pubkey(const void *ctx, size_t *n, uint8_t *key);
+int opd2515_cc_cckem_export_privkey(const void *ctx, size_t *n, uint8_t *key);
+int opd2515_cc_cckem_import_pubkey(const cckem_info *info, size_t n, const uint8_t *key, void *ctx);
+int opd2515_cc_cckem_import_privkey(const cckem_info *info, size_t n, const uint8_t *key, void *ctx);
+}
 
 using namespace opd2515_aks;
 
@@ -42,7 +82,7 @@ const char kDiskKeyProperty[] = "no-effaceable-storage";
 
 // Why a call never reached the shared code, apart from its own counters.
 struct GlueCounts {
-    uint32_t off, noEntitlement, noAdmin, badShape, badInput, noMemory, noRoom, noAcm, acmRefused;
+    uint32_t off, noEntitlement, noAdmin, badShape, badInput, noMemory, noRoom, noAcm, acmRefused, noRandom, badSizes;
 };
 
 struct State {
@@ -53,6 +93,7 @@ struct State {
     uint8_t refused[16];
     UserRule rule;
     TokenCounts token;
+    RefCounts ref;
     GlueCounts glue;
     struct sysctl_oid oidCalls, oidUser, oidState;
 } gAks;
@@ -135,6 +176,12 @@ struct Env {
     }
 
     int32_t addCredential(const uint8_t *frame, size_t n);
+
+    bool makeKey(Algorithm a, uint8_t *pair);
+    bool sign(Algorithm a, const uint8_t *pair, Slice digest, uint8_t *signature, size_t &length);
+    bool agree(Algorithm a, const uint8_t *pair, Slice peer, uint8_t *secret);
+    bool encapsulate(Algorithm a, Slice peer, uint8_t *cipher, uint8_t *secret);
+    bool decapsulate(Algorithm a, const uint8_t *priv, Slice cipher, uint8_t *secret);
 };
 
 // What AppleCredentialManager's performCommandV3 takes as its last argument. -2 is the kernel; without it the credential is refused.
@@ -258,6 +305,116 @@ OPD_AKS_CALL IOReturn tokenRequest(uint32_t selector, IOExternalMethodArguments 
     return kIOReturnSuccess;
 }
 
+// ---- the arithmetic of call 43 ---------------------------------------------------------------------------------------------------
+
+constexpr size_t kCurveContext = 512;      // ccec_full_ctx of P-384 needs 208
+constexpr size_t kMostKemContext = 32768;
+
+ccrng_state *randomSource() {
+    int err = 0;
+    ccrng_state *rng = opd2515_cc_ccrng(&err);
+    if (rng && !err) return rng;
+    bump(gAks.glue.noRandom);
+    return nullptr;
+}
+
+const ccec_cp *curveOf(Algorithm a) { return a == Algorithm::kP256 ? opd2515_cc_ccec_cp_256() : opd2515_cc_ccec_cp_384(); }
+
+// Null when corecrypto's sizes are not those of FIPS 203 that the shared code works with.
+OPD_AKS_CALL const cckem_info *kemOf(Algorithm a) {
+    const cckem_info *i = a == Algorithm::kKyber768 ? opd2515_cc_cckem_kyber768() : a == Algorithm::kKyber1024 ? opd2515_cc_cckem_kyber1024()
+                        : a == Algorithm::kMlKem768 ? opd2515_cc_cckem_mlkem768() : a == Algorithm::kMlKem1024 ? opd2515_cc_cckem_mlkem1024()
+                                                                                                                : nullptr;
+    const KeySizes z = sizesOf(a);
+    if (i && opd2515_cc_cckem_pubkey_nbytes_info(i) == z.pub && opd2515_cc_cckem_privkey_nbytes_info(i) == z.priv &&
+        opd2515_cc_cckem_encapsulated_key_nbytes_info(i) == z.cipher && opd2515_cc_cckem_shared_key_nbytes_info(i) == z.secret &&
+        opd2515_cc_cckem_sizeof_full_ctx(i) <= kMostKemContext && opd2515_cc_cckem_sizeof_pub_ctx(i) <= kMostKemContext) return i;
+    bump(gAks.glue.badSizes);
+    return nullptr;
+}
+
+OPD_AKS_CALL bool makeKemKey(Algorithm a, uint8_t *pair, ccrng_state *rng) {
+    const cckem_info *info = kemOf(a);
+    const KeySizes z = sizesOf(a);
+    size_t pub = z.pub, priv = z.priv;
+    Secret ctx;
+    if (!info || !ctx.alloc(opd2515_cc_cckem_sizeof_full_ctx(info))) return false;
+    opd2515_cc_cckem_full_ctx_init(ctx.data, info);
+    return !opd2515_cc_cckem_generate_key(ctx.data, rng) &&
+           !opd2515_cc_cckem_export_pubkey(opd2515_cc_cckem_public_ctx(ctx.data), &pub, pair) && pub == z.pub &&
+           !opd2515_cc_cckem_export_privkey(ctx.data, &priv, pair + z.pub) && priv == z.priv;
+}
+
+OPD_AKS_CALL bool Env::makeKey(Algorithm a, uint8_t *pair) {
+    ccrng_state *rng = randomSource();
+    if (!rng) return false;
+    if (!sizesOf(a).curve) return makeKemKey(a, pair, rng);
+    Secret ctx;
+    if (!ctx.alloc(kCurveContext) || opd2515_cc_ccec_compact_generate_key(curveOf(a), rng, ctx.data)) return false;
+    opd2515_cc_ccec_x963_export(1, pair, ctx.data);   // 04 | x | y | k, tells of no error
+    return pair[0] == 0x04;
+}
+
+OPD_AKS_CALL bool Env::sign(Algorithm a, const uint8_t *pair, Slice digest, uint8_t *signature, size_t &length) {
+    ccrng_state *rng = randomSource();
+    const KeySizes z = sizesOf(a);
+    Secret ctx;
+    return rng && ctx.alloc(kCurveContext) && !opd2515_cc_ccec_x963_import_priv(curveOf(a), z.pub + z.priv, pair, ctx.data) &&
+           !opd2515_cc_ccec_sign(ctx.data, digest.len, digest.data, &length, signature, rng);
+}
+
+OPD_AKS_CALL bool Env::agree(Algorithm a, const uint8_t *pair, Slice peer, uint8_t *secret) {
+    ccrng_state *rng = randomSource();
+    const KeySizes z = sizesOf(a);
+    size_t n = z.secret;
+    Secret mine, theirs;
+    if (!rng || !mine.alloc(kCurveContext) || !theirs.alloc(kCurveContext)) return false;
+    const int err = peer.len == z.priv ? opd2515_cc_ccec_compact_import_pub(curveOf(a), peer.len, peer.data, theirs.data)
+                                       : opd2515_cc_ccec_x963_import_pub(curveOf(a), peer.len, peer.data, theirs.data);
+    return !err && !opd2515_cc_ccec_x963_import_priv(curveOf(a), z.pub + z.priv, pair, mine.data) &&
+           !opd2515_cc_ccecdh_compute_shared_secret(mine.data, theirs.data, &n, secret, rng) && n == z.secret;
+}
+
+OPD_AKS_CALL bool Env::encapsulate(Algorithm a, Slice peer, uint8_t *cipher, uint8_t *secret) {
+    ccrng_state *rng = randomSource();
+    const cckem_info *info = kemOf(a);
+    const KeySizes z = sizesOf(a);
+    Secret ctx;
+    if (!rng || !info || !ctx.alloc(opd2515_cc_cckem_sizeof_pub_ctx(info))) return false;
+    opd2515_cc_cckem_pub_ctx_init(ctx.data, info);
+    return !opd2515_cc_cckem_import_pubkey(info, peer.len, peer.data, ctx.data) &&
+           !opd2515_cc_cckem_encapsulate(ctx.data, z.cipher, cipher, z.secret, secret, rng);
+}
+
+OPD_AKS_CALL bool Env::decapsulate(Algorithm a, const uint8_t *priv, Slice cipher, uint8_t *secret) {
+    const cckem_info *info = kemOf(a);
+    const KeySizes z = sizesOf(a);
+    Secret ctx;
+    if (!info || !ctx.alloc(opd2515_cc_cckem_sizeof_full_ctx(info))) return false;
+    opd2515_cc_cckem_full_ctx_init(ctx.data, info);
+    return !opd2515_cc_cckem_import_privkey(info, z.priv, priv, ctx.data) &&
+           !opd2515_cc_cckem_decapsulate(ctx.data, cipher.len, cipher.data, z.secret, secret);
+}
+
+OPD_AKS_CALL IOReturn refRequest(IOExternalMethodArguments *a) {
+    if (a->scalarInputCount != 1 || !a->scalarInput || a->scalarOutputCount != 0) {
+        bump(gAks.glue.badShape);
+        return kIOReturnBadArgument;
+    }
+    const RefRights who{entitled("com.apple.keystore.access-keychain-keys"), entitled("com.apple.keystore.sik.access"),
+                        static_cast<uint32_t>(kauth_cred_getuid(kauth_cred_get()))};
+    Secret in, work;
+    IOReturn rc = readInput(a, in, kMaxRefDer);
+    if (rc != kIOReturnSuccess) { bump(gAks.glue.badInput); return rc; }
+    if (!work.alloc(sizeof(RefWork<Env>))) { bump(gAks.glue.noMemory); return kIOReturnNoMemory; }
+    RefWork<Env> &w = *reinterpret_cast<RefWork<Env> *>(work.data);
+    RefCounts n{};
+    Env env;
+    rc = refCall<Env>(env, w, n, a->scalarInput[0], who, Slice{in.data, in.size});
+    addCounts(gAks.ref, n);
+    return rc == kIOReturnSuccess ? writeAnswer(a, w.out, w.outLen) : rc;
+}
+
 IORegistryEntry *defaultsNode() { return IORegistryEntry::fromPath("/defaults", gIODTPlane); }
 
 // apfs.kext wraps the container's key bag with a key from effaceable storage, which this tablet does not have, unless this property is
@@ -354,6 +511,8 @@ OPD_AKS_CALL void describe(Text &t) {
     t.add("room", g.noRoom);
     t.add("no_acm", g.noAcm);
     t.add("acm", g.acmRefused);
+    t.add("random", g.noRandom);
+    t.add("sizes", g.badSizes);
 }
 
 OPD_AKS_CALL void describeToken(Text &t) {
@@ -371,12 +530,29 @@ OPD_AKS_CALL void describeToken(Text &t) {
     t.add("mode", c.unknownMode);
 }
 
+OPD_AKS_CALL void describeRef(Text &t) {
+    const RefCounts &c = gAks.ref;
+    t.add("\nref_key:");
+    t.add("done", c.done);
+    t.add("entitlement", c.noRight);
+    t.add("scope", c.badScope);
+    t.add("der", c.badDer);
+    t.add("type", c.badKeyType);
+    t.add("class", c.badClass);
+    t.add("blob", c.badBlob);
+    t.add("mac", c.badMac);
+    t.add("crypto", c.cryptoFailed);
+    t.add("room", c.noRoom);
+    t.add("op", c.unknownOp);
+}
+
 int sysctlState(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!isRoot()) return EPERM;
     Text *t = static_cast<Text *>(IOMallocZeroData(sizeof(Text)));
     if (!t) return ENOMEM;
     describe(*t);
     describeToken(*t);
+    describeRef(*t);
     const int err = SYSCTL_OUT(req, t->data, t->n + 1);
     IOFreeData(t, sizeof(Text));
     return err;
@@ -409,7 +585,7 @@ uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, I
         if (args->scalarInputCount != 1 || !args->scalarInput) { bump(gAks.glue.badShape); *rc = kIOReturnBadArgument; return kAnswered; }
         return kCallExtendedState;
     }
-    *rc = tokenRequest(selector, args, calls);
+    *rc = selector == kCallRefKey ? refRequest(args) : tokenRequest(selector, args, calls);
     return kAnswered;
 }
 

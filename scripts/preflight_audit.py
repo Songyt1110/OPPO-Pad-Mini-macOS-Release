@@ -61,6 +61,7 @@ DISK_RING_HOST_TEST_CPP = ROOT / "tests/disk_ring_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 KEYSTORE_TOKEN_HOST_TEST_CPP = ROOT / "tests/keystore_token_host_test.cpp"
+KEYSTORE_REFKEY_HOST_TEST_CPP = ROOT / "tests/keystore_refkey_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
@@ -718,6 +719,7 @@ def gate_c_host_unit_test(
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("keystore_token_host_test", KEYSTORE_TOKEN_HOST_TEST_CPP),
+        ("keystore_refkey_host_test", KEYSTORE_REFKEY_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
