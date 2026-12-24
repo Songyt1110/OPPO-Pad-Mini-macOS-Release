@@ -619,6 +619,53 @@ private:
     }
 };
 
+// Messages from the touch controller to the pen (its timing, a change of the radio frequency, its size). Each has to reach the pen, in order;
+// OPPO's driver keeps 32 and wakes the service that sends them on. Here the reader waits in the kernel, so a few are enough. The same message once
+// more within 100 ms is dropped: the pen gets it no more often than when it was fetched ten times a second.
+struct PenUplinkRing {
+    static constexpr uint32_t kSlots = 8u, kMax = 32u, kSameMs = 100u;
+    struct Msg {
+        uint32_t seq = 0;
+        uint32_t ms  = 0;
+        uint8_t  len = 0;
+        uint8_t  data[kMax] = {};
+    };
+    Msg      msg[kSlots];
+    uint32_t seq  = 0;              // of the newest one; 0: none yet
+    uint32_t same = 0;              // dropped: the newest one again
+    uint32_t bad  = 0;              // dropped: no sensible length
+
+    bool put(const uint8_t *d, uint32_t n, uint32_t nowMs) {
+        if (!d || n == 0u || n > kMax) { ++bad; return false; }
+        const Msg &old = msg[seq % kSlots];
+        if (seq != 0u && old.len == n && penAge(nowMs, old.ms) < kSameMs) {
+            uint32_t i = 0u;
+            while (i < n && old.data[i] == d[i]) ++i;
+            if (i == n) { ++same; return false; }
+        }
+        Msg &m = msg[++seq % kSlots];
+        m.seq = seq;
+        m.ms = nowMs;
+        m.len = static_cast<uint8_t>(n);
+        for (uint32_t i = 0u; i < n; ++i) m.data[i] = d[i];
+        return true;
+    }
+    // A reader that knows none yet passes ~0: only what comes from now on.
+    uint32_t from(uint32_t seen) const { return seen > seq ? seq : seen; }
+    // The oldest one after `seen` that is still there.
+    bool next(uint32_t seen, Msg &out) const {
+        if (seen >= seq) return false;
+        const uint32_t oldest = seq > kSlots ? seq - kSlots + 1u : 1u;
+        out = msg[(seen + 1u > oldest ? seen + 1u : oldest) % kSlots];
+        return true;
+    }
+    bool newest(Msg &out) const {
+        if (seq == 0u) return false;
+        out = msg[seq % kSlots];
+        return true;
+    }
+};
+
 static inline void encodeStylusReport(const StylusSample &s, uint8_t out[kStylusReportLen]) {
     uint8_t flags = 0u;
     if (s.inRange) {

@@ -433,6 +433,31 @@ static void testReasons() {
     }
 }
 
+// Messages from the controller to the pen: each one, in order, also when several come between two readings.
+static void testUplinkRing() {
+    PenUplinkRing r;
+    PenUplinkRing::Msg m;
+    assert(!r.next(0, m) && !r.newest(m));
+    for (uint8_t i = 1; i <= 3; ++i) { const uint8_t d[4] = {6, i, 0, 0}; r.put(d, 4, 100u + i); }
+    uint32_t seen = 0;
+    for (uint8_t i = 1; i <= 3; ++i) {
+        assert(r.next(seen, m) && m.seq == i && m.len == 4 && m.data[1] == i && m.ms == 100u + i);
+        seen = m.seq;
+    }
+    assert(!r.next(seen, m));
+    assert(r.newest(m) && m.seq == 3);
+    for (uint8_t i = 4; i <= 20; ++i) { const uint8_t d[4] = {6, i, 0, 0}; r.put(d, 4, 100u + i); }
+    assert(r.next(seen, m) && m.seq == 13 && m.data[1] == 13);  // eight are kept
+    assert(r.from(~0u) == 20 && r.from(5) == 5 && !r.next(r.from(~0u), m));
+    // The controller repeats itself in every frame: once each 100 ms, as often as it was fetched before.
+    const uint8_t again[4] = {7, 1, 2, 3};
+    for (uint32_t ms = 1000; ms < 1200; ms += 8) r.put(again, 4, ms);
+    assert(r.seq == 22 && r.same == 23);
+    const uint8_t big[40] = {};
+    r.put(big, 33, 0); r.put(big, 0, 0); r.put(nullptr, 4, 0);  // refused
+    assert(r.seq == 22 && r.bad == 3);
+}
+
 int main() {
     testBlePressureScaling();
     testIsqrt();
@@ -445,6 +470,7 @@ int main() {
     testBusyDriver();
     testControllerRestartEndsLine();
     testReasons();
-    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + contact holds + HID ID 8 ASan+UBSan 100%% OK)\n");
+    testUplinkRing();
+    std::printf("  PASS: stylus_host_test (GT9966 type=0x05 848/778/1234B live vectors + IQ centroid + tilt + filter + contact holds + uplink ring + HID ID 8 ASan+UBSan 100%% OK)\n");
     return 0;
 }

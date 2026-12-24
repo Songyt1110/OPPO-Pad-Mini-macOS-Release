@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/errno.h>
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchIdle.h"
@@ -738,14 +739,12 @@ static volatile uint32_t gPenUplinkCnt   = 0;
 static volatile uint32_t gPenLastType    = 0;
 static volatile uint32_t gPenLastLen     = 0;
 static volatile uint32_t gPenLastFlags   = 0;
-static volatile uint32_t gPenUplinkSeq   = 0;
-static volatile uint32_t gPenUplinkLen   = 0;
-static uint8_t           gPenUplinkBuf[32] = {};
-// Shared between the touch thread, which sees the frames, and the sysctl of the pen bridge, which brings the pressure.
+// Shared between the touch thread, which sees the frames, and the sysctls of the pen bridge, which bring the pressure and wait for messages.
 struct PenLink {
     IOLock *lock = nullptr;
     opd2515_stylus::StylusContact contact;
     opd2515_stylus::PenPressure   pressure;
+    opd2515_stylus::PenUplinkRing uplink;
 };
 static PenLink          *gPen            = nullptr;
 struct PenCmdSlot { uint8_t len; uint8_t data[16]; };
@@ -894,8 +893,9 @@ static void printPenLines(PenLink *pen) {
     IOLockLock(pen->lock);
     const StylusContact &c = pen->contact;
     const PenPressure &p = pen->pressure;
-    sm8845_usbcon_printf("[touch] penline lines=%u bridge_max=%ums dips=firm:%u/light:%u/max:%ums press_gap=%ums stalls=%u/max:%ums hold=%u/%u/%u/%u/%u\r\n",
+    sm8845_usbcon_printf("[touch] penline lines=%u bridge_max=%ums dips=firm:%u/light:%u/max:%ums press_gap=%ums stalls=%u/max:%ums uplink=%u/same:%u/bad:%u hold=%u/%u/%u/%u/%u\r\n",
                          c.downs, c.bridgeMaxMs, p.dips[0], p.dips[1], p.dipMaxMs, p.gapMaxMs, c.stalls, c.stallMaxMs,
+                         pen->uplink.seq, pen->uplink.same, pen->uplink.bad,
                          c.hold.lightMs, c.hold.firmMs, c.hold.lostMs, c.hold.pressedMs, c.hold.quietMs);
     for (uint32_t k = kLossNone + 1u; k < kLossKinds; ++k) {
         if ((c.frames[k] | c.bridged[k] | c.ups[k]) == 0u) continue;
@@ -1609,16 +1609,18 @@ static int opd2515TouchUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "penstat") == 0) {
         PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+        opd2515_stylus::PenUplinkRing::Msg ul{};
         uint32_t press = 0u;
         if (pen) {
             IOLockLock(pen->lock);
+            (void)pen->uplink.newest(ul);
             press = pen->pressure.value;
             IOLockUnlock(pen->lock);
         }
         sm8845_usbcon_printf("\r\n[touch] penstat frames=%u valid=%u emit=%u comp=%u inR=%u tip=%u xy=(%u,%u) tilt=(%d,%d) press=%u uplink=%u ul_seq=%u ul_len=%u last=t:0x%02x/f:0x%02x/l:%u trace=%u pclk=%u ppalm=%u\r\n",
                              gPenFrameCnt, gStylusValidCnt, gStylusEmitCnt, gPenCompCnt, gStylusLastInR, gStylusLastTip,
                              gStylusLastX, gStylusLastY, gStylusLastTx, gStylusLastTy, press,
-                             gPenUplinkCnt, gPenUplinkSeq, gPenUplinkLen,
+                             gPenUplinkCnt, ul.seq, ul.len,
                              gPenLastType, gPenLastFlags, gPenLastLen, gPenTrace,
                              opd2515_touch_hid_get_pen_click(), opd2515_touch_hid_get_pen_palm());
         if (pen) printPenLines(pen);
@@ -1836,6 +1838,18 @@ uint32_t penNowMs() {
     return static_cast<uint32_t>(ns / 1000000ULL);
 }
 
+// A message for the pen: whoever waits for it in opd2515_touch_pen_uplink_wait() gets it at once. The number of the newest one, 0: not taken.
+uint32_t postPenUplink(const uint8_t *d, uint32_t len) {
+    PenLink *const pen = gPen;
+    if (!pen) return 0u;
+    IOLockLock(pen->lock);
+    const bool taken = pen->uplink.put(d, len, penNowMs());
+    const uint32_t seq = pen->uplink.seq;
+    if (taken) IOLockWakeup(pen->lock, &pen->uplink, false);
+    IOLockUnlock(pen->lock);
+    return taken ? seq : 0u;
+}
+
 // To macOS, and into what `touch penstat` shows. `raw` is there when a frame caused it.
 void reportPen(const opd2515_stylus::StylusSample &o, const opd2515_stylus::StylusSample *raw, uint64_t atAbs) {
     uint8_t fl = 0u;
@@ -1866,10 +1880,8 @@ void penFrame(const uint8_t *fbuf, size_t len, uint64_t captureAbs) {
     if (opd2515_stylus::parseType05Frame(fbuf, len, pf)) {
         if (pf.compLen > 0u) gPenCompCnt = gPenCompCnt + 1u;
         if (pf.uplink && pf.uplinkLen >= 4u && pf.uplinkLen <= 32u) {
-            memcpy(gPenUplinkBuf, pf.uplink, pf.uplinkLen);
-            gPenUplinkLen = pf.uplinkLen;
             gPenUplinkCnt = gPenUplinkCnt + 1u;
-            __atomic_add_fetch(&gPenUplinkSeq, 1u, __ATOMIC_RELEASE);
+            (void)postPenUplink(pf.uplink, pf.uplinkLen);
         }
         opd2515_stylus::decodeStylusSample(pf, 0u, gStylusAmpScratch, raw);
         if (raw.valid) gStylusValidCnt = gStylusValidCnt + 1u;
@@ -1902,15 +1914,15 @@ static void extractPenUplink(const uint8_t *fbuf, size_t readLen) {
         const uint8_t t = fbuf[off + 1u];
         if (t < 0x05u || t > 0x07u) continue;
         if (!goodixChecksumValid(fbuf + off + 1u, len)) continue;
-        memcpy(gPenUplinkBuf, fbuf + off + 1u, len);
-        __atomic_store_n(&gPenUplinkLen, len, __ATOMIC_RELEASE);
-        const uint32_t seq = __atomic_add_fetch(&gPenUplinkSeq, 1u, __ATOMIC_ACQ_REL);
+        const uint8_t *const d = fbuf + off + 1u;
+        const uint32_t seq = postPenUplink(d, len);
+        if (seq == 0u) return;
         char hex[96];
         static const char kH[] = "0123456789abcdef";
         size_t pos = 0u;
         for (uint8_t i = 0u; i < len && pos + 3u < sizeof(hex); ++i) {
-            hex[pos++] = kH[gPenUplinkBuf[i] >> 4];
-            hex[pos++] = kH[gPenUplinkBuf[i] & 0x0fu];
+            hex[pos++] = kH[d[i] >> 4];
+            hex[pos++] = kH[d[i] & 0x0fu];
             hex[pos++] = ' ';
         }
         hex[pos] = '\0';
@@ -2943,11 +2955,39 @@ extern "C" void opd2515_touch_get_hwmon(uint8_t *outReady, uint32_t *outMode,
 }
 
 extern "C" uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outLen) {
-    const uint32_t seq = __atomic_load_n(&gPenUplinkSeq, __ATOMIC_ACQUIRE);
-    const uint32_t len = __atomic_load_n(&gPenUplinkLen, __ATOMIC_ACQUIRE);
-    if (out && len > 0u && len <= 32u) memcpy(out, gPenUplinkBuf, len);
-    if (outLen) *outLen = (len <= 32u) ? len : 0u;
-    return seq;
+    opd2515_stylus::PenUplinkRing::Msg m{};
+    if (PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE)) {
+        IOLockLock(pen->lock);
+        (void)pen->uplink.newest(m);
+        IOLockUnlock(pen->lock);
+    }
+    if (out) memcpy(out, m.data, m.len);
+    if (outLen) *outLen = m.len;
+    return m.seq;
+}
+
+// Waits for the message after `seen` (~0: the next one to come), up to timeoutMs (0 = no limit). *seq is its number; with nothing new *outLen is 0.
+extern "C" int opd2515_touch_pen_uplink_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *seq, uint32_t *ageMs, uint8_t out[32], uint32_t *outLen) {
+    PenLink *const pen = __atomic_load_n(&gPen, __ATOMIC_ACQUIRE);
+    if (!pen) return ENXIO;
+    int err = 0;
+    AbsoluteTime deadline = 0;
+    if (timeoutMs != 0u) clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
+    opd2515_stylus::PenUplinkRing::Msg m{};
+    IOLockLock(pen->lock);
+    seen = pen->uplink.from(seen);
+    while (!pen->uplink.next(seen, m)) {
+        const int rc = timeoutMs != 0u ? IOLockSleepDeadline(pen->lock, &pen->uplink, deadline, THREAD_ABORTSAFE)
+                                       : IOLockSleep(pen->lock, &pen->uplink, THREAD_ABORTSAFE);
+        if (rc == THREAD_TIMED_OUT) break;
+        if (rc != THREAD_AWAKENED) { err = EINTR; break; }
+    }
+    IOLockUnlock(pen->lock);
+    *seq = m.len != 0u ? m.seq : seen;
+    *ageMs = m.len != 0u ? opd2515_stylus::penAge(penNowMs(), m.ms) : 0u;
+    *outLen = m.len;
+    memcpy(out, m.data, sizeof(m.data));
+    return err;
 }
 
 extern "C" int opd2515_touch_pen_set_enable(int on) {
