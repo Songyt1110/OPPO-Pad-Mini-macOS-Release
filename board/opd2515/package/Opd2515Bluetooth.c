@@ -1782,6 +1782,17 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             wakeup((void *)&gCtrlUp);
             lck_mtx_unlock(gBtLock);
         }
+        /* A request for what is the case already is done. Left standing it keeps bt_worker_sleep_ms from ever sleeping: bluetoothd reads
+         * kern.qbt_power_on while the controller is started again after a deep sleep, and that boot request took a whole core until the next
+         * restart (2026-12-24). */
+        lck_mtx_lock(gBtLock);
+        if (gCtrlUp) {
+            gBootReq = false;
+        } else {
+            gStopReq = gScanReq = gLeTestReq = false;
+            gScoFcReq = -1;
+        }
+        lck_mtx_unlock(gBtLock);
         if (gScanReq && gCtrlUp) {
             gScanReq = false;
             run_passive_le_scan();
@@ -1950,7 +1961,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 bt_worker_sleep_ms(waitMs, hostTxPaused);
             }
         } else {
-            bt_worker_sleep_ms(100u, false);
+            bt_worker_sleep_ms(100u, true);     /* nothing can be sent now, bytes that wait are no reason to stay awake */
         }
     }
 }
