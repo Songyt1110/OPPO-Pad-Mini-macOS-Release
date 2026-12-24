@@ -557,6 +557,41 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
 }
 
+// oplus_chg_ufcs.c:4512-4570 with this tablet's device tree: over the limit eight times in a row, once a second, ends it.
+static void testDirectOver(void) {
+    assert(directMaxIbatMa(true, false) == 0x24b8);    // live.dts "oplus,ufcs_ibat_over_third"
+    assert(directMaxIbatMa(false, false) == 0x2c88);   // "oplus,pps_ibat_over_third"
+    assert(directMaxIbatMa(true, true) == 13600 && directMaxIbatMa(false, true) == 13600);   // "..._over_oplus"
+
+    // An adapter that keeps 4 A although told 2.
+    DirectOver o = {};
+    unsigned n = 0u;
+    while (directOverStep(o, 4000u, 2000u, 7000, 9400, 250u) == kOverNone) assert(++n < 100u);
+    assert(n == 31u);                                  // the 32nd quarter of a second
+    // The current comes down after a lower target: no reason to end.
+    o = {};
+    for (unsigned i = 0u; i < 400u; ++i) assert(directOverStep(o, i < 20u ? 4800u - i * 200u : 1100u, 1000u, 2000, 9400, 250u) == kOverNone);
+    // Battery current.
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverNone);
+    assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverBattery);
+    o = {};
+    for (n = 0u; n < 100u; ++n) assert(directOverStep(o, 4000u, 4000u, n % 8u == 7u ? 9400 : 9500, 9400, 1000u) == kOverNone);
+    // It empties while it should charge (UFCS_IBAT_LOW_MIN_SINGLE).
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverNone);
+    assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverBattery);
+}
+
+static void testBusUser(void) {
+    volatile uint32_t who = kBusFree;
+    assert(busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusConsole) && !busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusSession));
+}
+
 static void testSvoocKeep(void) {
     // Unplugged by hand: the contact says so at once.
     SvoocKeep k = {};
@@ -639,6 +674,8 @@ static void testSvoocDamagedFrames(void) {
 }
 
 int main(void) {
+    testDirectOver();
+    testBusUser();
     testSoccpFramingAndPdo();
     testSvoocKeep();
     testSvoocDamagedFrames();

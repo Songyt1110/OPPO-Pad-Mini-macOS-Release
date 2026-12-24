@@ -398,6 +398,8 @@ struct FastChgState {
     volatile uint32_t ppsOverrideActive = 0u;
     volatile uint32_t hwTouched = 0u;     // 1 if WAS4783 switched or CP armed/enabled
     volatile uint32_t sessionActive = 0u; // 1 while in SuperVOOC or PPS CP session
+    volatile uint32_t busUser = kBusFree;
+    DirectOver over = {};
     uint8_t masterId = kScId8547D;
     uint8_t slaveId  = kScId8547D;
     bool masterCpOn = false;
@@ -1683,6 +1685,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
     bool everCharged = false;
     uint32_t wayMa = kPpsHardMaxMa;          // what cable and plugs allow, UFCS only
     uint8_t deaf = 0u;
+    gFc.over = {};
 
     while (true) {
         IOSleep(200);
@@ -1804,6 +1807,14 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
             traceAppendLine("PPS TARGET %u->%umA (arm=%u curve=%u therm=%u)",
                             lastLoggedTgt, curTgt, arm, sessionCap, thermalCap);
             lastLoggedTgt = curTgt;
+        }
+        // Without a fresh reading the battery gets at most what comes out of the pumps.
+        const int32_t ibat = t.watch.ageMs[opd2515_watch::kCurr] <= 3000u ? t.ibatMa : static_cast<int32_t>(2u * totIb);
+        const DirectOverWhat over = directOverStep(gFc.over, totIb, curTgt, ibat, directMaxIbatMa(ufcs != nullptr, gChargeFast != 0u), dtMs);
+        if (over != kOverNone) {
+            traceAppendLine("PPS over: ib=%umA told %umA, battery %dmA", totIb, curTgt, ibat);
+            exitReason = over == kOverBus ? "adapter-does-not-follow" : "battery-current";
+            break;
         }
 
         uint32_t newMv = reqMv, newMa = reqMa;
@@ -1993,6 +2004,27 @@ void resetPerPlugState() {
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
 }
 
+// Every use of the pumps by the worker. False: UFCS did not come to charging.
+__attribute__((noinline))
+bool startSession(uint32_t mode, uint32_t arm) {
+    bool have = false;
+    for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) IOSleep(20);   // a console command is reading
+    if (!have) return true;
+    bool ok = true;
+    if (mode == kFcModeSvooc) {
+        runSvoocSession(static_cast<uint8_t>(arm));
+    } else if (mode == kFcModePps) {
+        BbI2cBus pumpBus;
+        runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel, pumpBus, nullptr);
+    } else if (mode == kFcModeUfcs) {
+        ok = runUfcsSession(static_cast<uint8_t>(arm));
+    } else {
+        runUfcsProbe();
+    }
+    busGive(gFc.busUser);
+    return ok;
+}
+
 void svoocWorker() {
     traceAppendLine("worker started");
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u) {
@@ -2009,7 +2041,7 @@ void svoocWorker() {
         opd2515_battery_get_telemetry(&t);
         if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
             if (__atomic_exchange_n(&gFc.ufcsAsk, 0u, __ATOMIC_ACQ_REL) != 0u) {
-                runUfcsProbe();
+                (void)startSession(kFcModeIdle, arm);
                 IOSleep(1000);
                 continue;
             }
@@ -2051,7 +2083,7 @@ void svoocWorker() {
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
                 if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && svoocOk &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
-                    runSvoocSession(static_cast<uint8_t>(arm));
+                    (void)startSession(kFcModeSvooc, arm);
                     const int coolSteps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
                     for (int i = 0; i < coolSteps && armedNow() != 0u; ++i) {
                         IOSleep(100);
@@ -2063,8 +2095,7 @@ void svoocWorker() {
                 if (gFc.pdSel.hasPps && gFc.ppsFailStreak < 2u && gateOk && curveOk &&
                     !limPaused && vbat >= kSafeMinVbatMv && vbat < kPpsExitVbatMv &&
                     ppsHandoffAllows(gFc.ppsHandoff, vbat, t.socPct)) {
-                    BbI2cBus pumpBus;
-                    runPpsSession(static_cast<uint8_t>(arm), gFc.pdSel, pumpBus, nullptr);
+                    (void)startSession(kFcModePps, arm);
                     // After PPS exits (handoff/temp/limit/fault), immediately apply Fixed PD buck
                     opd2515_battery_get_telemetry(&t);
                     if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
@@ -2086,7 +2117,7 @@ void svoocWorker() {
                 if (wallOk && gateOk && curveOk && !limPaused && ufcsDue && vbat >= kSafeMinVbatMv && vbat < kPpsExitVbatMv &&
                     nowMs() >= gFc.ufcsNotBeforeMs) {
                     if (ppsHandoffAllows(gFc.ppsHandoff, vbat, t.socPct)) {
-                        if (!runUfcsSession(static_cast<uint8_t>(arm)) && ++gFc.ufcsFails >= kUfcsMaxFails) traceAppendLine("UFCS: given up until unplugged");
+                        if (!startSession(kFcModeUfcs, arm) && ++gFc.ufcsFails >= kUfcsMaxFails) traceAppendLine("UFCS: given up until unplugged");
                         const int coolSteps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
                         for (int i = 0; i < coolSteps && armedNow() != 0u; ++i) {
                             IOSleep(100);
@@ -2098,7 +2129,7 @@ void svoocWorker() {
                 } else if (wallOk && gateOk && curveOk && svoocOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true, gChargeFast != 0u);
                     if (rej == kSafeOk) {
-                        runSvoocSession(static_cast<uint8_t>(arm));
+                        (void)startSession(kFcModeSvooc, arm);
                         const int coolSteps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
                         for (int i = 0; i < coolSteps && armedNow() != 0u; ++i) {
                             IOSleep(100);
@@ -2343,8 +2374,9 @@ void buildDiagBuf() {
     } else {
         diagAppend(&pos, "pdo: TIMEOUT_OR_ERR\n");
     }
-    if (!__atomic_load_n(&gFc.sessionActive, __ATOMIC_ACQUIRE)) {
+    if (busTake(gFc.busUser, kBusConsole)) {
         diagAppendWasAndCp(&pos);
+        busGive(gFc.busUser);
     }
 }
 
@@ -2826,6 +2858,8 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1) {
     return rc;
 }
 
+extern "C" void opd2515_cmd_refuse(void);   // Opd2515HwMon.cpp
+
 extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "chg") != 0 && strncmp(arg, "chg ", 4) != 0) return 0;
@@ -2835,8 +2869,15 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
 
     const char *sub = (arg[3] == ' ') ? (arg + 4) : "status";
     while (*sub == ' ') sub++;
+    const bool probe = *sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0;
+    const bool onBus = probe || strcmp(sub, "adc") == 0 || strcmp(sub, "dump") == 0;
+    const bool volts = strncmp(sub, "pd ", 3) == 0;      // the voltage under the pumps
+    const bool mine = (onBus || volts) && busTake(gFc.busUser, kBusConsole);
 
-    if (*sub == '\0' || strcmp(sub, "status") == 0 || strcmp(sub, "probe") == 0) {
+    if ((onBus || volts) && !mine) {
+        sm8845_usbcon_printf("\r\n[chg] %s: REFUSED while charging through the pumps, see kern.opd2515_fastchg_diag and _log\r\n", *sub != '\0' ? sub : "status");
+        opd2515_cmd_refuse();
+    } else if (probe) {
         sm8845_usbcon_printf("\r\n[chg] === OPD2515 FastChg Hardware Probe ===\r\n");
         probeWas4783Ro();
         probeSc8547Ro("master_cp", kGpioMasterSda, kGpioMasterScl, kGpioMasterIrq, &gFc.masterId);
@@ -2886,6 +2927,7 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
             "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|ufcs|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
     }
 
+    if (mine) busGive(gFc.busUser);
     if (gFc.lock) IOLockUnlock(gFc.lock);
     return 1;
 }

@@ -1439,6 +1439,37 @@ static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t 
     if (outNewReqMa) *outNewReqMa = nextMa;
 }
 
+// ---- Too much current with an adapter that is told voltage and current (PPS, UFCS) ----
+// The regulator above takes an answer for granted. An adapter that does not follow keeps its current, and the battery may take more than the
+// stock driver allows: "oplus,ufcs_ibat_over_third" 9400 mA and "oplus,pps_ibat_over_third" 11400 mA of this tablet's device tree, looked at
+// once a second, eight times in a row (oplus_chg_ufcs.c:4521, 4547-4560). Charging "fast" goes past the curves for foreign adapters by the
+// user's wish; there the limit for the maker's own holds, 13600 mA. A battery that is emptied by 3 A while it should charge: the same (4565).
+constexpr int32_t  kUfcsMaxIbatMa      = 9400;
+constexpr int32_t  kPpsMaxIbatMa       = 11400;
+constexpr uint32_t kDirectOverMs       = 8000u;
+constexpr uint32_t kDirectOverMarginMa = 500u;
+
+struct DirectOver { uint32_t busMs, battMs; };
+enum DirectOverWhat : uint8_t { kOverNone = 0, kOverBus, kOverBattery };
+
+static inline int32_t directMaxIbatMa(bool ufcs, bool fast) { return fast ? kSvoocMaxIbatMa : ufcs ? kUfcsMaxIbatMa : kPpsMaxIbatMa; }
+
+static inline DirectOverWhat directOverStep(DirectOver &o, uint32_t ibusMa, uint32_t targetMa, int32_t ibatMa, int32_t maxIbatMa, uint32_t dtMs) {
+    if (dtMs > 1000u) dtMs = 1000u;       // one look counts for a second at most
+    o.busMs  = ibusMa > targetMa + kDirectOverMarginMa ? o.busMs + dtMs : 0u;
+    o.battMs = ibatMa > maxIbatMa || ibatMa < kSvoocMinIbatMa ? o.battMs + dtMs : 0u;
+    return o.battMs >= kDirectOverMs ? kOverBattery : o.busMs >= kDirectOverMs ? kOverBus : kOverNone;
+}
+
+// ---- Who uses the pumps' two wires ----
+// They are driven by hand. A console command in the middle of a session would garble a frame or read away the pump's fault flags.
+enum BusUser : uint32_t { kBusFree = 0u, kBusConsole, kBusSession };
+static inline bool busTake(volatile uint32_t &who, uint32_t user) {
+    uint32_t none = kBusFree;
+    return __atomic_compare_exchange_n(&who, &none, user, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void busGive(volatile uint32_t &who) { __atomic_store_n(&who, static_cast<uint32_t>(kBusFree), __ATOMIC_RELEASE); }
+
 } // namespace opd2515_fastchg
 
 #endif // OPD2515_FASTCHG_PROTO_H
