@@ -360,8 +360,8 @@ static void noteFault(void) {
     if (!pretended && (bank.rd(opd2515_dpufault::kFsr) & kFsrFault) == 0u) return;
     IOLockLock(gCb3Lock);
     opd2515_dpufault::Fault f = opd2515_dpufault::take(bank);
-    if (f.fsr == 0u && pretended) {
-        __atomic_fetch_sub(&gFaultTest, 1u, __ATOMIC_ACQ_REL);
+    if (f.fsr == 0u && pretended && gFaultTest != 0u) {   // the other display's flip may have had the last one
+        gFaultTest = gFaultTest - 1u;
         f = {1u << 1, gDir.lastIova};
     }
     const bool external = f.address >= kDpoDirBase && f.address < kDpoIova + 2ULL * kDpoHalfBytes;
@@ -1725,8 +1725,8 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 }
 
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
-    if (!gDir.live) return false;
     const MdssUse use;
+    if (!gDir.live) return false;   // asked after "use": opd2515_dpu_direct_undo waits for whoever saw it live
     if (!use.ok || __atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE)) {   // the display is off: the picture is remembered and shown when it is back
         gDir.lastIova = iova;
         gDir.lastStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
@@ -1770,6 +1770,7 @@ void opd2515_dpu_direct_undo(void) {
     // Also called just before every restart, whatever the reason: a store to a display without power would keep it from happening.
     // The translation goes off only after the pipes have left our addresses: without it these are the firmware's memory. Left on, it does no harm.
     const MdssUse use;
+    for (uint32_t i = 0u; i < 2000u && __atomic_load_n(&gMdssUsers, __ATOMIC_SEQ_CST) > 1u; ++i) IODelay(10);   // a flip under way writes its address first
     const bool drained = gDir.mdss && use.ok && pipesToPanel(true);
     if (drained && gDir.smmu && gDir.cbOff) restoreBank();
 }

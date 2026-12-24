@@ -519,7 +519,12 @@ nld_patches = [
     }
     __attribute__((noinline)) void flipDpOut(uint32_t iova,uint32_t stride,const uint32_t sr[4],const uint32_t dr[4]) {
         shownStride=stride;
-        if(!opd2515_dpout_flip(iova,stride,sr[0],sr[1],sr[2],sr[3],dr[0],dr[1],dr[2],dr[3])){directOn=false;}
+        if(!opd2515_dpout_flip(iova,stride,sr[0],sr[1],sr[2],sr[3],dr[0],dr[1],dr[2],dr[3])) {
+            // Refused: copies from here on. They go to the boot half, so that is what has to be shown.
+            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+            if(iova!=opd2515_dpout_boot_iova() && opd2515_dpout_flip(opd2515_dpout_boot_iova(),bw*4u,0u,0u,bw,bh,0u,0u,bw,bh))shownStride=bw*4u;
+            directOn=false;
+        }
         else { dpoDirectFlips=dpoDirectFlips+1; }
     }''',
     ),

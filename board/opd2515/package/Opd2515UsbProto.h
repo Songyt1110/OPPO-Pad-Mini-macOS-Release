@@ -1107,7 +1107,8 @@ static inline uint32_t evaluateOtgVbus(const OtgVbusInput &in) {
 
 // ---- The network card on the cable (en1): how long its receive thread sleeps between two looks into the ring ----
 // The console thread puts at most one frame into the ring in a round and sleeps at least 1 ms after a round that moved something
-// (sm8845_usbcon.c), and the ring has 32 places: 16 ms fill half of it at the worst.
+// (sm8845_usbcon.c), and the ring has 32 places: 16 ms fill half of it at the worst. Only what a host sends in the first quarter of a second after
+// it has opened the interface may be lost when it is more than that (ecm_rx_drop); nobody looks more often as long as there is no host.
 enum : uint32_t {
     kNetTakenMs   = 1u,     // frames came: look again at once
     kNetBusyMs    = 4u,     // traffic within the last second, either way: an answer may be on its way
