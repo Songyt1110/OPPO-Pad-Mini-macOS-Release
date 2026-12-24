@@ -32,6 +32,7 @@
 #include "Opd2515Rails.h"
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
+#include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
@@ -315,6 +316,38 @@ static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
 static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unless dpu-hw-vblank=1
+
+// ---- Colour matrix ----
+// macOS's Night Shift and True Tone hand the display a colour matrix with a swap. The block that can do it (PCC of the DSPP behind each mixer) was
+// bypassed and the matrix ignored, so both switches did nothing. Registers: Linux dpu_hw_dspp.c, OPPO's sde_hw_reg_dma_v1_color_proc.c.
+static IOSimpleLock *gColourLock = nullptr;
+static opd2515_colour::Gains gColourOs = {opd2515_colour::kOne, opd2515_colour::kOne, opd2515_colour::kOne};   // guarded by gColourLock
+static volatile uint32_t gColourDim = 0u, gColourUse = 1u, gColourCalls = 0u, gColourShown = 0u;
+
+// Taken over with the next frame; a still picture gets one within 100 ms. Again after every rebuild of the display, which leaves the block bypassed.
+static void colourWrite(void) {
+    if (!gColourLock || !gDir.live || !gDir.mdss) return;
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+    IOSimpleLockLock(gColourLock);
+    if (__atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE) == 0u) {
+        const opd2515_colour::Gains off = {opd2515_colour::kOne, opd2515_colour::kOne, opd2515_colour::kOne};
+        const opd2515_colour::Gains g = opd2515_colour::dimmed(gColourUse ? gColourOs : off, gColourDim);
+        const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
+        if (on != 0u || gColourShown != 0u) {   // never touched while nobody asks for it
+            for (uint32_t d = 0u; d < 2u; ++d) {
+                const uint32_t pcc = 0x107700u + d * 0x8000u;
+                for (uint32_t o = 0x04u; o <= 0x7cu; o += 4u) mmioWr32(gDir.mdss, pcc + o, o == 0x10u ? g.r : o == 0x20u ? g.g : o == 0x30u ? g.b : 0u);
+                mmioWr32(gDir.mdss, pcc, on);
+                mmioWr32(gDir.mdss, 0x2013cu + 4u * d, 1u << 4);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            mmioWr32(gDir.mdss, kCtl0FlushOff, 1u << 29);
+            gColourShown = on;
+        }
+    }
+    IOSimpleLockUnlock(gColourLock);
+    (void)ml_set_interrupts_enabled(irq);
+}
 
 // Also called while the display has no power (macOS arms and disarms when it likes); vblankResume sets the mask once the panel is awake.
 uint32_t vblankRdMdss(void *, uint32_t off) {
@@ -1203,6 +1236,19 @@ int opd2515DpuUsbconCmd(const char *line) {
             gDir.flipCount, gDir.faultCount, gDir.lastIova, gDir.lastStride, fl, fsr);
         return 1;
     }
+    if (strncmp(arg, "colour", 6) == 0) {   // dpu colour [on|off]: macOS's matrix is shown | ignored
+        if (strcmp(arg + 6, " on") == 0 || strcmp(arg + 6, " off") == 0) {
+            gColourUse = arg[8] == 'n' ? 1u : 0u;
+            colourWrite();
+        }
+        const uint32_t pcc = 0x107700u;
+        const bool up = gDir.mdss && !gMdssGone;
+        sm8845_usbcon_printf("\r\n[colour] use=%u calls=%u macOS=0x%04x 0x%04x 0x%04x dim=%u%% shown=%u | block: on=0x%x r=0x%x g=0x%x b=0x%x, second: on=0x%x r=0x%x\r\n", gColourUse,
+                             gColourCalls, gColourOs.r, gColourOs.g, gColourOs.b, gColourDim, gColourShown, up ? mmioRd32(gDir.mdss, pcc) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x10u) : 0u,
+                             up ? mmioRd32(gDir.mdss, pcc + 0x20u) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x30u) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x8000u) : 0u,
+                             up ? mmioRd32(gDir.mdss, pcc + 0x8010u) : 0u);
+        return 1;
+    }
     if (strcmp(arg, "direct off") == 0) {
         opd2515_dpu_direct_undo();
         sm8845_usbcon_printf("\r\n[dpu] direct scanout rolled back to 0xfc800000 + CB%u original SCTLR\r\n", gDir.bank);
@@ -1653,6 +1699,40 @@ static void requestBacklight(int requested, bool manual) {
     __atomic_store_n(&gBlTarget, gBlBoost != 0u && pct >= 100 ? opd2515_disp::kDsiBlHbmMax : opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
 }
+// From NativeLegacyDisplay's swapSetColorMatrix (built-in panel only), on its work loop. IOMobileFramebuffer.framework (_kern_SwapSetColorMatrix)
+// sends three offsets, the 3 x 3 matrix and three offsets again, all signed 32.32.
+extern "C" void opd2515_colour_matrix(const void *matrix, uint32_t a, uint32_t b) {
+    static uint32_t shown = 0u;
+    const uint32_t n = gColourCalls + 1u;
+    gColourCalls = n;
+    opd2515_colour::Gains g = {opd2515_colour::kOne, opd2515_colour::kOne, opd2515_colour::kOne};
+    const int64_t *q = static_cast<const int64_t *>(matrix);
+    if (q && !opd2515_colour::plausible(q + 3)) q = nullptr;
+    if (q) {
+        int32_t m[3][3];
+        for (int i = 0; i < 9; ++i) m[i / 3][i % 3] = static_cast<int32_t>(q[3 + i] >> 16);
+        g = opd2515_colour::fromMatrix(m);
+    }
+    if (!gColourLock) return;
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+    IOSimpleLockLock(gColourLock);
+    const bool changed = !opd2515_colour::same(g, gColourOs);
+    gColourOs = g;
+    IOSimpleLockUnlock(gColourLock);
+    (void)ml_set_interrupts_enabled(irq);
+    if (!changed && n > 2u) return;
+    colourWrite();
+    if (++shown > 8u && shown % 64u != 0u) return;
+    int32_t v[15] = {};
+    for (int i = 0; matrix && i < 15; ++i) v[i] = static_cast<int32_t>((static_cast<const int64_t *>(matrix)[i] * 1000) >> 32);
+    sm8845_usbcon_printf("\r\n[colour] macOS's matrix, call %u (%u, %u): %d %d %d | %d %d %d | %d %d %d | %d %d %d | %d %d %d (1/1000) -> gains 0x%04x 0x%04x 0x%04x%s\r\n", n, a, b,
+                         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], g.r, g.g, g.b, matrix && !q ? " NOT UNDERSTOOD" : "");
+}
+
+extern "C" void opd2515_colour_dim(uint32_t percent) {
+    gColourDim = percent;
+    colourWrite();
+}
 extern "C" void opd2515_backlight_boost(uint32_t on) {
     gBlBoost = on;
     if (__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) >= 100) requestBacklight(100, true);
@@ -1739,6 +1819,7 @@ int opd2515_dpu_power_back(void) {
     if (rc >= 0) __atomic_store_n(&gMdssGone, 0u, __ATOMIC_RELEASE);
     if (rc >= 0) {
         __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
+        colourWrite();   // the rebuilt block is bypassed
         if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
     }
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -1877,6 +1958,7 @@ void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
     if (!gArefLock) gArefLock = IOSimpleLockAlloc();
+    if (!gColourLock) gColourLock = IOSimpleLockAlloc();
     if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
