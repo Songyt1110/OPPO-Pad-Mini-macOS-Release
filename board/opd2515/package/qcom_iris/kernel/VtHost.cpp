@@ -71,9 +71,19 @@ volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
+// What the sessions did and when, a ring (`video log`): messages both ways, the device's events, frames fed, drains.
+struct vt_host_note { uint64_t at; uint32_t kind, session; int64_t value; };
+struct vt_host_note *vt_host_notes;   // 1024, allocated with the first program that decodes (the kernel's own data has no room left)
+volatile uint32_t vt_host_note_count;
 }
 
 namespace {
+
+void note(uint32_t kind, uint32_t session, int64_t value) {
+    if (!vt_host_notes) return;
+    const uint32_t n = __atomic_fetch_add(&vt_host_note_count, 1, __ATOMIC_RELAXED);
+    vt_host_notes[n % 1024] = {mach_absolute_time(), kind, session, value};
+}
 
 void trace(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void trace(const char *format, ...) {
@@ -571,6 +581,8 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
     for (Session *s : gTable) {
         if (!s || !s->open || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
+        note(kind == MediaEvtDqbuf ? (e.type == TypeCaptureMplane ? cc("PICT") : cc("USED")) : kind == MediaEvtEvent ? cc("EVNT") : cc("DERR"),
+             session, kind == MediaEvtDqbuf ? (e.sec << 16 | (e.flags >> 8 & 0xf000) | (e.flags & 0xfff)) : e.type);
         if (s->eventHead - s->eventTail < 64) s->events[s->eventHead++ % 64] = e;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->events, false);
@@ -804,6 +816,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
 // --- Messages to the guest -----------------------------------------------------------------------------------------------
 bool sendToGuest(Client *c, const Writer &w, const uint8_t *buffer) {
     if (!w.ok()) { failed(20, int32_t(w.size())); return false; }
+    note(be32(buffer + 8), (be32(buffer + 16) & 0xffffff) | (be32(buffer + 12) & FlagReply ? 1u << 24 : 2u << 24), int64_t(be64(buffer + 32)));
     vt_host_replies = vt_host_replies + 1;
     return c->send(c->transport, buffer, w.size());
 }
@@ -1457,6 +1470,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     b.sec = input.frame;
     b.plane.bytesused = size;
     const int r = queueBuffer(s, b, out);
+    note(cc("FEED"), s->v4l2, input.frame);
     IOLockLock(s->lock);
     if (r) {
         failed(8, r);
@@ -1469,7 +1483,10 @@ __attribute__((noinline)) bool feedInput(Session *s) {
 // dfin's answer, once nothing given is still on its way (or at its deadline). The lock held.
 int decoderCommand(Session *s, uint32_t command) {
     uint32_t cmd[18] = {command};
-    return ioctl(s, IocDecoderCmd, cmd, sizeof cmd, sizeof cmd);
+    note(command == DecCmdStop ? cc("STOP") : cc("STRT"), s->v4l2, s->pendingFrames);
+    const int r = ioctl(s, IocDecoderCmd, cmd, sizeof cmd, sizeof cmd);
+    note(command == DecCmdStop ? cc("stop") : cc("strt"), s->v4l2, r);
+    return r;
 }
 
 __attribute__((noinline)) void answerFinish(Session *s) {
@@ -3371,6 +3388,10 @@ extern "C" {
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
+    if (!vt_host_notes) {
+        auto *notes = static_cast<vt_host_note *>(IOMallocZeroData(1024 * sizeof(vt_host_note)));
+        if (notes && !OSCompareAndSwapPtr(nullptr, notes, &vt_host_notes)) IOFreeData(notes, 1024 * sizeof(vt_host_note));
+    }
     if (!gTableLock) {
         IOLock *lock = IOLockAlloc();
         if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
@@ -3414,6 +3435,7 @@ void vt_host_client_close(void *host) {
 
 // One message from the guest, on the guest's thread, with the IDs of the IOSurfaces that came with it.
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+    if (n >= 48) note(be32(m + 8), (be32(m + 16) & 0xffffff) | (be32(m + 12) & FlagGuestReply ? 3u << 24 : 0u), int64_t(be64(m + 32)));
     Client *c = static_cast<Client *>(host);
     Header h;
     if (!c || !header(m, n, h)) return -1;

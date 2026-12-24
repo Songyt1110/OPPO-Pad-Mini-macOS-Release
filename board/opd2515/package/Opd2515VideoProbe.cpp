@@ -50,6 +50,9 @@ extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
 extern char              vt_host_trace[64][112];
 extern volatile uint32_t vt_host_trace_count;
+struct vt_host_note { uint64_t at; uint32_t kind, session; int64_t value; };
+extern struct vt_host_note *vt_host_notes;
+extern volatile uint32_t vt_host_note_count;
 }
 
 using namespace opd2515_video;
@@ -1129,6 +1132,24 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strncmp(line, "video log", 9) == 0) {   // video log [back]: 200 notes of the sessions, `back` before the newest
+        uint32_t back = 0;
+        for (const char *a = line + 9; *a; ++a) if (*a >= '0' && *a <= '9') back = back * 10u + static_cast<uint32_t>(*a - '0');
+        const uint32_t end = vt_host_note_count - (back < 1000u ? back : 1000u);
+        uint64_t last = 0;
+        if (!vt_host_notes) return 1;
+        for (uint32_t i = end - (end < 200u ? end : 200u); i != end; ++i) {
+            const vt_host_note &n = vt_host_notes[i % 1024u];
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(last ? n.at - last : 0, &ns);
+            last = n.at;
+            const char k[5] = {static_cast<char>(n.kind >> 24), static_cast<char>(n.kind >> 16), static_cast<char>(n.kind >> 8), static_cast<char>(n.kind), 0};
+            const uint32_t us = static_cast<uint32_t>(ns / 1000u);
+            sm8845_usbcon_printf("%s+%u.%02u %s %x %llx", (i & 3u) ? " | " : "\r\n[vlog] ", us / 1000u, us % 1000u / 10u, k, n.session, static_cast<unsigned long long>(n.value));
+        }
+        sm8845_usbcon_printf("\r\n");
+        return 1;
+    }
     if (strncmp(line, "video clk", 9) == 0) {   // video clk [auto|0..4]
         const char *a = line + 9;
         while (*a == ' ') ++a;
