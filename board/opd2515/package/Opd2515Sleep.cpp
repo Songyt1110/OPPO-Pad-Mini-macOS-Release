@@ -520,6 +520,11 @@ bool btUp(void) {
     opd2515_bt_get_hwmon(&up, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     return up != 0u;
 }
+// slp extra: regulators that get another mode for the sleep, on top of the table above. For measurements; empty after a start. Only the
+// modes (offset 8) of regulators can be named: a level or a switch taken away here could cost a chip its memory.
+struct ExtraMode { char name[12]; uint32_t sleep, wake; };
+ExtraMode gExtra[2];   // the table has room for 32 in all
+uint32_t gExtraCount;
 void fillVotes(void) {
     if (gDepth != 3u || gVotesByHand) return;
     opd2515_rpmh_sleep_votes_clear();
@@ -533,6 +538,9 @@ void fillVotes(void) {
         if (strcmp(v.name, "mmcx.lvl") == 0 && gDispRc[0] != 0) continue;
         if (gBtClock != 0u && strcmp(v.name, "C1A_E0") == 0 && btUp()) continue;
         if (opd2515_rpmh_sleep_vote_add(v.name, v.off, v.sleep, v.wake) < 0) IOLog("opd2515 sleep: no vote for %s\n", v.name);
+    }
+    for (uint32_t i = 0u; i < gExtraCount; ++i) {
+        if (opd2515_rpmh_sleep_vote_add(gExtra[i].name, 8u, gExtra[i].sleep, gExtra[i].wake) < 0) IOLog("opd2515 sleep: no mode for %s\n", gExtra[i].name);
     }
     (void)opd2515_rpmh_sleep_votes_wake_as_before();
 }
@@ -946,6 +954,22 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         const uint32_t off = static_cast<uint32_t>(strtoul(b, nullptr, 0));
         const int rc = opd2515_rpmh_read(a, off, &v);
         sm8845_usbcon_printf("\r\n[slp] rd %s+0x%x = 0x%08x rc=%d\r\n", a, off, v, rc);
+    } else if (strcmp(what, "extra") == 0) {   // slp extra [none | <regulator> <mode asleep 3..7> <mode awake 4..7>]
+        if (strcmp(a, "none") == 0) gExtraCount = 0u;
+        const uint32_t down = static_cast<uint32_t>(strtoul(b, nullptr, 0)), up = static_cast<uint32_t>(strtoul(c, nullptr, 0));
+        const bool ldo = (a[0] == 'L' || a[0] == 'S') && strlen(a) < sizeof(gExtra[0].name);
+        if (ldo && down >= 3u && down <= 7u && up >= 4u && up <= 7u) {
+            uint32_t i = 0u;
+            while (i < gExtraCount && strcmp(gExtra[i].name, a) != 0) ++i;
+            if (i < sizeof(gExtra) / sizeof(gExtra[0])) {
+                strlcpy(gExtra[i].name, a, sizeof(gExtra[i].name));
+                gExtra[i].sleep = down;
+                gExtra[i].wake = up;
+                if (i == gExtraCount) gExtraCount = i + 1u;
+            }
+        }
+        sm8845_usbcon_printf("\r\n[slp] extra: %u\r\n", gExtraCount);
+        for (uint32_t i = 0u; i < gExtraCount; ++i) sm8845_usbcon_printf("[slp] extra %s asleep=%u awake=%u\r\n", gExtra[i].name, gExtra[i].sleep, gExtra[i].wake);
     } else if (strcmp(what, "vote") == 0 && strcmp(a, "clear") == 0) {
         opd2515_rpmh_sleep_votes_clear();
         gVotesByHand = strcmp(b, "auto") == 0 ? 0u : 1u;
