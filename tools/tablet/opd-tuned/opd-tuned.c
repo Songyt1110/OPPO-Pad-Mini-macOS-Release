@@ -45,8 +45,11 @@ static const Knob knobs[] = {
     { "cpu.min",         0, 2400, 0, "s6 tune cpu.min %ld", NULL },
     { "cpu.hold",        0, 3300, 0, "s6 tune cpu.hold %ld", NULL },
     { "cpu.holdms",      0, 600000, 0, "s6 tune cpu.holdms %ld", NULL },
-    { "cpu.wall",        0, 100, 0,  "s6 tune cpu.wall %ld", NULL },       // before cpu.temp: above 93 that one needs it
-    { "cpu.temp",        0, 96, 0,   "s6 tune cpu.temp %ld", NULL },
+    { "cpu.wall",        0, 105, 0,  "s6 tune cpu.wall %ld", NULL },       // before cpu.temp: above 93 that one needs it
+    { "cpu.temp",        0, 101, 0,  "s6 tune cpu.temp %ld", NULL },
+    { "cpu.off",         0, 125, 0,  "s6 tune cpu.off %ld", NULL },        // where the tablet switches itself off, 0 = 120 C
+    { "case.more",       0, 5, 0,    "s6 tune case.more %ld", NULL },      // C the case may get hotter before it slows the tablet down
+    { "cpu.ahead",       0, 1, 0,    "s6 tune cpu.ahead %ld", NULL },
     { "cpu.ramp",        0, 160, 0,  "s6 tune cpu.ramp %ld", NULL },
     { "cpu.bg",          0, 3322, 0, "s6 tune cpu.bg %ld", NULL },
     { "cpu.busymid",     0, 1, 0,    "s6 tune cpu.busymid %ld", NULL },

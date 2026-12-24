@@ -386,6 +386,10 @@ constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown 
 constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
 constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
+// The user may move the die's shutdown. Below it the limiter in hardware (105 C at most) must have room to work, above it the sensors cut the power
+// at 130 C without a word; 125 leaves time to go down in order. The battery's shutdown is not for moving.
+constexpr uint32_t kDieOffMinC = 110u, kDieOffMaxC = 125u;
+inline int32_t dieOffDeciC(uint32_t c) { return c >= kDieOffMinC && c <= kDieOffMaxC ? static_cast<int32_t>(c) * 10 : kThermalShutdownDie; }
 constexpr uint32_t kThermalShutdownTicks  = 8u;
 constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
@@ -711,7 +715,7 @@ struct ThermalDomainCap {
 // kernel's qti_dynamic_hw_trip.c does it through the vendor protocol 0x80 of the CPU control processor, algorithm "dyntj", parameter 1.
 constexpr uint8_t  kScmiVendorProto = 0x80u, kScmiVendorSet = 0x10u, kScmiVendorGet = 0x11u;
 constexpr uint64_t kCpucpShmemPhys = 0x1d838000ULL, kCpucpTxPhys = 0x18830000ULL;   // device tree: cpucp-sram, qcom,cpucp
-constexpr uint32_t kWallStockC = 95u, kWallMinC = 80u, kWallMaxC = 100u;   // the firmware would take 105; not offered
+constexpr uint32_t kWallStockC = 95u, kWallMinC = 80u, kWallMaxC = 105u;   // 105 is where the firmware starts and the most it takes
 // Fills the message, returns its words; 0 = not a request this driver makes. wallC 0 = only ask.
 inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wallC) {
     if (cluster > 1u || (wallC != 0u && (wallC < kWallMinC || wallC > kWallMaxC))) return 0u;
@@ -778,9 +782,14 @@ inline bool cpuHoldLater(uint32_t &loadMs, uint32_t delayMs, bool loaded, uint32
     return loadMs < delayMs;
 }
 
-// The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The pressure
-// levels, the case limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
+// The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The case
+// limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
 // has moved the processor's own limiter up as well (wallC, stock 95): then the last step down still comes 1 C before it.
+// The case: how many degrees later its steps begin than the profile says, at most 5 (the freest profile then begins at about 50 C, too hot to hold).
+constexpr uint32_t kCaseMoreMaxC = 5u;
+inline int32_t caseOffsetDeciC(const ThermalPolicyParams &p, uint32_t moreC) {
+    return p.shellOffsetDeciC - static_cast<int32_t>(moreC <= kCaseMoreMaxC ? moreC : 0u) * 10;
+}
 inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
 inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
     ThermalPolicyParams p = base;
@@ -788,6 +797,10 @@ inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, u
         const int32_t t = static_cast<int32_t>(dieC) * 10;
         p.dieSoftDeciC = t - 40; p.dieCoolDeciC = t; p.dieHotDeciC = t + 30;
         p.boostMaxTempDeciC = t + 10;
+        // The pressure levels brake much harder: they must not begin before the last step down.
+        for (int32_t k = 0; k < 3; ++k) {
+            if (p.dieTripDeciC[k] < p.dieHotDeciC + 15 + 20 * k) p.dieTripDeciC[k] = p.dieHotDeciC + 15 + 20 * k;
+        }
     }
     if (gpuC >= 60u && gpuC <= 98u) { p.gpuPassiveDeciC = static_cast<int32_t>(gpuC) * 10; p.gpuCoolDeciC = p.gpuPassiveDeciC - 50; }
     return p;

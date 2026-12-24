@@ -329,7 +329,7 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId, const uint32_t *in, ui
     return scmiXferOn(gScmi.shmemVa + kPdpShmemTxOff, gScmi.pdp0Va, protoId, msgId, in, nin, outWords);
 }
 
-// The processor's thermal wall (Opd2515PowerProto.h, buildWallMsg). The sensors' own power-off (130 C) and our emergency shutdown are not touched.
+// The processor's thermal wall (Opd2515PowerProto.h, buildWallMsg). The sensors' own power-off (130 C) is not touched.
 static IOMemoryMap *gWallMap[2];
 static volatile uint8_t *gWallSh, *gWallBell;
 static volatile uint32_t gTuneWallC;       // the user's choice, 0 = as the firmware has it
@@ -575,7 +575,7 @@ static volatile uint32_t gLowPower;   // s6 pm low <0|1>
 static volatile uint32_t gPowerMode;  // kern.opd2515.power_mode, PowerMode
 static CpuBounce gBounce[kScmiMaxDomains];
 // The control centre's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneAhead;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneAhead, gTuneCaseC;
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
 static volatile uint32_t gPolicyUse;
@@ -1108,7 +1108,7 @@ static void govTickOnce() {
                 if (shellDeci > kTsensInvalidDeciC) {
                     gGov.lastShellDeciC = shellDeci;
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
-                    const int32_t effShellDeci = shellDeci + pol.shellOffsetDeciC;
+                    const int32_t effShellDeci = shellDeci + caseOffsetDeciC(pol, gTuneCaseC);
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
@@ -2426,6 +2426,11 @@ static void tuneWall(uint32_t v) {
     opd2515_wall_apply();
     tunePolicy(0u);
 }
+static volatile uint32_t gTuneOffC;
+static void tuneOff(uint32_t v) {
+    gTuneOffC = v;
+    __atomic_store_n(&gGov.shutdown.dieThresholdDeciC, dieOffDeciC(v), __ATOMIC_RELEASE);
+}
 static void tuneRamp(uint32_t v) {
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
 }
@@ -2441,6 +2446,8 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
     { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
+    { "cpu.off",    kDieOffMinC, kDieOffMaxC, nullptr, tuneOff },  // C, where the tablet switches itself off (120)
+    { "case.more",  1u,    kCaseMoreMaxC, &gTuneCaseC, nullptr },  // C, how much hotter the case may get before it slows the tablet down
     { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 = where the heat goes is judged from averages, not from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit

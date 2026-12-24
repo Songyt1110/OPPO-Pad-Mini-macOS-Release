@@ -38,7 +38,7 @@ final class OPDTuneStore: ObservableObject {
     enum Key: String, CaseIterable {
         case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound", chargeBypass = "charge.bypass", chargeGap = "charge.gap"
         case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
-        case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
+        case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
         case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
         case screenBoost = "screen.boost", screenStill = "screen.still", screenAuto = "screen.auto", cover = "cover"
         case screenDim = "screen.dim", screenKelvin = "screen.kelvin"
@@ -182,12 +182,27 @@ final class OPDTuneStore: ObservableObject {
 @available(macOS 26.0, *)
 struct OPDTuneSettingsView: View {
     @ObservedObject private var tune = OPDTuneStore.shared
+    @State private var hotKey: OPDTuneStore.Key?
+    @State private var hotValue = 0
 
+    /// Hotter than the stock system ever gets: only after the question.
+    private func isHot(_ key: OPDTuneStore.Key, _ value: Int) -> Bool {
+        switch key {
+        case .cpuWall: return value > 95
+        case .cpuTemp: return value > 93
+        case .cpuOff:  return value > 120
+        case .caseMore: return value > 0
+        default: return false
+        }
+    }
     private func on(_ key: OPDTuneStore.Key) -> Binding<Bool> {
         Binding(get: { tune[key] != 0 }, set: { tune.set(key, $0 ? 1 : 0) })
     }
     private func number(_ key: OPDTuneStore.Key) -> Binding<Int> {
-        Binding(get: { tune[key] }, set: { tune.set(key, $0) })
+        Binding(get: { tune[key] }, set: {
+            guard $0 != tune[key] else { return }
+            if isHot(key, $0) { hotValue = $0; hotKey = key } else { tune.set(key, $0) }
+        })
     }
     private func energy(adapter: Bool) -> Binding<OPDTuneStore.EnergyMode> {
         Binding(get: { adapter ? tune.energyAdapter : tune.energyBattery }, set: { tune.setEnergy($0, adapter: adapter) })
@@ -201,6 +216,8 @@ struct OPDTuneSettingsView: View {
     private func ghz(_ v: Int) -> String { String(format: "%.1f GHz", Double(v) / 1000) }
     private func mhz(_ v: Int) -> String { "\(v) MHz" }
     private func celsius(_ v: Int) -> String { "\(v) °C" }
+    /// The driver takes no higher value: the last step down comes before the limiter in hardware.
+    private func dieLimit(_ wall: Int) -> Int { wall >= 97 ? wall - 4 : 93 }
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary)
     }
@@ -233,15 +250,32 @@ struct OPDTuneSettingsView: View {
                 choice("亮屏时最低频率", .cpuMin, zero: "自动", [1000, 1300, 1600, 2000, 2400], ghz)
                 choice("「原厂」档全速能保持多久", .cpuHoldMs, zero: "和安卓一样（约半秒）", [5000, 30000, 60000, 180_000, 600_000]) { $0 < 60000 ? "\($0 / 1000) 秒" : "\($0 / 60000) 分钟" }
                 choice("「原厂」档之后保持的频率", .cpuHold, zero: "和安卓一样（2.2–2.4 GHz）", [2000, 2600, 2900, 3200], ghz)
-                choice("开始降频的芯片温度", .cpuTemp, zero: "跟随模式（86 / 满血 93 °C）", tune[.cpuWall] == 100 ? [65, 70, 75, 80, 86, 90, 93, 96] : [65, 70, 75, 80, 86, 90, 93], celsius)
-                choice("芯片硬件温度墙", .cpuWall, zero: "原厂（95 °C）", [80, 85, 90, 100], celsius)
-                note("温度墙由芯片固件执行，只能移动，不能关闭。调高后更热，机身也会更烫。")
                 choice("升频积极度", .cpuRamp, zero: "默认", [110, 125, 160]) { $0 == 110 ? "省电" : $0 == 125 ? "平缓" : "激进" }
                 choice("后台任务最高频率", .cpuBackground, zero: "默认（1.8 GHz）", [1200, 2400, 1]) { $0 == 1 ? "不限制" : ghz($0) }
                 Toggle("重负载程序优先用大核", isOn: Binding(get: { tune[.cpuBusyMiddle] == 0 }, set: { tune.set(.cpuBusyMiddle, $0 ? 0 : 1) }))
-                note("在当前性能模式之上再加的限制，立即生效。机身过热和芯片紧急保护始终有效。")
+                Toggle("按平均温度控频（试验）", isOn: Binding(get: { tune[.cpuAhead] == 1 }, set: { tune.set(.cpuAhead, $0 ? 1 : 0) }))
+                note("在当前性能模式之上再加的限制，立即生效。")
             }
             .disabled(!tune.serviceInstalled || !tune.modesAvailable)
+
+            Section("温度保护") {
+                choice("开始降频的芯片温度", .cpuTemp, zero: "跟随模式（86 / 满血 93 °C）", [65, 70, 75, 80, 86, 90, 93, 96, 101].filter { $0 <= dieLimit(tune[.cpuWall]) }, celsius)
+                choice("芯片硬件温度墙", .cpuWall, zero: "原厂（95 °C）", [80, 85, 90, 100, 105], celsius)
+                choice("过热关机温度", .cpuOff, zero: "默认（120 °C）", [110, 115, 125], celsius)
+                note("原厂：安卓用 95 °C 温度墙，芯片固件最高只接受 105 °C。先调高温度墙，降频温度才能超过 93 °C。")
+                choice("机身多热才降频", .caseMore, zero: "跟随模式（约 39 / 满血 45 °C 起）", [1, 2, 3, 4, 5]) { "再晚 \($0) °C" }
+                if isHot(.cpuWall, tune[.cpuWall]) || isHot(.cpuTemp, tune[.cpuTemp]) || isHot(.cpuOff, tune[.cpuOff]) || isHot(.caseMore, tune[.caseMore]) {
+                    Label("正在使用高于原厂的温度。", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                }
+                note("始终有效，不能修改：传感器在 130 °C 切断电源，电池到 70 °C 关机。")
+            }
+            .disabled(!tune.serviceInstalled || !tune.modesAvailable)
+            .alert("温度会高于原厂", isPresented: Binding(get: { hotKey != nil }, set: { if !$0 { hotKey = nil } }), presenting: hotKey) { key in
+                Button("我了解风险，继续", role: .destructive) { tune.set(key, hotValue) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("只建议在有额外散热时使用。\n\n· 机身会烫到不能久握\n· 芯片和电池老化更快，电池可能鼓包\n· 突然关机会丢失没保存的内容\n\n不要在充电、盖着或无人看管时满载。随时可以在这里改回原厂值。")
+            }
 
             Section("图形与内存") {
                 choice("GPU 最高频率", .gpuMax, zero: "不限制（1225 MHz）", [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
