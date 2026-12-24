@@ -1241,6 +1241,7 @@ struct DdrAutoState {
     int8_t   state      = -1; // -1=uninit, 0=low(4.8G), 1=high(16.5G)
     uint16_t upStreak   = 0u;
     uint16_t downStreak = 0u;
+    bool     cpuHigh    = false;   // high because of the cores' load or somebody's hand, not only for a disk request
 };
 
 inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
@@ -1305,6 +1306,7 @@ struct DdrCpuAutoConfig {
     uint8_t  upStreakTicks           = 5u;    // 60 ms for multi-core / dual-burn
     uint8_t  upSingleCoreStreakTicks = 10u;   // 120 ms sustained single-core (filters 60-108ms idle daemons)
     uint8_t  downStreakTicks         = 40u;   // 480 ms cooldown
+    uint8_t  diskDownTicks           = 40u;   // the same when only the disk asked for it
     uint32_t lowKbps                 = 4800000u;
     uint32_t highKbps                = 16500000u;
     uint32_t acvPerfMask             = 4u;    // ACV@0x50068 BIT(2) (0x60000004, signed-off in Opd2515GpuProbe.cpp)
@@ -1359,9 +1361,12 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
         return (st.state != 1) ? cfg.highKbps : 0u;
     }
 
+    if (st.state != 1) st.cpuHigh = false;
+    if (inputActive) st.cpuHigh = true;
     if (heavyCpu) {
         if (st.upStreak < streakCap) ++st.upStreak;
         if (st.upStreak >= needStreak) {
+            st.cpuHigh = true;
             st.downStreak = 0u;
             if (st.state != 1) {
                 return cfg.highKbps;
@@ -1377,7 +1382,7 @@ inline uint32_t ddrAutoStepCpuOnly(const DdrCpuAutoConfig &cfg,
             // Never triggers unsolicited upshift from state!=1 and leaves idle 100% unchanged!
             if (inputActive) {
                 st.downStreak = 0u;
-            } else if (++st.downStreak >= cfg.downStreakTicks) {
+            } else if (++st.downStreak >= (st.cpuHigh ? cfg.downStreakTicks : cfg.diskDownTicks)) {
                 st.downStreak = 0u;
                 return cfg.lowKbps;
             }

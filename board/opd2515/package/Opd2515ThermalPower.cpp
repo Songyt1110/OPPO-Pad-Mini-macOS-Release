@@ -591,7 +591,7 @@ static volatile uint32_t gLowPower;   // s6 pm low <0|1>
 static volatile uint32_t gPowerMode;  // kern.opd2515.power_mode, PowerMode
 static CpuBounce gBounce[kScmiMaxDomains];
 // The control centre's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneAhead, gTuneCaseC;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneAhead, gTuneCaseC, gTuneMemDisk;
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
 static volatile uint32_t gPolicyUse;
@@ -770,6 +770,8 @@ static void applyThermalProfile(uint8_t p) {
 __attribute__((noinline))
 static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm, bool uiActive, bool inputActive) {
     static constexpr DdrCpuAutoConfig kDdrCpuCfg = {};
+    DdrCpuAutoConfig cfg = {};
+    if (gTuneMemDisk != 0u) cfg.diskDownTicks = static_cast<uint8_t>(gTuneMemDisk / 12u);   // a tick is 12 ms with the screen on
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
     if (swaps == 0u) return;
@@ -807,7 +809,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     if (gDdr.autoSt.downStreak != 0u && opd2515_buttons_is_screen_off() != 0) {
         gDdr.autoSt.downStreak = static_cast<uint16_t>(kDdrCpuCfg.downStreakTicks - 1u);
     }
-    const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
+    const uint32_t targetKbps = ddrAutoStepCpuOnly(cfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
                                                    uiActive, ufsActive, inputActive || (gTuneMemHigh != 0u && opd2515_buttons_is_screen_off() == 0));
     if (targetKbps != 0u) {
@@ -2491,6 +2493,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+    { "mem.disk",   24u,   480u,   &gTuneMemDisk, nullptr },       // ms the memory stays high after a disk request alone (480), 9.6 GB/s are needed for the request itself
     { "screen.boost", 1u,  1u,     nullptr,       opd2515_backlight_boost },   // full brightness goes into the panel's high brightness range
     { "charge.bypass", 1u, 1u,     nullptr,       opd2515_battery_set_bypass },   // the charger feeds the tablet, the battery rests
     { "charge.gap", 2u,    30u,    nullptr,       opd2515_battery_set_charge_gap },   // percent below the charge limit where charging starts again
