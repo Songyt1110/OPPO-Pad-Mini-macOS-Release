@@ -406,7 +406,8 @@ struct Opd2515Battery : BatteryPollFixture {
         using namespace opd2515_plug;
         opd2515_plug::Look l = {};
         l.now = nowMs();
-        if (l.now - plugReadAt < (plugFails >= 10u ? 10000u : 400u)) return;   // waiting for a converter that does not answer costs time
+        // Waiting for a converter that does not answer costs time. But not while a hot plug is to be followed.
+        if (l.now - plugReadAt < (plugFails >= 10u && (!plug.tripped || plug.off) ? 10000u : 400u)) return;
         plugReadAt = l.now;
         l.there = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
         l.battKnown = watchTempOk && sampleAge(kIdxTemp) <= opd2515_guard::kTempAgeMs;

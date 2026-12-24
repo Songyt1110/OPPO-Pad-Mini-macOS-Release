@@ -181,6 +181,75 @@ void testUnread() {
     assert(b.hold(0, 0, 1) == 0u && b.now() == 30u);
 }
 
+// A contact that goes on getting hotter after the return to 5 V. The input has to go off some ten seconds after the trip, whatever the
+// thermistors read by then: 100 C and more, or nothing.
+struct Ramp { int32_t from, perLook, to; };
+int32_t at(const Ramp &r, int i) { const int32_t t = r.from + r.perLook * i; return t > r.to ? r.to : t; }
+
+void runaway(int32_t batt, int32_t ma, Ramp left, Ramp right, bool lostOver100) {
+    Rig a(batt, ma);
+    int trip = -1, off = -1;
+    for (int i = 0; i < 400; ++i) {
+        const int32_t l = at(left, i), r = at(right, i);
+        a.l.ok[0] = !(lostOver100 && l >= 1000);
+        a.l.ok[1] = !(lostOver100 && r >= 1000);
+        const uint32_t ev = a.look(l, r);
+        if (ev & kEvTrip) { assert(trip < 0); trip = i; a.l.ibatMa = 800; }
+        if (ev & kEvOff) { assert(off < 0); off = i; }
+        assert((ev & kEvBack) == 0u);
+        if (trip >= 0) assert(a.now() == 0u);
+        else assert(l < 750 && r < 750);                        // tripped at 69 C at the latest, or three looks later
+    }
+    assert(trip >= 0 && off >= trip + 20 && off <= trip + 23 && a.p.off);
+}
+
+void testRunaway() {
+    const bool kLost[] = { false, true };
+    const int32_t kMa[] = { 3000, 6000 }, kPerLook[] = { 15, 25, 40 };   // 3, 5 and 8 C a second
+    for (const bool lost : kLost) {
+        for (const int32_t ma : kMa) {
+            const Ramp steady = { 500, 0, 500 }, room = { 300, 0, 300 };
+            for (const int32_t perLook : kPerLook) {
+                const Ramp up = { 400, perLook, 1600 };
+                runaway(350, ma, up, up, lost);
+                runaway(350, ma, up, steady, lost);
+                runaway(350, ma, room, up, lost);
+            }
+        }
+    }
+    // Plugged in with both contacts at 120 C already: nothing for the pumps after three looks, the input off ten seconds later.
+    Rig b(250, 3000);
+    assert(b.hold(1200, 1200, 2) == 0u && b.look(1200, 1200) == kEvTrip && b.now() == 0u);
+    assert(b.hold(1200, 1200, 19) == 0u && b.hold(1200, 1200, 3) == kEvOff && b.p.off);
+    // One of them, with a battery that is hot itself.
+    Rig c(950, 3000);
+    c.hold(960, 960, 4);
+    assert((c.hold(960, 1010, 3) & kEvTrip) != 0u);
+    // Once 120 C is an odd reading and nothing more.
+    Rig d(300, 3000);
+    d.hold(310, 310, 4);
+    for (int i = 0; i < 20; ++i) { assert(d.look(1200, 310) == 0u); assert(d.look(310, 310) == 0u); }
+    assert(d.now() == 61u);
+    // After a trip one lost look, now and then, is not a hot plug.
+    Rig e(350, 3000);
+    (void)e.hold(600, 350, 3);
+    for (int i = 0; i < 60; ++i) {
+        e.l.ok[0] = i % 4 != 0;
+        assert(e.look(400, 350) == 0u && !e.p.off);
+    }
+    // Off, and the plug is changed: the new one has to be read and cool.
+    Rig f(350, 3000);
+    (void)f.hold(1200, 350, 40);
+    assert(f.p.off);
+    f.l.there = false;
+    (void)f.look(0, 0);
+    f.l.there = true;
+    f.l.ok[0] = false;
+    assert(f.hold(0, 350, 3) == kEvOff && f.now() == 0u);
+    f.l.ok[0] = true;
+    assert(f.hold(350, 350, 3) == kEvBack && !f.p.off && f.now() == 61u);
+}
+
 void testAdapterAndInput() {
     uint8_t n = 0u;
     assert(!adapterHot(n, 57, 3000) && !adapterHot(n, 57, 3000) && adapterHot(n, 57, 3000));
@@ -211,6 +280,7 @@ int main() {
     testCurrentDrops();
     testBack();
     testUnread();
+    testRunaway();
     testAdapterAndInput();
     printf("plug_temp_host_test: ALL PASSED\n");
     return 0;
