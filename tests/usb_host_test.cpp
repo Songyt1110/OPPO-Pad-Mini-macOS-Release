@@ -544,7 +544,50 @@ static void testConnectorStatusReplies() {
     }
 }
 
+// Expected: the ring of the console driver (0006-sm8845-dwc3-usb-cdc-console.patch: ECM_RING_SLOTS 32, one frame a round, a round every
+// millisecond) must never fill between two looks, and a conversation keeps the 4 ms it had.
+static void testNetPace() {
+    const uint32_t ringSlots = 32u;
+    NetPace p{};
+    uint64_t now = 5000u, frames = 0u;
+
+    // No cable, for a minute: four looks a second instead of fifty.
+    uint32_t looks = 0u;
+    for (uint64_t t = 0; t < 60000u; ++looks) t += netStepMs(p, now + t, false, 0u, false);
+    CHECK(looks <= 60u * 4u);
+    now += 60000u;
+
+    // The host opens the interface: awake at once, even though nothing has come yet.
+    CHECK(netStepMs(p, now, true, frames, false) == 4u);
+
+    // Frames keep it at 1 ms, the gap after them at 4 ms for a second.
+    CHECK(netStepMs(p, now += 4u, true, ++frames, true) == 1u);
+    CHECK(netStepMs(p, now += 1u, true, frames, false) == 4u);
+    CHECK(netStepMs(p, now += 900u, true, frames, false) == 4u);
+    CHECK(netStepMs(p, now += 200u, true, frames, false) > 4u);
+
+    // Idle: at most 70 looks a second, and a burst that starts right after a look still fits into the ring twice.
+    looks = 0u;
+    for (uint64_t t = 0; t < 10000u; ++looks) {
+        const uint32_t step = netStepMs(p, now + t, true, frames, false);
+        CHECK(step * 2u <= ringSlots);
+        t += step;
+    }
+    CHECK(looks <= 700u);
+    now += 10000u;
+
+    // A frame that goes out counts as well: its answer is not waited for with the long step.
+    CHECK(netStepMs(p, now, true, ++frames, false) == 4u);
+    CHECK(netStepMs(p, now += 999u, true, frames, false) == 4u);
+    CHECK(netStepMs(p, now += 1u, true, frames, false) == 16u);
+
+    // Cable out and in again: not the idle step from before.
+    CHECK(netStepMs(p, now += 10000u, false, 0u, false) == 250u);
+    CHECK(netStepMs(p, now += 250u, true, frames, false) == 4u);
+}
+
 int main() {
+    testNetPace();
     testConnectorStatusReplies();
     testRepeaterTables();
     testUcsiWireAndStockVectors();
@@ -555,6 +598,6 @@ int main() {
     testSmmuPlanAndTable();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (9/9 suites)\n");
+    std::printf("usb_host_test: ALL PASS (10/10 suites)\n");
     return 0;
 }

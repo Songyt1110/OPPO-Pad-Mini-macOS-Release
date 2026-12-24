@@ -14,6 +14,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -28,6 +29,7 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>
 #pragma clang diagnostic pop
+#include "Opd2515UsbProto.h"
 
 static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size must match 26C5035r collection");
@@ -74,18 +76,25 @@ class Opd2515UsbNet : public IOEthernetController {
     uint16_t               fLastTxEth = 0;
     uint16_t               fLastRxEth = 0;
     uint32_t               fLastRxLen = 0;
+    uint64_t               fLooks     = 0;  // rounds of the receive thread
+    uint32_t               fStepMs    = 0;  // its last sleep
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
         static_cast<Opd2515UsbNet *>(arg)->rxLoop();
         thread_terminate(current_thread());
     }
 
+    void rest(uint32_t ms) {
+        fLooks++;
+        fStepMs = ms;
+        IOSleep(ms);
+    }
+
     void rxLoop() {
-        uint32_t empty = 0; // rounds in a row without a frame: a running transfer is never slowed down
+        opd2515_usb::NetPace pace = {};
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                const uint32_t darkMs = opd2515_quiet_delay_ms(4u);
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : (darkMs != 0u ? darkMs : 20u));
+                rest(opd2515_usb::netStepMs(pace, 0u, false, 0u, false));
                 continue;
             }
             uint32_t batch = 0;
@@ -105,9 +114,16 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            empty = batch != 0u ? 0u : empty < 1000u ? empty + 1u : empty;
-            const uint32_t darkMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
-            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : (darkMs != 0u ? darkMs : 4u)));
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            uint32_t ms = opd2515_usb::netStepMs(pace, ns / 1000000ULL, true, fRxDelivered + fTxCalls, batch > 0u);
+            if (batch == 0u && opd2515_lpm_is_sleeping()) {
+                ms = 200u;
+            } else if (ms == opd2515_usb::kNetIdleMs) {
+                const uint32_t darkMs = opd2515_quiet_delay_ms(2u); // together with the other clocks of a tablet at rest
+                if (darkMs != 0u) ms = darkMs;
+            }
+            rest(ms);
         }
     }
 
@@ -199,6 +215,7 @@ public:
             (unsigned long long)txB, fLastTxEth,
             (unsigned long long)fRxDelivered, (unsigned long long)rxOk, (unsigned long long)rxDrp,
             (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen);
+        sm8845_usbcon_printf("[net] en1 receive thread: step=%u ms looks=%llu\r\n", fStepMs, (unsigned long long)fLooks);
     }
 
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
