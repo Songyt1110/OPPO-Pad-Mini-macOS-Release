@@ -455,6 +455,7 @@ struct FastChgState {
     uint8_t dumpBuf[64];
     uint8_t adcBuf[10];
     uint8_t statBuf[10];
+    bool statRead;                               // the last look at a pump has filled it
     uint32_t pdoBuf[kPpsMaxPdos];
     uint8_t ufcsBuf[opd2515_ufcs::kMaxMsg];
     char traceBuf[kTraceCap];
@@ -918,7 +919,8 @@ void safeTeardownSession(const char *reason) {
 __attribute__((noinline))
 uint32_t readCpStatusAndAdc(BbI2cBus &bus, Sc8547Adc &outAdc, bool readAdc) {
     uint32_t faults = 0u;
-    if (bus.readBlock(kI2cAddrSc8547, kScRegConvStat, gFc.statBuf, 10u) == 0) {
+    gFc.statRead = bus.readBlock(kI2cAddrSc8547, kScRegConvStat, gFc.statBuf, 10u) == 0;
+    if (gFc.statRead) {
         // Block read 0x06..0x0f also reads 0x07 (resets 1s WDT!)
         faults = decodeSc8547Faults(gFc.statBuf[0], gFc.statBuf[3], gFc.statBuf[7], gFc.statBuf[9]);
     }
@@ -1039,7 +1041,7 @@ void runSvoocSession(uint8_t initLevel) {
     uint32_t gapStartMs = 0u, gapRunMs = 0u;   // longest silence before and after the pumps started
     uint32_t answerUs = 0u;                    // longest from the interrupt to the answer
     uint8_t oddCurrCnt = 0u;
-    uint8_t stillCnt = 0u;
+    PumpLook look = {};
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
     uint32_t repCnt = 0u;
@@ -1211,8 +1213,7 @@ void runSvoocSession(uint8_t initLevel) {
             lastSlowMs = tNow;
             // Feed master WDT even between heartbeats
             (void)readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn);
-            stillCnt = (gFc.ucpOn && gFc.masterCpOn && ((gFc.statBuf[0] >> 2) & 1u) == 0u) ? static_cast<uint8_t>(stillCnt + 1u) : static_cast<uint8_t>(0u);
-            if (stillCnt >= 3u) { exitReason = "pump-stopped"; break; }
+            if (pumpStopped(look, gFc.ucpOn && gFc.masterCpOn, gFc.statRead, gFc.statBuf[0])) { exitReason = "pump-stopped"; break; }
             Opd2515BatteryTelemetry &t = gFc.tel;
             opd2515_battery_get_telemetry(&t);
             // First of all: does anybody know how the battery is? The adapter goes on by itself, also when the gauge has fallen silent.
@@ -1757,7 +1758,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
     uint64_t lastLogMs = lastTickMs;
     const uint64_t cpStartMs = lastTickMs;
     uint32_t lastLoggedTgt = targetMa;
-    uint8_t notSwStreak = 0u;
+    PumpLook look = {};
     uint8_t lowIbusStreak = 0u;
     bool everCharged = false;
     uint32_t wayMa = kPpsHardMaxMa;          // what cable and plugs allow, UFCS only
@@ -1781,16 +1782,11 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
             exitReason = "pps-master-fault";
             break;
         }
-        const bool mSw = ((gFc.statBuf[0] >> 2) & 1u) != 0u;
-        if (!mSw) {
-            if (++notSwStreak >= 3u) {
-                traceAppendLine("PPS master not switching (vbus=%u vbat=%u)",
-                                gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv);
-                exitReason = "pps-not-switching";
-                break;
-            }
-        } else {
-            notSwStreak = 0u;
+        if (pumpStopped(look, true, gFc.statRead, gFc.statBuf[0])) {
+            traceAppendLine("PPS master not switching (vbus=%u vbat=%u%s)",
+                            gFc.masterAdc.vbusMv, gFc.masterAdc.vbatMv, gFc.statRead ? "" : ", it does not answer");
+            exitReason = "pps-not-switching";
+            break;
         }
         if (gFc.masterAdc.vbusMv > 11200u) {
             traceAppendLine("PPS SW VBUS OVP (%umV)", gFc.masterAdc.vbusMv);

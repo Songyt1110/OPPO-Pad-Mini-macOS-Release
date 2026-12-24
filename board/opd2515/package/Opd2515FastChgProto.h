@@ -317,6 +317,18 @@ static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUc
 static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
 static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
 
+// Has the pump stopped by itself? Bit 2 of register 0x06: it switches. Three looks that say no; a look that failed says neither yes nor no. After
+// five of those in a row, a second and more, it has stopped as well: its watchdog is fed by the same reads.
+struct PumpLook { uint8_t still, unread; };
+constexpr uint8_t kPumpStillLooks = 3u, kPumpUnreadLooks = 5u;
+static inline bool pumpStopped(PumpLook &p, bool running, bool read, uint8_t r06) {
+    if (!running) { p = {}; return false; }
+    if (!read) return ++p.unread >= kPumpUnreadLooks;
+    p.unread = 0u;
+    p.still = ((r06 >> 2) & 1u) != 0u ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(p.still + 1u);
+    return p.still >= kPumpStillLooks;
+}
+
 // Fault bitmask synthesized from 4 bytes: reg 0x06, 0x09, 0x0d, 0x0f
 enum ScFaultBit : uint32_t {
     kScFaultTsd          = 1u << 0,

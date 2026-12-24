@@ -823,8 +823,33 @@ static void testUnderCurrent(void) {
     assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
 }
 
+// Register 0x06 bit 2 = the converter switches (oplus_sc8547.h:126, oplus_hal_sc8547d.c:3342). A read that fails leaves the buffer as it was.
+static void testPumpStopped(void) {
+    const uint8_t runs = 0x04u, stands = 0x00u;
+    PumpLook p = {};
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, true, stands) && pumpStopped(p, true, true, stands));
+    // One look at a pump that has just paused, then the bus fails: the old answer must not count again.
+    p = {};
+    assert(!pumpStopped(p, true, true, stands));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, stands));
+    assert(!pumpStopped(p, true, true, runs) && p.still == 0u && p.unread == 0u);
+    // Failed looks do not hide one that has stopped.
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, false, stands) && !pumpStopped(p, true, true, stands) &&
+           !pumpStopped(p, true, false, stands) && pumpStopped(p, true, true, stands));
+    // It ran when it answered last and does not answer any more.
+    p = {};
+    assert(!pumpStopped(p, true, true, runs));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, runs));
+    assert(pumpStopped(p, true, false, runs));
+    // Before it runs nothing is counted.
+    p = {};
+    for (int i = 0; i < 20; ++i) assert(!pumpStopped(p, false, (i & 1) != 0, stands));
+    assert(p.still == 0u && p.unread == 0u);
+}
+
 int main(void) {
     testUnderCurrent();
+    testPumpStopped();
     testThirdPartyCurves();
     testCurveFollows();
     testLowCurrentFull();
