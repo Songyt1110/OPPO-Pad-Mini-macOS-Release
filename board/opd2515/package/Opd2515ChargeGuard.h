@@ -115,6 +115,8 @@ struct Guard {
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
     bool     noTemp;       // charging stopped because nobody knows the temperature
+    bool     forSleep;     // ... only because a sleep began, not after half a minute without one
+    bool     slept;        // the last look was one before a sleep
     bool     fresh;        // the channel has just come up: what the firmware was told before, perhaps by a kernel that has died, is not known
     uint64_t lostAt, backAt;
     uint64_t hotAt;
@@ -210,17 +212,21 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
         for (unsigned i = 0u; i < kSettings; ++i) keepAgain(g.k[i]);
         g.k[kVolt].used = g.k[kCurr].used = false;   // the next plug begins with the firmware's own
     }
+    if (g.slept && !l.sleeping) g.lostAt = 0u;   // awake again: half a minute from now
+    g.slept = l.sleeping;
     if (!l.plug) {
         g.noTemp = false;
     } else if (!known) {
         g.backAt = 0u;
         if (g.lostAt == 0u) g.lostAt = stamp(l.now);
-        if (!g.noTemp && (l.sleeping || l.now - g.lostAt >= kTempLostMs)) { g.noTemp = true; ev |= kEvNoTemp; }
+        const bool lost = l.now - g.lostAt >= kTempLostMs;
+        if (lost) g.forSleep = false;
+        if (!g.noTemp && (l.sleeping || lost)) { g.noTemp = true; g.forSleep = !lost; ev |= kEvNoTemp; }
     } else {
         g.lostAt = 0u;
         if (g.noTemp) {
             if (g.backAt == 0u) g.backAt = stamp(l.now);
-            if (l.now - g.backAt >= kTempBackMs) { g.noTemp = false; ev |= kEvTempBack; }
+            if (g.forSleep || l.now - g.backAt >= kTempBackMs) { g.noTemp = false; ev |= kEvTempBack; }
         }
     }
 

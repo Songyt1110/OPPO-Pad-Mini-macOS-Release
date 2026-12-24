@@ -371,6 +371,40 @@ void testNoTemperature() {
     z.l.sleeping = true;
     z.step();
     assert(z.events == kEvNoTemp && z.fw.v[kInput] == 0);
+    // Awake for two seconds every five minutes: the first reading is enough, as if there had been no sleep. It took 60 s awake, many wakes.
+    z.l.sleeping = false;
+    z.step(300000u);                           // before the first answer
+    assert(z.fw.v[kInput] == 0);
+    z.l.s.tempOk = true;
+    z.step(500u);
+    assert(z.events == (kEvNoTemp | kEvTempBack) && z.fw.v[kInput] == -1 && z.fw.v[kOutput] == 1);
+    // Also when the answer comes before the sleep has begun.
+    z.l.s.tempOk = false;
+    z.l.sleeping = true;
+    z.step(500u);
+    assert(z.fw.v[kInput] == 0);
+    z.l.s.tempOk = true;
+    z.step(500u);
+    assert(z.fw.v[kInput] == -1);
+    // But a temperature that stays away awake as well is the ordinary fault, with its minute.
+    z.l.s.tempOk = false;
+    z.step(500u);
+    z.l.sleeping = false;
+    z.steps(8u);
+    z.l.s.tempOk = true;
+    z.steps(12u);
+    assert(z.fw.v[kInput] == 0);
+    z.steps(2u);
+    assert(z.fw.v[kInput] == -1);
+    // And so is one that was already away for half a minute before the sleep.
+    z.l.s.tempOk = false;
+    z.steps(8u);
+    z.l.sleeping = true;
+    z.step(500u);
+    z.l.sleeping = false;
+    z.l.s.tempOk = true;
+    z.steps(5u);
+    assert(z.fw.v[kInput] == 0);
     // Without a charger a missing sensor changes nothing.
     Sim n;
     n.l.s.tempOk = false;
