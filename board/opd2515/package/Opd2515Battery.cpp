@@ -1059,8 +1059,9 @@ public:
                 __atomic_store_n(&oemSetWant, opd2515_fastchg::kNoSetProp, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
             }
-            sm8845_usbcon_printf("[bat] SET reply op=0x300 prop=%u res=%d len=%u active=%u\r\n",
-                                 prop, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
+            // The value comes back too, it seems. Printed only: nobody has shown yet that the firmware echoes what was asked for.
+            sm8845_usbcon_printf("[bat] SET reply op=0x300 prop=%u val=%d res=%d len=%u active=%u\r\n",
+                                 prop, val, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
             return;
         }
         if (len < 24) {
