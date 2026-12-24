@@ -103,7 +103,7 @@ int opd2515_usb_console_sleep(int rest);
 void opd2515_bt_get_hwmon(uint8_t *up, uint8_t *open, uint8_t *failed, uint8_t *ibsOn, uint32_t *ibsPct, uint32_t *cmds, uint32_t *evts, uint32_t *drops,
                           uint32_t *scoTx, uint32_t *scoRx);
 int opd2515_dpu_power_save(void);
-void opd2515_wall_after_sleep(void);
+void opd2515_wall_apply(void);
 int opd2515_dpu_power_back(void);
 int opd2515_dispcold_line(char *out, size_t cap);
 int opd2515_gpu_sleep_vote(void);
@@ -610,7 +610,7 @@ void comeUp(const char *how) {
     gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
-    if (gDepth >= 3u) opd2515_wall_after_sleep();
+    if (gDepth >= 3u) opd2515_wall_apply();
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
     const bool person = reason == kReasonSource && gPollSays != OpdPmicAlarm;

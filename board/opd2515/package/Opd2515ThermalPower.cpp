@@ -18,6 +18,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -334,7 +335,8 @@ static volatile uint8_t *gWallSh, *gWallBell;
 static volatile uint32_t gTuneWallC;       // the user's choice, 0 = as the firmware has it
 static volatile uint32_t gWallMilliC[2];   // what the firmware said last, 0 = never asked
 static volatile int32_t  gWallRc[2];       // 0 fine, -5 out of range, -3 refused (the memory is hot)
-// set false: only asks. The firmware forgets a value with a restart, so after a set there is always an asked value.
+// set false: only asks. The firmware forgets a value with a restart and starts with 105 C; Android runs with 95 C, so that is what is set
+// when the user chose nothing.
 __attribute__((noinline))
 static void wallExchange(bool set, uint32_t wallC) {
     if (!gScmi.lock) return;
@@ -355,9 +357,19 @@ static void wallExchange(bool set, uint32_t wallC) {
     IOLockUnlock(gScmi.lock);
     sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
 }
-// A deep sleep may have cost the setting (Opd2515Sleep.cpp).
-extern "C" void opd2515_wall_after_sleep(void) {
-    if (gTuneWallC != 0u) wallExchange(true, gTuneWallC);
+// The user's wall, or Android's. Called at the start, after a choice and after a deep sleep, which may have cost the setting. While the firmware's
+// own limiter of a long load is active it refuses (-3, seen for up to half a minute): then again every 5 s.
+static thread_call_t gWallCall;
+static void wallApply(thread_call_param_t, thread_call_param_t) {
+    wallExchange(true, gTuneWallC != 0u ? gTuneWallC : kWallStockC);
+    if ((gWallRc[0] != -3 && gWallRc[1] != -3) || !gWallCall) return;
+    uint64_t when = 0u;
+    clock_interval_to_deadline(5000u, kMillisecondScale, &when);
+    thread_call_enter_delayed(gWallCall, when);
+}
+extern "C" void opd2515_wall_apply(void) {
+    if (!gWallCall) gWallCall = thread_call_allocate(wallApply, nullptr);
+    if (gWallCall) (void)thread_call_enter(gWallCall);
 }
 
 __attribute__((noinline))
@@ -2405,8 +2417,8 @@ static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)); }
 static void tuneMode(uint32_t) { powerModeApply(); }
 static void tuneWall(uint32_t v) {
-    const uint32_t was = __atomic_exchange_n(&gTuneWallC, v, __ATOMIC_ACQ_REL);
-    if (v != 0u || was != 0u) wallExchange(true, v != 0u ? v : kWallStockC);   // nobody chose anything: nothing is sent
+    __atomic_store_n(&gTuneWallC, v, __ATOMIC_RELEASE);
+    opd2515_wall_apply();
     tunePolicy(0u);
 }
 static void tuneRamp(uint32_t v) {
@@ -2598,6 +2610,7 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
         __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
         const bool ok = ensureGovThreadStarted();
+        opd2515_wall_apply();
         IOSleep(300);
         sm8845_usbcon_printf("\r\n[s7] early governor: %s, clock before %u / %u MHz, %u ms after the driver start\r\n",
                              ok ? "on" : "FAILED", before[0], before[1], earlyMs);
