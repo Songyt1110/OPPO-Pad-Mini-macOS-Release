@@ -37,7 +37,56 @@ void testKnownStep() {
     // The pumps stop: the reading stays corrected until the sensor has come back, so that a session does not begin again too early.
     assert(t.step(3000, false) && t.out == 3800);
     assert(t.step(3750, false) && t.out == 3800);
-    assert(t.step(3700, false, 10001u) && t.out == 3700 && t.w.hidden == 0);
+    assert(t.step(3700, false, 30001u) && t.out == 3700 && t.w.hidden == 0);
+}
+
+// The console of the tablet, one start of the pumps (their switch: 167.902 s): property 67 falls at once, 12 stays and follows in one step
+// 11.2 s later. Whatever the moments at which the driver looks, that is no fault.
+void testRecordedStart() {
+    static const struct { uint32_t ms; int32_t p12, p67; } kSeen[] = {
+        {160000u, 3600, 3800}, {168318u, 3600, 3800}, {168732u, 3600, 3500}, {173685u, 3600, 3100},
+        {178642u, 3600, 3000}, {179054u, 3000, 3000}, {198000u, 3100, 3100},
+    };
+    for (uint32_t phase = 0u; phase < 500u; phase += 50u) {
+        TempWatch w = {};
+        int32_t out = 0;
+        for (uint32_t t = 160000u + phase; t < 200000u; t += 500u) {
+            const auto *p = &kSeen[0];
+            for (const auto &q : kSeen) if (q.ms <= t) p = &q;
+            int32_t raw = 0;
+            assert(tempHotter(true, p->p12, true, p->p67, &raw));
+            assert(tempWatchStep(w, raw, t >= 167902u, t, &out));
+            assert(out >= 3600 && out <= 3800);          // never colder than the sensor that had not fallen yet
+        }
+        assert(w.hidden == 600);
+    }
+}
+
+// The session ends before the step has come: it comes in the pause and still belongs to that start. The next session knows about it.
+void testStepInThePause() {
+    for (uint32_t fall = 1000u; fall <= 25000u; fall += 500u) {
+        TempWatch w = {};
+        int32_t out = 0;
+        for (uint32_t t = 0u; t < 60000u; t += 500u) {   // the pumps run from 5.0 to 11.4 s and from 15.9 s on
+            const bool pumps = (t >= 5000u && t < 11400u) || t >= 15900u;
+            assert(tempWatchStep(w, t >= 5000u + fall ? 3800 : 4400, pumps, 100000u + t, &out));
+            assert(out == 4400);
+        }
+        // And the sensor comes back after the last stop.
+        assert(tempWatchStep(w, 4400, false, 160000u, &out) && out == 4400 && w.hidden == 0);
+    }
+    // In the pause the same bound holds, and what falls later than that has nothing to do with the pumps.
+    Sim s;
+    assert(s.step(4400, false) && s.step(4400, true) && s.step(4400, false));
+    assert(s.step(3700, false) && s.out == 4400);
+    assert(s.step(3100, false) && s.out == 3800);         // 13 C together: the second one is not added back
+    Sim l;
+    assert(l.step(4400, false) && l.step(4400, true));
+    for (int i = 0; i < 60; ++i) assert(l.step(4400, i < 59));
+    assert(l.step(3800, false) && l.out == 3800);
+    // Without a start there is nothing to add back, however the reading falls.
+    Sim n;
+    assert(n.step(4400, false) && n.step(3800, false) && n.out == 3800);
 }
 
 void testLooseThermistor() {
@@ -56,7 +105,7 @@ void testLooseThermistor() {
     assert(!s.step(2200, true));
     Sim l;
     assert(l.step(3800, false));
-    for (int i = 0; i < 21; ++i) assert(l.step(3800, true));
+    for (int i = 0; i < 61; ++i) assert(l.step(3800, true));   // half a minute: the real step has come long before
     assert(!l.step(3000, true));
     // Without a reading from before the pumps there is nothing to compare with.
     Sim n;
@@ -133,6 +182,8 @@ void testRest() {
 
 int main() {
     testKnownStep();
+    testRecordedStart();
+    testStepInThePause();
     testLooseThermistor();
     testTwoSensors();
     testJudge();

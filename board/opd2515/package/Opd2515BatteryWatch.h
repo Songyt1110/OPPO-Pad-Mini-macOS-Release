@@ -15,21 +15,23 @@ constexpr uint32_t kNever    = 0xffffffffu;   // no good answer since the channe
 constexpr uint32_t kMaxAgeMs = 5000u;         // while fast charging each value is read every 500 ms; a lost answer costs 1.5 s, so this is three in a row
 
 // ---- The thermistor ----
-// Two properties tell the battery's temperature (12 and OPPO's 67). When the charge pumps start, the gauge reads about 8 C less within seconds
-// and gets it back when they stop (seen on the tablet: 38.0 -> 30.0 C and 30.0 -> 37.0 C). That one step is added back while the pumps run. It
-// is bounded and belongs to the start of the pumps: a sensor that comes loose looks the same, only that it falls further, or later.
+// Two properties tell the battery's temperature (12 and OPPO's 67). When the charge pumps start, the gauge reads about 8 C less and gets it
+// back when they stop (seen on the tablet: 38.0 -> 30.0 C and 30.0 -> 37.0 C). Property 67 follows within seconds, 12 in one step 10.7-11.2 s
+// after the start, also when the pumps have stopped again by then. That one step is added back. It is bounded and belongs to the start of the
+// pumps: a sensor that comes loose looks the same, only that it falls further, or later.
 constexpr int32_t  kTempOpenCentiC  = -2000;   // from here down nothing is connected (the stock driver says "no battery" at -39 C)
 constexpr int32_t  kTempShortCentiC = 12000;   // from here up it is a short circuit, not a battery
 constexpr int32_t  kTempJumpCentiC  = 300;     // more than this between two readings is not the battery's doing
 constexpr int32_t  kTempStepCentiC  = 1200;    // the largest step the pumps' start may have
 constexpr int32_t  kTempApartCentiC = 1200;    // the two properties read the same sensor, one of them may be a reading behind
-constexpr uint64_t kTempStepMs      = 10000u;  // and it comes within this time
+constexpr uint64_t kTempStepMs      = 30000u;  // and it comes within this time
 
 struct TempWatch {
     int32_t  last;     // the reading before
     int32_t  hidden;   // added back now
     int32_t  step;     // what this start of the pumps has taken away
     uint64_t since;    // the pumps have run, or rested, since then
+    uint64_t started;  // their last start, 0 = none yet
     bool     pumps, known, bad;
 };
 
@@ -53,12 +55,14 @@ static inline bool tempWatchStep(TempWatch &w, int32_t raw, bool pumps, uint64_t
         w.pumps = pumps;
         w.since = now;
         w.step = w.hidden;
+        if (pumps) w.started = now != 0u ? now : 1u;
     }
-    const bool inTime = now - w.since <= kTempStepMs;
+    const bool inTime = w.started != 0u && now - w.started <= kTempStepMs;
     const int32_t delta = raw - w.last;
     if (!pumps) {
         w.bad = false;
-        if (!inTime) w.hidden = 0;                       // the pumps rest: the sensor has had its time to come back
+        if (now - w.since > kTempStepMs) w.hidden = 0;   // the pumps rest: the sensor has had its time to come back
+        else if (w.known && inTime && delta <= -kTempJumpCentiC && w.hidden - delta <= kTempStepCentiC) w.hidden -= delta;   // the start's step, late
     } else if (!w.known || raw < 0) {                    // nothing to compare with, or colder than fast charging ever begins
         w.bad = true;
     } else if (delta <= -kTempJumpCentiC) {
