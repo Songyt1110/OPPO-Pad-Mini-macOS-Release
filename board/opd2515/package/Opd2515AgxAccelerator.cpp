@@ -78,7 +78,8 @@
 
 extern "C" void proc_selfname(char * buf, int size);
 extern "C" int proc_selfpid(void);
-static uint32_t native_gop_swaps_accepted(void) { return 0; }
+extern "C" volatile uint32_t native_legacy_swap_accepted_count;
+static uint32_t native_gop_swaps_accepted(void) { return native_legacy_swap_accepted_count; }
 extern "C" void agx_nm_left(int pid);
 static volatile int native_gpu_nm_kind = 0;
 static uint32_t hakios_icequiet(uint32_t family) { (void)family; return 0; }
@@ -3726,6 +3727,9 @@ struct agx_nmfb {
 enum { kAGXNmfbNone = 0, kAGXNmfbCleared, kAGXNmfbStrike, kAGXNmfbOff };
 
 static struct agx_nmfb agx_nmfb_live;
+static uint64_t agx_nm_told_at;         /* when that render server was told, ns since boot */
+static char agx_nm_names[2][160];       /* `gpu nm <names>`: the list of this boot, instead of agx-nmv2 */
+static volatile uint32_t agx_nm_sel;    /* 0: agx-nmv2 counts; 1, 2: agx_nm_names[agx_nm_sel - 1] */
 
 static uint32_t agx_nm_one(void);     /* NMP2, below */
 
@@ -3738,9 +3742,10 @@ static uint32_t agx_nm_one(void);     /* NMP2, below */
 static bool
 agx_nmfb_armed(void)
 {
-	uint32_t v = 0;         /* (default 0 here; built in =1) */
+	uint32_t v = 1;         /* OPD2515: armed unless agx-nmfb=0 */
 
-	return agx_nm_one() == 0 && PE_parse_boot_argn("agx-nmfb", &v, sizeof(v)) && v != 0;
+	PE_parse_boot_argn("agx-nmfb", &v, sizeof(v));
+	return agx_nm_one() == 0 && v != 0;
 }
 
 static void
@@ -3798,8 +3803,19 @@ static void
 agx_nm_told(void)
 {
 	struct agx_nmfb * s = &agx_nmfb_live;
+	int pid = proc_selfpid();
 
-	agx_nmfb_told(s, proc_selfpid(), native_gop_swaps_accepted());
+	/* OPD2515: nothing calls agx_nm_left at a process's end here; the next render server's question shows that the last one is gone */
+	if (s->pid != 0 && s->pid != pid) {
+		agx_nm_left(s->pid);
+	}
+	if (s->off != 0) {
+		return;
+	}
+	if (s->pid != pid) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &agx_nm_told_at);
+	}
+	agx_nmfb_told(s, pid, native_gop_swaps_accepted());
 	if (s->said == 0) {
 		s->said = 1;
 		if (agx_nm_one() != 0) {
@@ -3817,13 +3833,16 @@ void
 agx_nm_left(int pid)
 {
 	struct agx_nmfb * s = &agx_nmfb_live;
+	uint64_t now;
 	bool armed;
 
 	if (s->pid == 0 || s->pid != pid) {
 		return;
 	}
 	armed = agx_nmfb_armed();
-	switch (agx_nmfb_left(s, pid, native_gop_swaps_accepted(), armed)) {
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	/* OPD2515: one that swapped but did not live for a minute counts as one that never swapped */
+	switch (agx_nmfb_left(s, pid, now - agx_nm_told_at >= 60 * NSEC_PER_SEC ? native_gop_swaps_accepted() : s->swaps, armed)) {
 	case kAGXNmfbCleared:
 		IOLog("agx: nm: %s[%d] left after its swaps: no strike\n", kRenderServer, pid);
 		break;
@@ -3871,10 +3890,53 @@ agx_nm_left(int pid)
 __attribute__((noinline)) static bool
 agx_nmv2(const char * name)
 {
-	char list[192];
+	char boot[192], not_name[36] = "-";
+	const char * list = boot;
+	uint32_t sel = agx_nm_sel;
 
-	return agx_nmfb_live.off == 0 && name[0] != '\0' && PE_parse_boot_arg_str("agx-nmv2", list, sizeof(list)) &&
-	       ((list[0] == '/' && list[1] == '\0') || agx_list_has(list, name));      /* (off: NMR (b), above) */
+	if (agx_nmfb_live.off != 0 || name[0] == '\0') {      /* (off: NMR (b), above) */
+		return false;
+	}
+	if (sel != 0) {
+		list = agx_nm_names[sel - 1];
+	} else if (!PE_parse_boot_arg_str("agx-nmv2", boot, sizeof(boot))) {
+		return false;
+	}
+	/* OPD2515: "/" everyone, "/,-Name,-Name" everyone but these */
+	if (list[0] == '/' && (list[1] == '\0' || list[1] == ',')) {
+		strlcpy(not_name + 1, name, sizeof(not_name) - 1);
+		return !agx_list_has(list, not_name);
+	}
+	return agx_list_has(list, name);
+}
+
+/* `gpu nm [names | off | boot]`: who is on NativeMetal from now on (a program that has its device keeps it); NULL: only the state */
+extern "C" int
+opd2515_agx_nm(const char * names, char * out, size_t size)
+{
+	struct agx_nmfb * s = &agx_nmfb_live;
+	char boot[192] = {};
+	uint32_t sel = agx_nm_sel;
+
+	if (names != NULL) {
+		if (strcmp(names, "boot") == 0) {
+			sel = 0;
+		} else {
+			sel = sel == 1 ? 2 : 1;
+			strlcpy(agx_nm_names[sel - 1], strcmp(names, "off") == 0 ? "" : names, sizeof(agx_nm_names[0]));
+		}
+		OSMemoryBarrier();
+		agx_nm_sel = sel;
+		s->strikes = 0;
+		s->off = 0;
+	}
+	if (sel == 0) {
+		(void)PE_parse_boot_arg_str("agx-nmv2", boot, sizeof(boot));
+	}
+	snprintf(out, size, "on NativeMetal: %s (%s), way back %s, strikes %u%s, render server told: %d", sel != 0 ? (agx_nm_names[sel - 1][0] != '\0' ?
+	    agx_nm_names[sel - 1] : "nobody") : boot[0] != '\0' ? boot : "nobody", sel != 0 ? "this boot" : "start line", agx_nmfb_armed() ? "armed" : "off",
+	    s->strikes, s->off != 0 ? " -> FALLEN BACK" : "", (int)s->pid);
+	return 0;
 }
 
 /*
@@ -3891,7 +3953,7 @@ agx_nmv2(const char * name)
 static uint32_t
 agx_nm_one(void)
 {
-	uint32_t one = 1;
+	uint32_t one = 0;       /* OPD2515: no kind of image is told to this driver, the list decides */
 
 	PE_parse_boot_argn("agx-nmone", &one, sizeof(one));
 	return one;
@@ -4037,10 +4099,11 @@ agx_note_read(const char * key)
 	nm = plugin ? "NMAdrenoMetal" : "NMAdrenoMetalDevice";
 	proc_selfname(name, sizeof(name));
 	route = agx_nm_route(name);     /* NMP2: agx-nmone=0: agx_nmv2(name) as before */
-	routed = route == 1;
 	if (route != 0 && agx_is_render_server(name, sizeof(name))) {
 		agx_nm_told();
+		route = agx_nm_route(name);     /* (this question may just have been the second strike) */
 	}
+	routed = route == 1;
 	agx_nm_count(route, name, key);
 	/* (as before for everyone else: MetalPluginName only, the line unchanged; kind 2 names NativeMetal's registry name) */
 	if ((route != 0 || plugin) && OSIncrementAtomic(&agx_reads) < 24) {
@@ -4087,14 +4150,12 @@ AGXAccelerator::serializeProperties(OSSerialize * s) const
 	proc_selfname(name, sizeof(name));
 	route = agx_nm_route(name);     /* NMP2: agx-nmone=0: agx_nmv2(name) as before */
 	agx_nm_count(route, name, "all properties");
-	if (route == 2 && agx_is_render_server(name, sizeof(name))) {
+	if (route != 0 && agx_is_render_server(name, sizeof(name))) {
 		agx_nm_told();
+		route = agx_nm_route(name);
 	}
 	if (route != 1 || (table = dictionaryWithProperties()) == NULL) {
 		return IOService::serializeProperties(s);
-	}
-	if (agx_is_render_server(name, sizeof(name))) {
-		agx_nm_told();
 	}
 	ok = agx_set(table, "MetalPluginName", "NMAdrenoMetal") && agx_set(table, "MetalPluginClassName", "NMAdrenoMetalDevice") &&
 	    table->serialize(s);

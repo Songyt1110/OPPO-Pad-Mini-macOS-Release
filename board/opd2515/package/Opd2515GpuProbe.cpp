@@ -40,6 +40,7 @@ bool opd2515_agx_publish(const char *why);
 void opd2515_agx_withdraw(const char *why);
 int  opd2515_dump_ws_crash(int force);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+int  opd2515_agx_nm(const char *names, char *out, size_t size);
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_qmp_send(const char *msg);
 uint8_t opd2515_thermal_get_pressure(void);
@@ -5444,6 +5445,13 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              gHangLastMs, gRestartDone, gRestartLost);
         return 1;
     }
+    if (strncmp(line, "gpu nm", 6) == 0 && (line[6] == '\0' || line[6] == ' ')) {   // gpu nm [<process>[,<process>] | / | /,-<process> | off | boot]
+        const char *a = line + 6; char st[300];
+        while (*a == ' ') ++a;
+        opd2515_agx_nm(*a != '\0' ? a : nullptr, st, sizeof(st));
+        sm8845_usbcon_printf("\r\n[gpu] nm: %s\r\n", st);
+        return 1;
+    }
     if (strncmp(line, "gpu queue", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {   // gpu queue [0..8] [fence 0|1]
         const char *p = line + 9;
         while (*p == ' ') ++p;
@@ -5454,7 +5462,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              opd2515_gpu_queue_limit, opd2515_gpu_held, gFrameTurns, gFrameAsked, opd2515_gpu_job_us, opd2515_gpu_fence_early);
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu nm <names>\r\n");
     return 1;
 }
 
