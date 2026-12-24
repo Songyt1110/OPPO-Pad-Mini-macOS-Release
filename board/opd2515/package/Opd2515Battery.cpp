@@ -826,6 +826,11 @@ class Opd2515Battery : public IOPMPowerSource {
             refreshTimer->setTimeoutMS(refreshPeriod());
         }
         const bool plugged  = !ownBus && (wasOnline || keptNow);
+        // Whoever pulls the cable and plugs it in wants to see it charge: that ends a test somebody has left on.
+        if (before && !plugged && __atomic_exchange_n(&gPretendBattery, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            sm8845_usbcon_printf("[bat] unplugged: the test 's6 pm battery 1' is over\r\n");
+            sendChgSuspendVal(-1, "unplugged");
+        }
         const bool pretend  = __atomic_load_n(&gPretendBattery, __ATOMIC_ACQUIRE) != 0u;
         const bool ext      = plugged && !pretend && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
         const bool full     = has(0) && vals[0] == 4;
