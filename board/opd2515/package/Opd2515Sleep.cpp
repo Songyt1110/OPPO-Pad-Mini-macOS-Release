@@ -136,6 +136,7 @@ void opd2515_buttons_set_screen_off(int off, const char *reason);
 int  opd2515_buttons_is_screen_off(void);
 void opd2515_buttons_sleep_begin(void);
 int  opd2515_buttons_sleep_poll(void);
+int  opd2515_buttons_sleep_pending(void);
 void opd2515_buttons_wake_by_power(void);
 }
 
@@ -359,6 +360,7 @@ void prepare(void) {
     gAlarmRc = gAlarmS ? opd2515_pmic_alarm(gAlarmS) : 1;
     const bool rest = othersRest();
     opd2515_buttons_sleep_begin();
+    if (opd2515_buttons_sleep_pending() != 0) gScreenWanted = 1u;
     readModes(gModeBefore);
     gCut = opd2515_sleep::cutOf(gDown != 0u, gScreenWanted != 0u, opd2515_dpu_rest_state(), gDispRc[0]);
     gUfsRc[0] = gUfsGroups && gCut == 0u ? opd2515_ufs_park(gUfsGroups) : 1;

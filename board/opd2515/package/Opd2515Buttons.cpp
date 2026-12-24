@@ -510,7 +510,7 @@ void showPlugEnd(void) {
     if (!used) applyScreenOffState(true, "charger shown");
 }
 // A key's interrupt (Opd2515PmicIrq.cpp) wakes the thread below, which then reads the keys until they are all up again.
-volatile uint32_t gKeySeq = 0;
+volatile uint32_t gKeySeq = 0, gKeyDone = 0;   // interrupts seen; the last one whose keys were read until all were up
 constexpr uint32_t kKeyFallbackMs = 1000u;   // looks this often anyway, should an interrupt ever get lost
 void keyDown(void) {
     __atomic_add_fetch(&gKeySeq, 1u, __ATOMIC_ACQ_REL);
@@ -582,6 +582,7 @@ void buttonPollThread(void *, wait_result_t) {
             pollMs = darkMs != 0u ? darkMs : 30u;
         }
         const bool allUp = raw == 0u && candMask == 0u && stableMask == 0u && rcP == 0 && rcG == 0;
+        if (allUp) __atomic_store_n(&gKeyDone, keySeq, __ATOMIC_RELEASE);
         if (allUp && opd2515_pmic_keys_armed()) waitForKey(keySeq);
         else IOSleep(pollMs);
     }
@@ -858,6 +859,11 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
 extern "C" void opd2515_buttons_sleep_begin(void) {
     gSleepSeenReleased = false;
     gSleepReadErrs = 0;
+}
+
+// The last core asks before it waits: a key whose interrupt came, but whose thread did not get to run any more.
+extern "C" int opd2515_buttons_sleep_pending(void) {
+    return opd2515_pmic_keys_armed() && __atomic_load_n(&gKeySeq, __ATOMIC_ACQUIRE) != __atomic_load_n(&gKeyDone, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
 extern "C" int opd2515_buttons_sleep_poll(void) {
