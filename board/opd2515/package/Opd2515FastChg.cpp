@@ -290,6 +290,11 @@ struct FastChgState {
     bool buckChargingEnabled = false;
     uint8_t noHsStreak = 0u;
     uint8_t ppsFailStreak = 0u;
+    SvoocLinkState link = {};              // worker only
+    volatile uint32_t linkFresh = 0u;      // another plug: forget what the last cable could carry
+    volatile uint64_t vbusLostMs = 0ULL;   // since when VBUS is away, 0 = there
+    volatile uint64_t holdUntilMs = 0ULL;
+    volatile uint64_t settleUntilMs = 0ULL;
     uint32_t ppsReqMv = 0u;
     uint32_t ppsReqMa = 0u;
     int32_t lastAppliedIclUa = -1;
@@ -785,13 +790,14 @@ void runSvoocSession(uint8_t initLevel) {
     uint8_t thermalCap = (initCgcl < initPressCap) ? initCgcl : initPressCap;
     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
     if (thermalCap < effInit) effInit = thermalCap;
+    effInit = svoocLinkLimit(gFc.link, effInit);
     uint8_t lastEffTarget = effInit;
     svoocFsmInit(gFc.fsm, effInit);
     gFc.dualCp = {};
     gFc.masterAdc = {};
     gFc.slaveAdc = {};
-    traceAppendLine("session start: arm=%u00mA curve=%u00mA cgcl=%u00mA eff=%u00mA soc=%u%% t=%d",
-                    initLevel, sessionCap, initCgcl, effInit, t0.socPct, initTemp);
+    traceAppendLine("session start: arm=%u00mA curve=%u00mA cgcl=%u00mA cable=%u00mA eff=%u00mA soc=%u%% t=%d",
+                    initLevel, sessionCap, initCgcl, gFc.link.cap, effInit, t0.socPct, initTemp);
 
     if (!was4783SetFastChg(true)) {
         safeTeardownSession("was4783-switch-fail");
@@ -819,6 +825,9 @@ void runSvoocSession(uint8_t initLevel) {
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
     uint32_t repCnt = 0u;
+    uint64_t chargingSinceMs = 0ULL;
+    uint32_t carriedMa = 0u;       // the latest total; the readings are cleared by the teardown
+    bool linkBad = false;          // the session ends because of the cable
     const char *exitReason = "stopped";
 
     while (true) {
@@ -826,6 +835,7 @@ void runSvoocSession(uint8_t initLevel) {
         if (arm == 0u) { exitReason = "user-off"; break; }
         uint8_t effTarget = (arm < sessionCap) ? static_cast<uint8_t>(arm) : sessionCap;
         if (thermalCap < effTarget) effTarget = thermalCap;
+        effTarget = svoocLinkLimit(gFc.link, effTarget);
         if (effTarget != lastEffTarget) {
             traceAppendLine("TARGET %u->%u (arm=%u curve=%u therm=%u)",
                             lastEffTarget, effTarget, arm, sessionCap, thermalCap);
@@ -846,13 +856,14 @@ void runSvoocSession(uint8_t initLevel) {
                     txFailCnt++;
                     traceAppendLine("TX_FAIL rx=%02x fl=%02x cnt=%u rearm=%u",
                                     rx, flag, txFailCnt, rearmed ? 1u : 0u);
-                    if (flag == 0x0fu || txFailCnt >= 4u) { exitReason = "tx-fail"; break; }
+                    if (flag == 0x0fu || txFailCnt >= 4u) { exitReason = "tx-fail"; linkBad = true; break; }
                 }
                 if ((flag & kVoocFlagRxDone) && flag != 0x0fu) {
                     lastRxMs = nowMs();
                     Opd2515BatteryTelemetry t = {};
                     opd2515_battery_get_telemetry(&t);
                     const uint32_t totalIbus = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
+                    if (gFc.masterCpOn) carriedMa = totalIbus;
                     const bool limPaused = (opd2515_battery_get_chg_limit_paused() != 0u);
                     const bool safeOk = t.tempValid &&
                                         (checkFastChgSafety(true, 2u, t.batCentiC,
@@ -878,6 +889,7 @@ void runSvoocSession(uint8_t initLevel) {
                         (void)opd2515_battery_soccp_set(kPropCpWorkStart, 1);
                         gFc.cpWorkNotified = true;
                         (void)mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, 0x02u, 0x20u); // 0x2002 LE
+                        __atomic_store_n(&gFc.settleUntilMs, nowMs() + kSvoocLinkSettleMs, __ATOMIC_RELEASE);
                         sc8547SvoocHwSetting(mb, false);
                         BbI2cBus sb;
                         if (sb.begin(kGpioSlaveSda, kGpioSlaveScl, 2500u)) {
@@ -892,8 +904,10 @@ void runSvoocSession(uint8_t initLevel) {
                         if (mb.writeReg8(kI2cAddrSc8547, kScRegChgCtrl,
                                          sc8547ChgCtrlVal(gFc.masterId, false, true)) == 0) {
                             gFc.masterCpOn = true;
+                            chargingSinceMs = nowMs();
                         }
                     }
+                    if (step.cmdHandled == 0x01u && (flag & kVoocFlagTxFail) == 0u) txFailCnt = 0u;   // only failures in a row count
                     // Refresh status (resets 1s WDT) + ADC after TX window is satisfied
                     const uint32_t mf = readCpStatusAndAdc(mb, gFc.masterAdc, gFc.fsm.fastchgAllowedTx);
                     if (mf != 0u && gFc.masterCpOn) {
@@ -904,7 +918,8 @@ void runSvoocSession(uint8_t initLevel) {
                     if (step.abortSession) {
                         traceAppendLine("FSM abort rx=%02x c=%02x loc=%04x far=%04x",
                                         rx, step.cmdHandled, gFc.fsm.codeIdLocal, gFc.fsm.codeIdFar);
-                        exitReason = "fsm-abort";
+                        exitReason = (step.cmdHandled == 0x09u) ? "usb-bad" : "fsm-abort";
+                        linkBad = true;
                         break;
                     }
                     const bool shiftedRx = ((rx >> 5) != 4u && (rx >> 5) != 5u && (rx >> 5) != 3u);
@@ -1086,6 +1101,15 @@ void runSvoocSession(uint8_t initLevel) {
     }
     wIrq.close();
     mb.end();
+    if (linkBad && chargingSinceMs != 0ULL) {   // before the teardown: the adapter lets VBUS go in it
+        const uint64_t now = nowMs();
+        svoocLinkFailed(gFc.link, carriedMa, lastEffTarget, now - chargingSinceMs);
+        __atomic_store_n(&gFc.holdUntilMs, now + kSvoocLinkHoldMs, __ATOMIC_RELEASE);
+        traceAppendLine("CABLE: failed at %umA of %u00mA after %u s -> %s %u00mA", carriedMa, lastEffTarget,
+                        static_cast<uint32_t>((now - chargingSinceMs) / 1000ULL),
+                        gFc.link.off ? "ordinary charging, not" : "limit", gFc.link.cap);
+    }
+    __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
     safeTeardownSession(exitReason);
 }
 
@@ -1523,6 +1547,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
         const uint32_t arm = __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE);
         if (arm == 0u) break;
 
+        if (__atomic_exchange_n(&gFc.linkFresh, 0u, __ATOMIC_ACQ_REL) != 0u) gFc.link = {};
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
         if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
@@ -1557,7 +1582,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
                 }
 
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
-                if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused &&
+                if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && !gFc.link.off &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     runSvoocSession(static_cast<uint8_t>(arm));
                     const int coolSteps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
@@ -1592,7 +1617,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
             } else {
                 // Non-PD path: SuperVOOC on DCP/wall chargers + buck thermal cap
                 applyBuckThermalCap(tOk, effTemp, screenOn);
-                if (wallOk && gateOk && curveOk && gFc.noHsStreak < kMaxNoHandshakeRetries) {
+                if (wallOk && gateOk && curveOk && !gFc.link.off && gFc.noHsStreak < kMaxNoHandshakeRetries) {
                     const SafetyReject rej = checkFastChgSafety(true, ctype, effTemp, vbat, t.socPct, 0u, limPaused, true);
                     if (rej == kSafeOk) {
                         runSvoocSession(static_cast<uint8_t>(arm));
@@ -2071,6 +2096,16 @@ extern "C" void opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive
         if (outVbusMv) *outVbusMv = 0;
         if (outIbusMa) *outIbusMa = 0;
     }
+}
+
+extern "C" uint32_t opd2515_fastchg_note_vbus(int online) {
+    const uint64_t now = nowMs();
+    const uint64_t lost = __atomic_load_n(&gFc.vbusLostMs, __ATOMIC_ACQUIRE);
+    if (lost != 0ULL && now - lost >= kSvoocLinkUnplugMs) __atomic_store_n(&gFc.linkFresh, 1u, __ATOMIC_RELEASE);
+    if (online) __atomic_store_n(&gFc.vbusLostMs, 0ULL, __ATOMIC_RELEASE);
+    else if (lost == 0ULL) __atomic_store_n(&gFc.vbusLostMs, now, __ATOMIC_RELEASE);
+    return (now < __atomic_load_n(&gFc.holdUntilMs, __ATOMIC_ACQUIRE) ? kOpdFastChgHold : 0u) |
+           (online && now < __atomic_load_n(&gFc.settleUntilMs, __ATOMIC_ACQUIRE) ? kOpdFastChgSettle : 0u);
 }
 
 extern "C" void opd2515_fastchg_init(void) {

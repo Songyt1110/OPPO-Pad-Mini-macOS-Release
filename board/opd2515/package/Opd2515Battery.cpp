@@ -706,7 +706,8 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
-        const bool plugged  = !ownBus && has(10) && vals[10] != 0;
+        const uint32_t fcNote = opd2515_fastchg_note_vbus(has(10) && vals[10] != 0);
+        const bool plugged  = !ownBus && has(10) && (vals[10] != 0 || (fcNote & kOpdFastChgHold) != 0u);
         const bool pretend  = __atomic_load_n(&gPretendBattery, __ATOMIC_ACQUIRE) != 0u;
         const bool ext      = plugged && !pretend && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
         const bool full     = has(0) && vals[0] == 4;
@@ -714,7 +715,7 @@ class Opd2515Battery : public IOPMPowerSource {
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-        const bool charging = !pretend && !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
+        const bool charging = !pretend && !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && (fcNote != 0u || (fc && ma > 50))));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);

@@ -800,6 +800,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         if (s.adjustState == 1u) s.adjustState = 2u;
         payload7 = svoocEncodeCurrPayload(s.targetCurrLevel);
     } else if (cmd == 0x01u) { // GET_BATT_VOL (heartbeat)
+        s.errCount = 0u;       // a good frame: the garbled ones before it were single hits, as in the stock driver
         if (s.currChangeReq > 0u && s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.currChangeReq--;
             s.adjustState = 1u;
@@ -875,6 +876,34 @@ constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
+
+// What the cable in use carries. The adapter withdraws (TELL_USB_BAD) or the serial link on D+/D- breaks down when the current is too much for
+// the cable. The stock driver then charges without fast charging until the next plug; here the current is lowered first, once or twice.
+constexpr uint8_t  kSvoocLinkMinLevel  = 15u;      // 1.5 A: below that ordinary charging is as good
+constexpr uint32_t kSvoocLinkGoodMs    = 60000u;   // a session that lasted: its end says nothing about the cable, the first time
+constexpr uint32_t kSvoocLinkUnplugMs  = 3500u;    // without VBUS for longer: another plug, not the adapter's own restart
+constexpr uint32_t kSvoocLinkHoldMs    = 6000u;    // the adapter restarts and shakes hands again: still plugged in
+constexpr uint32_t kSvoocLinkSettleMs  = 8000u;    // a young session, the gauge has not seen the current yet
+
+struct SvoocLinkState {
+    uint8_t cap;        // highest level for this plug (100 mA), 0 = no limit found
+    bool    off;        // ordinary charging until the next plug
+    bool    forgiven;   // one end after a long good session has been let pass
+};
+
+// The link failed at carriedMa (both pumps) while level was asked for.
+static inline void svoocLinkFailed(SvoocLinkState &l, uint32_t carriedMa, uint8_t level, uint64_t lastedMs) {
+    if (lastedMs >= kSvoocLinkGoodMs && !l.forgiven) { l.forgiven = true; return; }
+    const uint32_t half = carriedMa / 200u;                          // half of what it failed at ...
+    const uint32_t less = static_cast<uint32_t>(level) * 3u / 4u;    // ... and clearly less than what was asked for
+    const uint32_t next = (half < less) ? half : less;
+    if (next < kSvoocLinkMinLevel) { l.off = true; return; }
+    l.cap = static_cast<uint8_t>(next);
+}
+
+static inline uint8_t svoocLinkLimit(const SvoocLinkState &l, uint8_t level) {
+    return (l.cap != 0u && l.cap < level) ? l.cap : level;
+}
 
 // Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
 // external SC8547D charge pumps are actively switching. A real 8152 mAh cell cannot cool by

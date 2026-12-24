@@ -508,8 +508,43 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
 }
 
+static void testSvoocLink(void) {
+    // Seen on the tablet with a thin cable: serial link lost at 3.9 A (6.1 A asked for); 3.0 A: TELL_USB_BAD; 2.0 A holds.
+    SvoocLinkState l = {};
+    assert(svoocLinkLimit(l, 61u) == 61u);
+    svoocLinkFailed(l, 3950u, 61u, 5000u);
+    assert(!l.off && l.cap == 19u && svoocLinkLimit(l, 61u) == 19u && svoocLinkLimit(l, 15u) == 15u);
+    svoocLinkFailed(l, 1900u, 19u, 9000u);          // even that is too much: ordinary charging
+    assert(l.off);
+    l = {};
+    svoocLinkFailed(l, 5800u, 58u, 600000u);        // ten good minutes: the first end is let pass ...
+    assert(!l.off && l.cap == 0u && l.forgiven);
+    svoocLinkFailed(l, 5800u, 58u, 600000u);        // ... the second is not
+    assert(!l.off && l.cap == 29u);
+    l = {};
+    svoocLinkFailed(l, 0u, 61u, 100u);              // no current yet
+    assert(l.off);
+
+    // Garbled frames between good ones do not end the session, three in a row do.
+    SvoocFsm f = {};
+    svoocFsmInit(f, 61u);
+    f.firstFrameOk = true;
+    f.idOk = true;
+    f.fastchgAllow = true;
+    f.fastchgAllowedTx = true;
+    f.askCmd = 0xffu;
+    for (int i = 0; i < 20; ++i) {
+        assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+        assert(!svoocFsmOnRx(f, 0x82u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+    }
+    assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+    assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+    assert(svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+}
+
 int main(void) {
     testSoccpFramingAndPdo();
+    testSvoocLink();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();
     testDualCpAndSafety();
