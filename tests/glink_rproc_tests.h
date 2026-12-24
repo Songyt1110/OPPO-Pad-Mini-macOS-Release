@@ -405,9 +405,100 @@ static int run_all() {
               "QMI RESP wrong msgId rejected");
     }
 
-    // ---- 7. Sound path ----
+    // ---- 7. Sound guard ----
     {
         using namespace opd2515_rproc;
+        // A DSP that plays a block every 10 ms and gives it back, seen every 10 ms.
+        struct Dsp {
+            SoundGuard g;
+            SoundSample s = {1000u, 0u, 4u, 0u, 0u, true, true};
+            uint32_t stopped = 0u, asked = 0u, rebuilt = 0u, back = 0u;
+            uint64_t stoppedAt = 0u, rebuiltAt = 0u;
+            bool answers = true, tellNews = false;
+            void run(uint32_t ms, bool alive) {
+                for (uint32_t t = 0; t < ms; t += 10u) {
+                    s.nowMs += 10u;
+                    if (alive && s.running && s.out) { s.done++; s.dspRead = (s.dspRead + 72u) % 16384u; s.dspSent++; }
+                    const SoundEvent e = g.step(s);
+                    if (e == SoundEvent::Stopped) { stopped++; stoppedAt = s.nowMs; }
+                    if (e == SoundEvent::AskAgain) asked++;
+                    if (e == SoundEvent::Rebuild) { rebuilt++; rebuiltAt = s.nowMs; }
+                    if (e == SoundEvent::Back) back++;
+                    if (e == SoundEvent::Stopped || e == SoundEvent::AskAgain) tellNews = g.answered(answers);
+                }
+            }
+        };
+        {   // Ten minutes of sound, a pause with nothing out, a rest: nothing to report.
+            Dsp d;
+            d.run(600000u, true);
+            d.s.out = 0u; d.run(60000u, false);
+            d.s.out = 4u; d.s.running = false; d.run(60000u, false);
+            d.s.running = true; d.run(1500u, false);   // the DSP takes 1.5 s: late, not dead
+            d.run(1000u, true);
+            check(d.stopped == 0u && d.g.stops == 0u && d.g.state == SoundState::Ok, "sound guard: quiet in normal use");
+        }
+        {   // Issue #103: sent=99547 done=99543, four blocks out, the DSP answers nothing.
+            Dsp d;
+            d.answers = false;
+            d.s.done = 99543u - 100u;
+            d.run(1000u, true);
+            check(d.s.done == 99543u, "sound guard: test counts as in the issue");
+            const uint64_t last = d.s.nowMs;
+            d.run(29000u, false);
+            check(d.stopped == 1u && d.stoppedAt - last >= 2000u && d.stoppedAt - last <= 2020u, "sound guard: noticed after 2 s, once");
+            check(d.g.state == SoundState::DspDead && d.g.dspStops == 1u && d.tellNews, "sound guard: DSP dead, told");
+            check(!d.g.dspReads && !d.g.dspSends, "sound guard: the DSP neither reads nor sends");
+            check(d.rebuilt == 0u, "sound guard: no rebuild with a dead DSP");
+            d.run(60000u, false);
+            check(d.asked >= 2u && d.asked <= 3u && d.stopped == 1u && !d.tellNews && d.g.dspStops == 1u,
+                  "sound guard: asked again every 30 s, without a new line");
+            d.run(100u, true);
+            check(d.back == 1u && d.g.state == SoundState::Ok, "sound guard: a DSP that comes back is noticed");
+        }
+        {   // Only the sound path is dead, the DSP serves the sensors on.
+            Dsp d;
+            d.run(1000u, true);
+            for (uint32_t i = 0; i < 300u; ++i) { d.s.dspSent++; d.s.dspRead += 24u; d.run(10u, false); }
+            check(d.stopped == 1u && d.rebuilt == 1u && d.g.dspReads && d.g.dspSends, "sound guard: living DSP, one rebuild");
+            d.run(20000u, false);
+            check(d.rebuilt == 1u, "sound guard: a rebuild that does not help is not repeated");
+            d.run(50000u, true);
+            d.run(3000u, false);
+            check(d.back == 1u && d.stopped == 2u && d.rebuilt == 1u, "sound guard: stops again within a minute: told, not rebuilt");
+            d.run(61000u, true);
+            d.run(3000u, false);
+            check(d.stopped == 3u && d.rebuilt == 2u, "sound guard: a minute of sound allows the next rebuild");
+        }
+        {   // Somebody records (or it is not allowed): the rebuild waits for the end.
+            Dsp d;
+            d.s.mayRebuild = false;
+            d.run(1000u, true);
+            d.run(10000u, false);
+            check(d.stopped == 1u && d.rebuilt == 0u, "sound guard: no rebuild under a recording");
+            d.s.mayRebuild = true;
+            const uint64_t from = d.s.nowMs;
+            d.run(100u, false);
+            check(d.rebuilt == 1u && d.rebuiltAt - from == 10u, "sound guard: rebuilt when the recording ends");
+        }
+        {   // Nobody looked for eight hours (system sleep): that is not two seconds of silence.
+            Dsp d;
+            d.run(1000u, true);
+            d.s.nowMs += 8ull * 3600u * 1000u;
+            d.run(1000u, false);
+            check(d.stopped == 0u, "sound guard: a gap in looking does not count");
+            d.run(1100u, false);
+            check(d.stopped == 1u, "sound guard: but the silence after it does");
+        }
+        {   // The DSP died while the sound rested: the next start fails, with no block out.
+            SoundGuard g;
+            check(g.startFailed() == SoundEvent::Stopped && g.answered(false) && g.state == SoundState::DspDead && g.stops == 1u,
+                  "sound guard: failed start, dead DSP");
+            check(g.startFailed() == SoundEvent::None, "sound guard: the next failed starts are no news");
+            g.heard();
+            check(g.state == SoundState::PathDead, "sound guard: an answer to anything means the DSP lives");
+            check(g.startFailed() == SoundEvent::AskAgain && !g.answered(true), "sound guard: still only the path, no new line");
+            check(g.startFailed() == SoundEvent::AskAgain && g.answered(false) && g.dspStops == 2u, "sound guard: now the DSP too, told");
+        }
         // The memory goes only when every request was answered.
         check(maySoundMemoryGo(0u, true, true) && maySoundMemoryGo(0u, true, false) && maySoundMemoryGo(0u, false, false),
               "sound memory: all confirmed, or never mapped");
