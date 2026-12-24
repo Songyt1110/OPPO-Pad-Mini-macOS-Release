@@ -48,7 +48,8 @@ enum { kOpdFastChgHold = 1u,      // the adapter restarts between two sessions: 
 uint32_t opd2515_fastchg_note_vbus(int online, int contact);
 int opd2515_fastchg_plug_watch(int on);   // before and after a sleep: the pump tells of a charger being plugged in
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
-enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u };
+enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u,
+       kOpdChargingGiveBack = 8u };   // the charger is being brought back to 5 V, nothing may be agreed with it
 uint32_t opd2515_battery_charging_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 // So often have VBUS or the charger's type gone away. What is agreed with a charger names the count it began with ("when") and is refused

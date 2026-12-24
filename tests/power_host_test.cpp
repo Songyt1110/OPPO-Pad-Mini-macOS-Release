@@ -1255,6 +1255,11 @@ static void testPlug() {
     run(nullptr);
     b.clockMs += kPlugWatchMs;
     assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
+    b.waitVbus = true;                   // the charger was told to go back to 5 V: VBUS is only in the whole round
+    b.fcWatch = 1u;
+    for (unsigned i = 0; i < 4u; ++i) assert(b.refreshPeriod() == kKeptRefreshMs && b.refreshMask() == kPollAll);
+    b.waitVbus = false;
+    b.fcWatch = 0u;
     b.fcActive = 1u;
     assert(b.refreshPeriod() == kFastRefreshMs);
     unsigned full = 0;

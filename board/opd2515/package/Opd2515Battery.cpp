@@ -271,6 +271,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
     volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off
+    bool waitVbus = false;            // the charger was told to go back to 5 V (giveInputBack)
     volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
     opd2515_guard::Supply supply = { 0u, -1 };
     bool wasUp = false;
@@ -449,6 +450,7 @@ struct Opd2515Battery : BatteryPollFixture {
         Look l = {};
         l.now = nowMs();
         l.plug = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
+        if (l.plug && !guard.plug) lookAtPlug();   // the socket before the charger gets its input
         l.wall = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) != 0u;
         l.screenOn = opd2515_buttons_is_screen_off() == 0;
         l.session = __atomic_load_n(&inputHeld, __ATOMIC_ACQUIRE) != 0u;
@@ -463,8 +465,12 @@ struct Opd2515Battery : BatteryPollFixture {
         guardSaw[1] = goodAt[kIdxCurr];
         l.iclUa = __atomic_load_n(&supply.iclUa, __ATOMIC_ACQUIRE);
         if (plug.tripped && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
+        l.iclUa = blindIcl(guard.back, l.plug, plug.ok[0] || plug.ok[1], l.iclUa, l.now);
+        l.vbusMv = t.vbusMv;
+        l.vbusAt = t.vbusAtMs;
         l.s = t.watch;
         const uint32_t ev = guardStep(guard, l);
+        giveInputBack(l);
         int32_t hotC = 0;
         const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
         if (near > hotWatch && refreshTimer) refreshTimer->setTimeoutMS(kFastRefreshMs);
@@ -481,6 +487,19 @@ struct Opd2515Battery : BatteryPollFixture {
             sm8845_usbcon_printf("\r\n[bat] charged with %d mA against the settings: sent again (#%u)\r\n", l.s.ibatMa, oddSets);
         }
         sendSettings(l.session, l.now);
+    }
+
+    // At the first plug since the channel has come up.
+    __attribute__((noinline))
+    void giveInputBack(const opd2515_guard::Look &l) {
+        using namespace opd2515_guard;
+        waitVbus = false;
+        if (!wasUp || !chan) return;
+        const uint64_t toldAt = guard.back.toldAt;
+        const GiveStep step = giveBack(guard, l, [this](uint32_t prop, int32_t val) { sendSetting(prop, val); });
+        waitVbus = step == kGiveSay || step == kGiveWait;
+        if (step == kGiveSay && refreshTimer) refreshTimer->setTimeoutMS(kKeptRefreshMs);
+        if (step == kGiveNow) sm8845_usbcon_printf("\r\n[bat] first plug: the pumps are over, back to 5 V; VBUS %d mV after %u ms\r\n", l.vbusMv, static_cast<uint32_t>(l.now - toldAt));
     }
 
     __attribute__((noinline))
@@ -585,15 +604,16 @@ struct Opd2515Battery : BatteryPollFixture {
 
     // What a refresh reads: everything, only the plug while something about it has just changed, or only what fast charging needs.
     uint32_t refreshMask() {
-        const bool fast = !kept && fastPace();
-        const bool plug = !kept && nowMs() < plugWatchUntil;
+        const bool all = kept || waitVbus;
+        const bool fast = !all && fastPace();
+        const bool plug = !all && nowMs() < plugWatchUntil;
         fastCycles = fast ? fastCycles + 1u : 0u;
         if (fast) return fastCycles % kFastFullEvery == 0u ? kPollAll : plug ? (kPollFast | kPollPlug) : kPollFast;
         return plug ? kPollPlug : kPollAll;
     }
 
     uint32_t refreshPeriod() const {
-        if (kept) return kKeptRefreshMs;
+        if (kept || waitVbus) return kKeptRefreshMs;
         if (fastPace()) return kFastRefreshMs;
         if (nowMs() < plugWatchUntil) return kKeptRefreshMs;
         if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
@@ -888,10 +908,7 @@ public:
     void processInbox() {
         const bool was = wasUp;
         processPollRequests();
-        if (wasUp != was) {   // a firmware that has started again knows nothing of what was confirmed
-            for (unsigned i = 0u; i < opd2515_guard::kSettings; ++i) opd2515_guard::keepAgain(guard.k[i]);
-            guard.fresh = true;
-        }
+        if (wasUp != was) opd2515_guard::guardAnew(guard);
         if (__atomic_exchange_n(&guardReq, 0u, __ATOMIC_ACQ_REL)) guardCharger();   // the input goes off before the pumps are told of
         pumpFastChgReqs();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
@@ -1506,12 +1523,12 @@ public:
         if (guard.k[opd2515_guard::kOutput].want == 0 && guard.k[opd2515_guard::kOutput].used) sendSetting(opd2515_aux::kSoccpPropOutputSuspend, 1);
     }
 
-    /// Bit 0: at the charge limit; bit 1: running from the battery on request; bit 2: nobody knows the battery's temperature. The pumps go past both switches of the charger, so their
-    /// sessions must end by themselves.
+    /// kOpdCharging...: at the charge limit; running from the battery on request; nobody knows the battery's temperature; not yet back at 5 V.
+    /// The pumps go past both switches of the charger, so their sessions must end by themselves.
     uint32_t chargingPaused() const {
         return (__atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingAtLimit : 0u) |
                (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingSuspended : 0u) |
-               (guard.noTemp ? kOpdChargingNoTemp : 0u);
+               (guard.noTemp ? kOpdChargingNoTemp : 0u) | (guard.back.due ? kOpdChargingGiveBack : 0u);
     }
 
     void requestGuard() {

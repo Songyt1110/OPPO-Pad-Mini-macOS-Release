@@ -91,6 +91,23 @@ static inline PlugNews plugNews(const PlugSeen &seen, const PlugSeen &now) {
     return now.unplugs != seen.unplugs ? kPlugOther : now.supply != seen.supply ? kPlugAway : kPlugSame;
 }
 
+// ---- The charger after somebody else has had it ----
+// A session leaves three things behind when nobody ends it because its kernel has died: the firmware believes that pumps charge the battery
+// (property 34), a PD charger stays at the voltage that was agreed last, and the input is off. So in this order: the pumps are over; 5 V (a
+// charger without PD refuses that, no matter); a look at VBUS; and the input last. That one in any case: an empty tablet must not stay
+// without it.
+constexpr int32_t  kGiveLowMv = 6000;
+constexpr uint32_t kGiveWaitMs = 2000u;
+// And what the last kernel knew of the USB socket's temperature is gone: little current until it has been read, but not for ever.
+constexpr int32_t  kBlindIclUa = 1000000;
+constexpr uint32_t kBlindMs = 5000u;
+struct GiveBack {
+    bool     due;          // the input waits for it, and the charging thread as well
+    bool     blind;        // nobody has read the socket yet
+    uint64_t toldAt, blindAt;   // 0 = not yet
+};
+enum GiveStep : uint8_t { kGiveNone = 0, kGiveSay, kGiveWait, kGiveNow };
+
 // ---- The guard ----
 enum Setting : uint8_t { kVolt = 0, kCurr, kOutput, kInput, kSettings };   // in the order in which they are sent: the limits before the current
 static inline uint32_t settingProp(unsigned i) {
@@ -121,7 +138,16 @@ struct Guard {
     uint64_t lostAt, backAt;
     uint64_t hotAt;
     uint8_t  hot, odd[kSettings];
+    GiveBack back;
 };
+// The channel has come up or gone down: a firmware that has started again knows nothing of what was confirmed, and after a restart of the
+// tablet nobody here knows what it was told.
+static inline void guardAnew(Guard &g) {
+    for (Keep &k : g.k) keepAgain(k);
+    g.fresh = true;
+    g.back = {};
+    g.back.due = g.back.blind = true;
+}
 
 struct Look {
     uint64_t now;
@@ -135,6 +161,8 @@ struct Look {
     bool     sleeping;     // about to sleep: what is not known now stays unknown for minutes
     bool     newTemp, newCurr;   // read since the last look
     int32_t  iclUa;        // the input current that was agreed with the charger, -1 = its own
+    int32_t  vbusMv;
+    uint64_t vbusAt;       // when that was read, 0 = never
     opd2515_watch::BatterySample s;
 };
 
@@ -242,8 +270,35 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     return ev;
 }
 
-// The limits of ordinary charging mean nothing to the pumps and are not touched under them. Without a charger nobody insists.
+// The input current for a socket that nobody has read yet. read: at least one of its contacts.
+static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, uint64_t now) {
+    if (!b.blind || !plug) return icl;
+    if (b.blindAt == 0u) b.blindAt = stamp(now);
+    if (read || now - b.blindAt >= kBlindMs) { b.blind = false; return icl; }
+    return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
+}
+
+// After guardStep. send(property, value) puts a message on its way to the firmware; nobody waits for the answers.
+template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, Send send) {
+    GiveBack &b = g.back;
+    if (!b.due) return kGiveNone;
+    if (!l.plug || l.session) { b.toldAt = 0u; return kGiveNone; }   // a session ends in the same order by itself
+    if (b.toldAt == 0u) {
+        b.toldAt = stamp(l.now);
+        send(opd2515_fastchg::kPropCpWorkStart, 0);
+        send(opd2515_fastchg::kPropFixedPdMv, 5000);
+        return kGiveSay;
+    }
+    const bool low = l.vbusAt > b.toldAt && l.vbusMv > 0 && l.vbusMv < kGiveLowMv;
+    if (!low && !l.sleeping && l.now - b.toldAt < kGiveWaitMs) return kGiveWait;   // nobody looks again during a sleep
+    b.due = false;
+    return kGiveNow;
+}
+
+// The limits of ordinary charging mean nothing to the pumps and are not touched under them. Without a charger nobody insists. The input comes
+// back last; off it goes at once.
 static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t now) {
+    if (i == kInput && g.back.due && g.k[i].want != 0) return false;
     return keepDue(g.k[i], now) && !(session && (i == kVolt || i == kCurr)) && (g.plug || g.k[i].tries < kKeepTries);
 }
 

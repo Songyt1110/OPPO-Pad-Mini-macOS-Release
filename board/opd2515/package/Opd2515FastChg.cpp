@@ -29,9 +29,9 @@
 #include "Opd2515FastChgProto.h"
 #include "Opd2515UfcsProto.h"
 #include "Opd2515DpProto.h"
+#include "Opd2515ChargeGuard.h"
 
 extern "C" {
-#include "Opd2515ChargeGuard.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"

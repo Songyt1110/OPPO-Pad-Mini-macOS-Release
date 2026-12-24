@@ -55,6 +55,7 @@ struct World {
     uint32_t mv = 5000u, mvNext = 0u, mvMost = 5000u;
     bool     only5 = false;                 // its fixed profiles
     uint64_t mvAt = 0u, awayAt = 0u, backAt = 0u;
+    uint32_t slowMs = 200u;                 // from being told a voltage to having it
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t fallsAfter9 = 0u;              // ms: so long after 9 V the charger falls over
     uint32_t sessions = 0u, ufcs = 0u, asked9 = 0u, falls = 0u;
@@ -66,6 +67,7 @@ struct World {
     uint32_t soc = 40u;
     bool     tempOddUnderPumps = false;
     uint8_t  plugCap = 61u;
+    bool     plugRead = true;
 
     // The firmware
     struct Msg { uint32_t prop; int32_t val; uint64_t at; };
@@ -99,6 +101,7 @@ static void at(uint64_t ms, std::function<void()> f) { W.plans.push_back({ now()
 struct Driver {
     uint64_t next = 0u, wholeAt = 0u;
     bool     online = false, wasOnline = false, kept = false, anew = false;   // anew: somebody wants every value now
+    bool     waitVbus = false;
     int32_t  vbusMv = 0, centiC = 3000, ibatMa = 0;
     uint64_t vbusAt = 0u, readAt = 0u, sawAt = 0u;
     bool     tempOk = true;
@@ -308,7 +311,7 @@ static void tell(uint32_t prop, int32_t val) {                    // a SET on it
     if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
     if (static_cast<int32_t>(prop) != W.refuse) {
         W.fw[prop] = val;
-        if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + 200u; }
+        if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + W.slowMs; }
         if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
         if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
     }
@@ -347,7 +350,9 @@ static void askAnew(uint32_t &what, uint32_t on) {
     what = on;
 }
 extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { askAnew(D.fcActive, active); }
-extern "C" uint32_t opd2515_battery_charging_paused(void) { return D.guard.noTemp ? static_cast<uint32_t>(kOpdChargingNoTemp) : 0u; }
+extern "C" uint32_t opd2515_battery_charging_paused(void) {
+    return (D.guard.noTemp ? kOpdChargingNoTemp : 0u) | (D.guard.back.due ? kOpdChargingGiveBack : 0u);
+}
 extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
 extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) { if (on == 0u || when == D.supply.count) askAnew(D.fcWatch, on); }
 extern "C" void opd2515_battery_set_pumps(uint32_t on) { D.pumps = on; }
@@ -409,8 +414,14 @@ static void guardCharger() {                                    // Opd2515Batter
     D.sawAt = D.readAt;
     l.iclUa = D.supply.iclUa;
     if (W.plugCap == 0u && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
+    l.iclUa = blindIcl(D.guard.back, l.plug, W.plugRead, l.iclUa, l.now);
+    l.vbusMv = D.vbusMv;
+    l.vbusAt = D.vbusAt;
     sample(l.s);
     (void)guardStep(D.guard, l);
+    const GiveStep step = giveBack(D.guard, l, [](uint32_t prop, int32_t val) { tell(prop, val); });
+    D.waitVbus = step == kGiveSay || step == kGiveWait;
+    if (step == kGiveSay) D.next = now() + 200u;
     for (unsigned i = 0u; i < kSettings; ++i) {
         if (!guardDue(D.guard, i, l.session, l.now)) continue;
         tell(settingProp(i), D.guard.k[i].want);
@@ -426,7 +437,7 @@ static void driverRound() {
     if (!W.vbus && D.online) opd2515_guard::supplyGone(D.supply);
     D.online = W.vbus;
     const bool fast = (D.fcActive | D.fcWatch) != 0u;
-    if (D.kept || D.anew || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
+    if (D.kept || D.waitVbus || D.anew || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
         D.anew = false;
         D.wholeAt = D.vbusAt = now();
         D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
@@ -434,7 +445,7 @@ static void driverRound() {
         D.kept = (opd2515_fastchg_note_vbus(D.online ? 1 : 0, W.contact != -2 ? W.contact : W.in ? 1 : 0) & kOpdFastChgHold) != 0u;
     }
     guardCharger();
-    D.next = now() + (D.kept ? 200u : fast ? 500u : D.wasOnline ? 5000u : 20000u);
+    D.next = now() + (D.kept || D.waitVbus ? 200u : fast ? 500u : D.wasOnline ? 5000u : 20000u);
 }
 
 static void answered(const World::Msg &m) {
@@ -737,6 +748,35 @@ static void testRouteAtStart() {
     assert(!logHas("D+/D-"));
 }
 
+// The kernel before this one died in a session: pumps, says the firmware, the charger is at 9 V, the input is off.
+static void testAfterADeadKernel() {
+    const uint32_t slow[3] = { 200u, 1200u, 5000u };
+    for (uint32_t ms : slow) {
+        begin(kPdFixed);
+        W.fw[kPropCpWorkStart] = 1;
+        W.fw[kPropIclOrSusp] = 0;
+        W.mv = 9000u;
+        W.slowMs = ms;
+        W.plugRead = false;
+        opd2515_guard::guardAnew(D.guard);
+        run(20);
+        size_t pumps = 0u, down = 0u, input = 0u, up = 0u;             // where in the list of what the firmware was told, first time
+        for (size_t i = W.said.size(); i-- > 0u;) {
+            const World::Said &s = W.said[i];
+            if (s.prop == kPropCpWorkStart && s.val == 0) pumps = i + 1u;
+            if (s.prop == kPropFixedPdMv && s.val == 5000) down = i + 1u;
+            if (s.prop == kPropFixedPdMv && s.val == 9000) up = i + 1u;
+            if (s.prop == kPropIclOrSusp && s.val != 0) input = i + 1u;
+        }
+        assert(pumps != 0u && pumps < down && down < input && input < up);   // and 9 V are agreed only then
+        const World::Said &first = W.said[input - 1u];
+        const uint64_t waited = first.at - W.said[down - 1u].at;
+        same("the first input current with a socket that nobody has read", static_cast<uint32_t>(first.val), 1000000u);
+        assert(ms > 2000u ? first.mv == 9000u && waited >= 2000u && waited <= 2300u : first.mv == 5000u && waited >= ms && waited <= ms + 300u);
+        assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0);
+    }
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -794,6 +834,7 @@ int main(int argc, char **) {
     testPumpsAreOver();
     testOffIsOff();
     testRouteAtStart();
+    testAfterADeadKernel();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

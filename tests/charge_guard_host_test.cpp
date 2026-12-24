@@ -15,6 +15,8 @@ namespace {
 // The firmware's side: its own values after a start, and what it was told.
 struct Firmware {
     int32_t v[kSettings] = { 4490, 3300000, 1, -1 };
+    int32_t pumps = 0;   // property 34
+    int32_t mv = 5000, wantMv = 0;   // VBUS, and what it was told (property 71)
     int lose = 0;        // so many messages get lost
     int refuse = 0;      // so many are answered with an error
     unsigned got = 0u;
@@ -26,6 +28,7 @@ struct Sim {
     Firmware fw;
     Look l = {};
     uint32_t events = 0u;
+    GiveStep told = kGiveNone;
     Sim() {
         l.now = 1000000u;
         l.screenOn = true;
@@ -42,6 +45,10 @@ struct Sim {
         l.newTemp = l.s.ageMs[opd2515_watch::kTemp] < ms;
         l.newCurr = l.s.ageMs[opd2515_watch::kCurr] < ms;
         events |= guardStep(g, l);
+        told = giveBack(g, l, [this](uint32_t prop, int32_t val) {
+            if (prop == opd2515_fastchg::kPropCpWorkStart) { assert(fw.wantMv == 0); fw.pumps = val; }
+            else { assert(prop == opd2515_fastchg::kPropFixedPdMv); fw.wantMv = val; }
+        });
         for (unsigned i = 0u; i < kSettings; ++i) {
             if (!guardDue(g, i, l.session, l.now)) continue;
             keepSent(g.k[i], l.now);
@@ -270,15 +277,15 @@ void testAfterACrash() {
         s.fw.v[kCurr] = 0;                     // no temperature, or 53 C
         s.fw.v[kVolt] = 4130;
         s.fw.v[kOutput] = 0;                   // at the charge limit
-        s.g.fresh = true;                      // the channel has come up
+        guardAnew(s.g);                        // the channel has come up
         s.l.s.socPct = 2u;
         s.steps(5u);
         assert(s.fw.got == 0u);                // nothing is plugged in
         s.l.plug = true;
         s.l.wall = wall;
         s.l.s.ageMs[opd2515_watch::kTemp] = kNever;   // the first round of reading is still under way
-        s.step(500u);
-        assert(s.fw.v[kInput] == -1);          // the input waits for nothing
+        s.steps(5u, 500u);
+        assert(s.fw.v[kInput] != 0);           // the input does not wait for that
         s.l.s.ageMs[opd2515_watch::kTemp] = 100u;
         s.step(500u);
         assert(s.fw.v[kCurr] == 3300000 && s.fw.v[kVolt] == 4490 && s.fw.v[kOutput] == 1);
@@ -288,15 +295,111 @@ void testAfterACrash() {
     }
     // What has to be off now stays off.
     Sim h;
-    h.g.fresh = h.l.plug = h.l.plugOff = true;
+    guardAnew(h.g);
+    h.l.plug = h.l.plugOff = true;
     h.fw.v[kInput] = 0;
     h.steps(5u);
     assert(h.fw.v[kInput] == 0);
     Sim w;
-    w.g.fresh = w.l.plug = true;
+    guardAnew(w.g);
+    w.l.plug = true;
     w.l.s.centiC = 5400;
     w.steps(5u);
     assert(w.fw.v[kCurr] == 0 && w.fw.v[kInput] == -1);
+}
+
+// The kernel has died in a session: the firmware believes in pumps, the charger is at 9 V, the input is off. Looks every 200 ms.
+void testGiveBack() {
+    struct Case { int32_t mv; uint32_t downMs; bool read; uint32_t want; };   // VBUS, so long until it is down, is it read, the input is back after
+    const Case cases[] = {
+        { 9000,  300u, true,  600u },          // read at 400 ms at the earliest
+        { 9000, 1500u, true, 1600u },
+        { 9000,    0u, true, 2000u },          // the charger does not listen
+        { 5000,    0u, true,  200u },
+        { 5000,    0u, false, 2000u },         // nobody knows
+        { 0,       0u, true, 2000u },
+    };
+    for (const Case &c : cases) {
+        Sim s;
+        s.fw.v[kInput] = 0;
+        s.fw.pumps = 1;
+        s.fw.mv = c.mv;
+        guardAnew(s.g);
+        s.steps(3u);
+        assert(s.fw.got == 0u && s.fw.pumps == 1 && s.g.back.due);   // nothing is plugged in
+        s.l.plug = true;
+        s.l.s.socPct = 0u;
+        s.l.vbusMv = 5000;                     // a value from before the first word
+        s.l.vbusAt = s.l.now;
+        s.step(200u);
+        assert(s.told == kGiveSay && s.fw.pumps == 0 && s.fw.wantMv == 5000 && s.fw.v[kInput] == 0);
+        for (unsigned i = 0u; i < kSettings; ++i) assert(s.g.k[i].used && keepDone(s.g.k[i]) == (i != kInput));   // the limits at once
+        uint32_t ms = 0u;
+        while (s.fw.v[kInput] == 0) {
+            assert(ms <= kGiveWaitMs);
+            ms += 200u;
+            if (c.downMs != 0u && ms > c.downMs) s.fw.mv = 5000;
+            if (c.read) { s.l.vbusMv = s.fw.mv; s.l.vbusAt = s.l.now + 200u; }
+            s.step(200u);
+        }
+        assert(ms <= c.want && ms + 400u >= c.want && s.told == kGiveNow && !s.g.back.due);
+        s.steps(10u, 200u);
+        assert(s.told == kGiveNone);
+        // The next plug finds everything in order.
+        s.l.plug = false;
+        s.step();
+        s.l.plug = true;
+        s.fw.wantMv = 0;
+        s.step();
+        assert(s.fw.v[kInput] == -1 && s.fw.wantMv == 0);
+    }
+    // Pulled out meanwhile: from the beginning with the next one. A session, a sleep, a socket that is too hot.
+    Sim s;
+    s.fw.v[kInput] = 0;
+    guardAnew(s.g);
+    s.l.plug = true;
+    s.steps(2u, 200u);
+    assert(s.told == kGiveWait);
+    s.l.plug = false;
+    s.steps(20u);
+    assert(s.g.back.due && s.told == kGiveNone);
+    s.l.plug = true;
+    s.fw.wantMv = 0;
+    s.step(200u);
+    assert(s.told == kGiveSay);
+    s.l.session = true;
+    s.steps(20u);
+    assert(s.g.back.due && s.fw.v[kInput] == 0 && s.told == kGiveNone);
+    s.l.session = false;
+    s.fw.wantMv = 0;
+    s.step(200u);
+    assert(s.told == kGiveSay && s.fw.v[kInput] == 0);
+    s.l.sleeping = true;
+    s.step(20u);
+    assert(s.told == kGiveNow && s.fw.v[kInput] != 0);
+    Sim h;
+    guardAnew(h.g);
+    h.l.plug = h.l.plugOff = true;
+    h.step(200u);
+    assert(h.fw.v[kInput] == 0);               // off at once, whatever VBUS is
+}
+
+// The socket: 1 A until it has been read, five seconds at most.
+void testBlind() {
+    for (unsigned after = 0u; after < 12u; ++after) {
+        Sim s;
+        guardAnew(s.g);
+        assert(blindIcl(s.g.back, false, false, -1, s.l.now) == -1);
+        const uint64_t from = s.l.now;
+        for (unsigned i = 0u; i < 30u; ++i) {
+            const uint64_t t = from + 500u * i;
+            const bool little = i < after && 500u * i < 5000u;
+            assert(blindIcl(s.g.back, true, i == after, -1, t) == (little ? 1000000 : -1));
+        }
+        guardAnew(s.g);
+        assert(blindIcl(s.g.back, true, false, 3000000, 1u) == 1000000 && blindIcl(s.g.back, true, false, 500000, 2u) == 500000);
+        assert(blindIcl(s.g.back, true, true, 3000000, 3u) == 3000000 && blindIcl(s.g.back, true, false, 3000000, 4u) == 3000000);
+    }
 }
 
 // What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
@@ -502,6 +605,8 @@ int main() {
     testInputDuringSession();
     testPlugChange();
     testAfterACrash();
+    testGiveBack();
+    testBlind();
     testNoTemperature();
     testPowerOff();
     testSleep();
