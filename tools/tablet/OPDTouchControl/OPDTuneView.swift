@@ -36,11 +36,12 @@ final class OPDTuneStore: ObservableObject {
 
     /// What the settings file may hold, with the value the driver starts with.
     enum Key: String, CaseIterable {
-        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound"
+        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound", chargeBypass = "charge.bypass"
         case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
-        case cpuTemp = "cpu.temp", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
-        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuOver = "gpu.over", memoryAuto = "memory.auto", memoryHigh = "memory.high"
+        case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
+        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", memoryAuto = "memory.auto", memoryHigh = "memory.high"
         case screenBoost = "screen.boost", screenStill = "screen.still", screenAuto = "screen.auto", cover = "cover"
+        case screenDim = "screen.dim", screenKelvin = "screen.kelvin"
         case soundRest = "sound.rest", wifiSaver = "wifi.saver"
         case sleepAuto = "sleep.auto", sleepAfter = "sleep.after", sleepAdapter = "sleep.adapter", sleepDepth = "sleep.depth", sleepBluetooth = "sleep.bluetooth"
 
@@ -232,7 +233,9 @@ struct OPDTuneSettingsView: View {
                 choice("亮屏时最低频率", .cpuMin, zero: "自动", [1000, 1300, 1600, 2000, 2400], ghz)
                 choice("「原厂」档全速能保持多久", .cpuHoldMs, zero: "和安卓一样（约半秒）", [5000, 30000, 60000, 180_000, 600_000]) { $0 < 60000 ? "\($0 / 1000) 秒" : "\($0 / 60000) 分钟" }
                 choice("「原厂」档之后保持的频率", .cpuHold, zero: "和安卓一样（2.2–2.4 GHz）", [2000, 2600, 2900, 3200], ghz)
-                choice("开始降频的芯片温度", .cpuTemp, zero: "跟随模式（86 / 满血 93 °C）", [65, 70, 75, 80, 86, 90, 93], celsius)
+                choice("开始降频的芯片温度", .cpuTemp, zero: "跟随模式（86 / 满血 93 °C）", tune[.cpuWall] == 100 ? [65, 70, 75, 80, 86, 90, 93, 96] : [65, 70, 75, 80, 86, 90, 93], celsius)
+                choice("芯片硬件温度墙", .cpuWall, zero: "原厂（95 °C）", [80, 85, 90, 100], celsius)
+                note("温度墙由芯片固件执行，只能移动，不能关闭。调高后更热，机身也会更烫。")
                 choice("升频积极度", .cpuRamp, zero: "默认", [110, 125, 160]) { $0 == 110 ? "省电" : $0 == 125 ? "平缓" : "激进" }
                 choice("后台任务最高频率", .cpuBackground, zero: "默认（1.8 GHz）", [1200, 2400, 1]) { $0 == 1 ? "不限制" : ghz($0) }
                 Toggle("重负载程序优先用大核", isOn: Binding(get: { tune[.cpuBusyMiddle] == 0 }, set: { tune.set(.cpuBusyMiddle, $0 ? 0 : 1) }))
@@ -244,12 +247,6 @@ struct OPDTuneSettingsView: View {
                 choice("GPU 最高频率", .gpuMax, zero: "不限制（1225 MHz）", [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
                 choice("GPU 工作时最低频率", .gpuMin, zero: "自动", [403, 500, 646, 826, 975, 1225], mhz)
                 choice("GPU 开始降频的温度", .gpuTemp, zero: "跟随模式（86 / 满血 98 °C）", [65, 70, 75, 80, 86, 92, 98], celsius)
-                Picker("GPU 超频（实验）", selection: number(.gpuOver)) {
-                    Text("关闭").tag(0)
-                    Text("1260 MHz（+3 %）").tag(1260)
-                    Text("1300 MHz（+6 %）").tag(1300)
-                }
-                note("超频不加电压，只看这颗芯片的体质。画面出现花块或卡住就关掉；卡死时 GPU 会自己重启。处理器的频率表锁在固件里，不能超频。")
                 Picker("内存频率", selection: Binding(get: { tune[.memoryAuto] == 0 ? 2 : tune[.memoryHigh] }, set: {
                     tune.set(.memoryAuto, $0 == 2 ? 0 : 1)
                     tune.set(.memoryHigh, $0 == 1 ? 1 : 0)
@@ -280,6 +277,8 @@ struct OPDTuneSettingsView: View {
                     Text("充满").tag(0)
                     ForEach([95, 90, 85, 80, 75, 70, 65, 60], id: \.self) { Text("\($0) %").tag($0) }
                 }
+                Toggle("只用充电器供电，电池不充不放", isOn: on(.chargeBypass))
+                note("长时间插电使用时打开，减少电池老化。电量低于 20 % 时仍会充电。")
                 Toggle("插上充电器时播放提示音", isOn: on(.chargeSound))
             }
             .disabled(!tune.serviceInstalled)
@@ -297,6 +296,8 @@ struct OPDTuneSettingsView: View {
                     Toggle("自动亮度", isOn: on(.screenAuto))
                     Toggle("最高亮度时进入高亮模式", isOn: on(.screenBoost))
                     note("亮度拉满时用上面板的高亮区间，适合户外。更耗电、更热，长期开会加快屏幕老化。")
+                    choice("额外调暗", .screenDim, zero: "关闭", [70, 50, 35, 20], { "亮度的 \($0) %" })
+                    choice("护眼色温", .screenKelvin, zero: "关闭", [5500, 4700, 4000, 3300, 2600]) { $0 == 5500 ? "微暖" : $0 == 4700 ? "偏暖" : $0 == 4000 ? "暖" : $0 == 3300 ? "很暖" : "最暖" }
                     Toggle("合上皮套时熄屏", isOn: on(.cover))
                 }
                 .disabled(!tune.serviceInstalled)
