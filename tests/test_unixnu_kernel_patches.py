@@ -246,6 +246,15 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         added = "".join(line[1:] for line in patch.splitlines(keepends=True) if line.startswith("+") and not line.startswith("+++"))
         self.assertIn(body, added)
 
+    def test_send_again_is_the_tested_one(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "board" / "opd2515"
+        header = (root / "package" / "Opd2515UfsQueue.h").read_text(encoding="utf-8")
+        start = header.index("static inline bool opd_ufs_send_again(")
+        body = header[start:header.index("\n}\n", start) + 3]
+        patch = (root / "patches" / "xnu" / "0074-opd2515-ufs-after-errors.patch").read_text(encoding="utf-8")
+        added = "".join(line[1:] for line in patch.splitlines(keepends=True) if line.startswith("+") and not line.startswith("+++"))
+        self.assertIn(body, added)
+
     def test_ramblock_inline_patch_anchors_match(self) -> None:
         rb_cpp = UNIXNU_DIR / "drivers" / "RamBlock" / "NativeRamBlock.cpp"
         if not rb_cpp.is_file():

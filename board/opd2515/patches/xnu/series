@@ -68,3 +68,4 @@
 0071-opd2515-memory-outside-more.patch
 0072-opd2515-ufs-no-early-poll.patch
 0073-opd2515-ufs-pages.patch
+0074-opd2515-ufs-after-errors.patch

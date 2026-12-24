@@ -1,0 +1,112 @@
+UFS: three gaps in what happens after an error, found by reading.
+- SYNCHRONIZE CACHE is sent again like a read. One that a controller reset took away stopped all writing until the restart.
+- "Other requests are on their way, so the controller lives" is no longer assumed once a request came back unfinished.
+- A controller that cannot be stopped may still write into the pages of its requests: panic instead of giving them back.
+
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -417,6 +417,13 @@
+     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+ }
+ 
++/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
++   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
++static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
++    if (!read && !write && scsi_op != 0x35u) return false;
++    return answered || (read && turn == 0u);
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -154,6 +154,7 @@
+ static uint32_t g_dline = 64;
+ static bool g_waking;
+ static volatile bool g_dead;
++static volatile bool g_ocs_seen;        /* a request came back unfinished: look at the controller itself before the next one */
+ static uint32_t g_probe_level;
+ static volatile uint32_t g_ready;
+ static uint64_t g_lun0_blocks;
+@@ -697,8 +698,9 @@
+ 		const uint32_t gen = __atomic_load_n(&g_reset_gen, __ATOMIC_ACQUIRE);
+ 		const bool resetting = g_resetting;
+ 		/* with other requests on their way the controller is known to be alive: two slow register reads less */
+-		const bool ready = (opd_ufs_no_early_poll != 0 && __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_ACQUIRE) != 0u) || (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP);
++		const bool ready = (opd_ufs_no_early_poll != 0 && !g_ocs_seen && __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_ACQUIRE) != 0u) || (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP);
+ 		if (ready && !resetting && !g_link_lost) {
++			g_ocs_seen = false;
+ 			break;
+ 		}
+ 		if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u) {
+@@ -939,6 +941,7 @@
+ 	if (c->own == 0u) ufs_release_slot(slot, false);
+ 
+ 	if (ocs != 0u) {
++		g_ocs_seen = true;
+ 		ufs_log("slot%u error: OCS=%#x\n", slot, ocs);
+ 		return "controller OCS error";
+ 	}
+@@ -960,11 +963,15 @@
+ 	return NULL;
+ }
+ 
+-/* A finished request that reported an error (busy, queue full, unit attention) is sent again up to three times; one without an answer only when it is a read. */
++/*
++ * A finished request that reported an error (busy, queue full, unit attention) is sent again up to three times; one without an answer only when it
++ * is a read. SYNCHRONIZE CACHE too: it may be done twice, and one that a controller reset took away would stop all writing until the restart.
++ */
+ static const char *
+ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+ 	const char *err = NULL;
++	const uint8_t scsi_op = (c->nop || c->query) ? 0u : c->upiu[16];
+ 	for (uint32_t turn = 0u; turn < 4u; ++turn) {
+ 		uint32_t slot = 0u;
+ 		uint64_t t0 = 0ULL;
+@@ -979,7 +986,7 @@
+ 			return err;     /* refused or no controller: nothing was sent */
+ 		}
+ 		err = ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
+-		if (err == NULL || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !(c->read || c->write) || (timed_out && (!c->read || turn != 0u))) {
++		if (err == NULL || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !opd_ufs_send_again(c->read, c->write, scsi_op, !timed_out, turn)) {
+ 			return err;
+ 		}
+ 		ufs_log("request failed (%s), %s\n", err, turn < 3u ? "sent again" : "given up");
+@@ -1172,6 +1179,8 @@
+ 	return true;
+ }
+ 
++static bool g_was_stopped;               /* the controller has been off since the reset began: it has forgotten every request */
++
+ /* NULL = the link and the device are back. */
+ static const char *
+ host_reset_once(void)
+@@ -1186,6 +1195,7 @@
+ 	if (!reg_wait(REG_HCE, 1u, 0u, 20u)) {
+ 		return "controller does not stop";
+ 	}
++	g_was_stopped = true;
+ 	wr32(g_hc + REG_HCE, 1u);
+ 	delay_for_interval(100, NSEC_PER_USEC);
+ 	if (!reg_wait(REG_HCE, 1u, 1u, 1000u) || !reg_wait(REG_HCS, HCS_UCRDY, HCS_UCRDY, 1000u)) {
+@@ -1301,6 +1311,7 @@
+ 	(void)ml_set_interrupts_enabled(intr);
+ 	ufs_log("RESET (%s): IS=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n", reason, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_UTRLDBR),
+ 	    rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
++	g_was_stopped = false;
+ 	for (turn = 1u; turn <= 5u; ++turn) {
+ 		err = host_reset_once();
+ 		if (err == NULL) {
+@@ -1308,6 +1319,10 @@
+ 		}
+ 		ufs_log("reset %u of 5 failed: %s (IS=%#x HCS=%#x HCE=%#x)\n", turn, err, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_HCE));
+ 	}
++	if (err != NULL && !g_was_stopped && __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_ACQUIRE) != 0u) {
++		/* It may still write into the pages of its requests, which their owners get back now. The disk is lost either way. */
++		panic("UFS controller cannot be stopped with requests on their way (DBR=%#x)", rd32(g_hc + REG_UTRLDBR));
++	}
+ 	intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+ 	const uint32_t lost = opd_ufs_q_reap_hw_dbr(&g_q, 0u, false);   /* whatever was on its way is over; its status still says "not done" */

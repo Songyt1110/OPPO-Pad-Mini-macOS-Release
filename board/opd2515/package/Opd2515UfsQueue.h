@@ -417,6 +417,13 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
 }
 
+/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
+   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
+static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
+    if (!read && !write && scsi_op != 0x35u) return false;
+    return answered || (read && turn == 0u);
+}
+
 #ifdef __cplusplus
 }
 #endif
