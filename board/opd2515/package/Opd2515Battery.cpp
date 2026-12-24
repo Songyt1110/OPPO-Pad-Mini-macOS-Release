@@ -754,7 +754,7 @@ class Opd2515Battery : public IOPMPowerSource {
 
     void publishPack(int pct, int mv, int ma, int temp, bool full, bool held) {
         const auto val = [&](unsigned idx) -> int64_t { return ((validMask >> idx) & 1u) && vals[idx] > 0 ? vals[idx] : 0; };
-        OSDictionary *d = OSDictionary::withCapacity(16);
+        OSDictionary *d = OSDictionary::withCapacity(20);
         if (!d) return;
         const int64_t now = val(6) / 1000, whole = val(9) / 1000;
         put(d, "Temperature", temp);
@@ -772,6 +772,11 @@ class Opd2515Battery : public IOPMPowerSource {
         put(d, "InstantAmperage", ma);
         put(d, "FullyCharged", full ? 1 : 0);
         put(d, "CycleCount", val(7));
+        put(d, "DesignCycleCount9C", 1000);
+        put(d, "PermanentFailureStatus", 0);
+        // Without a serial number in here powerd starts its health record anew at every round, with seven errors in the log each time, and
+        // says "Service Recommended".
+        if (OSString *serial = OSString::withCString(kPackSerial)) { d->setObject("Serial", serial); serial->release(); }
         if (const OSSymbol *k = OSSymbol::withCString("BatteryData")) { setPSProperty(k, d); k->release(); }
         if (OSDictionary *c = OSDictionary::withCapacity(1)) {
             put(c, "NotChargingReason", held ? 1LL << 24 : 0);   // bit 24: held by the charge limit
@@ -782,8 +787,7 @@ class Opd2515Battery : public IOPMPowerSource {
         if (fresh) {
             AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
             AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
-            // Without a serial number powerd starts its battery record anew at every round, with seven errors in the log each time.
-            if (p && b && p->init() && b->init() && p->setProperty("Serial", kPackSerial) && b->setProperty("Serial", kPackSerial) && p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
+            if (p && b && p->init() && b->init() && p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
                 b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
                 pack = p;
                 bank = b;
