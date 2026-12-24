@@ -267,6 +267,47 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     };
 }
 
+// One core at work: its hot spot follows the clock within tens of milliseconds, and the reading jumps. Fitted to a trace from the tablet (power mode
+// "free", one thread of Cinebench, 2026-12-24): 68 C at 2.1 GHz, 80 C at 3.25 GHz, jumps of up to 7 C both ways, highest reading 87 C.
+struct HotSpotResult { double topMhz, avgMhz, maxC, overShare; };
+HotSpotResult runHotSpot(bool averaged, double gainC, const ThermalPolicyParams &pol) {
+    ThermalDomainCap cap = {};
+    const uint32_t top = scmiLevelAtMostKhz(kPrimeOpps, kNumPrimeOpps, 3436800u);
+    cap.init(top, scmiLevelAtLeastKhz(kPrimeOpps, kNumPrimeOpps, kThermalCeilFloorKhz));
+    double t = 61.0, sum = 0.0, maxC = 0.0, jump = 0.0, over = 0.0;
+    uint32_t idx = top, seed = 2463534242u;
+    constexpr uint32_t kTicks = 5000u;   // one minute
+    for (uint32_t tick = 0u; tick < kTicks; ++tick) {
+        const double r = tick < 50u ? 0.0 : kPrimeOpps[idx].khz / 3436800.0;   // idle first, then the load from one tick to the next
+        t += (61.0 + gainC * std::pow(r, 2.35) - t) * (12.0 / 40.0);
+        if (tick % 3u == 0u) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; jump = (seed % 1401u) / 100.0 - 7.0; }
+        const double read = t + jump;
+        cap.step20ms(static_cast<int32_t>(read * 10.0), (tick % 8u) == 0u, tick * 12ull, pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC, averaged);
+        idx = cap.effectiveCeiling();
+        sum += kPrimeOpps[idx].khz / 1000.0;
+        if (read > maxC) maxC = read;
+        if (read > pol.dieHotDeciC / 10.0) over += 1.0;
+    }
+    return { kPrimeOpps[top].khz / 1000.0, sum / kTicks, maxC, over / kTicks };
+}
+
+void testJumpingReadingIsNoTrend() {
+    const ThermalPolicyParams &pol = thermalPolicyParams(kThermalProfileFree);
+    // Settles at 83 C with the highest clock: below the 90 C where the ceiling begins, so there is nothing to take away.
+    const HotSpotResult wasCool = runHotSpot(false, 21.7, pol), isCool = runHotSpot(true, 21.7, pol);
+    // Would settle at 116 C: the limit holds as before. Only the very first rise out of idle is seen one tick (12 ms) later; it stays below the 105 C
+    // where the firmware used to begin, and on the tablet the hardware limiter (95 C) stands behind it.
+    const HotSpotResult wasHot = runHotSpot(false, 55.0, pol), isHot = runHotSpot(true, 55.0, pol);
+    std::printf("  one core, 83 C : %.0f -> %.0f MHz, max %.1f -> %.1f C | 116 C: %.0f -> %.0f MHz, max %.1f -> %.1f C, over the limit %.1f -> %.1f %%\n",
+                wasCool.avgMhz, isCool.avgMhz, wasCool.maxC, isCool.maxC, wasHot.avgMhz, isHot.avgMhz, wasHot.maxC, isHot.maxC,
+                wasHot.overShare * 100.0, isHot.overShare * 100.0);
+    std::fflush(stdout);
+    assert(wasCool.avgMhz < wasCool.topMhz * 0.93);                    // the defect
+    assert(isCool.avgMhz > isCool.topMhz * 0.99 && isCool.maxC < 90.0);
+    assert(isHot.maxC < 105.0 && isHot.overShare <= wasHot.overShare + 0.002);
+    assert(isHot.avgMhz >= wasHot.avgMhz * 0.98);
+}
+
 void testAllStandardWorkloadsAndShutdownFault() {
     const SimWorkload kCpu180  = { "cpu_multi_180s", 180u, 1.0,  1.0,  0.0,  false };
     const SimWorkload kGpu180  = { "gpu_alu_180s",   180u, 0.10, 0.05, 1.0,  false };
@@ -336,5 +377,6 @@ void testAllStandardWorkloadsAndShutdownFault() {
 
 int main() {
     testAllStandardWorkloadsAndShutdownFault();
+    testJumpingReadingIsNoTrend();
     return 0;
 }

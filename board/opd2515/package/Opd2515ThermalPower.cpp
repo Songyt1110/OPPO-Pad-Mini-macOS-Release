@@ -575,7 +575,7 @@ static volatile uint32_t gLowPower;   // s6 pm low <0|1>
 static volatile uint32_t gPowerMode;  // kern.opd2515.power_mode, PowerMode
 static CpuBounce gBounce[kScmiMaxDomains];
 // The control centre's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
-static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid;
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneAhead;
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
 static volatile uint32_t gPolicyUse;
@@ -1067,7 +1067,7 @@ static void govTickOnce() {
     if (thermOn) {
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
-                                  pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
+                                  pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC, gTuneAhead != 0u);
         }
         if (isBase100ms || profileSwitched) {
             const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
@@ -2441,6 +2441,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
     { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
     { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
+    { "cpu.ahead",  1u,    1u,     &gTuneAhead,   nullptr },       // 1 = where the heat goes is judged from averages, not from two single readings
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores

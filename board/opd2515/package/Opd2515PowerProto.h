@@ -593,6 +593,7 @@ struct ThermalDomainCap {
     uint8_t  histAt;
     uint64_t lastCapRiseMs;
     uint64_t lastCeilRiseMs;
+    uint64_t calmFromMs;
 
     void init(uint32_t topSust, uint32_t ceilFloor) {
         topSustainedIdx = topSust;
@@ -604,6 +605,7 @@ struct ThermalDomainCap {
         histAt          = 0u;
         lastCapRiseMs   = 0u;
         lastCeilRiseMs  = 0u;
+        calmFromMs      = 0u;
         for (uint32_t i = 0u; i < kThermalCeilTicks; ++i) hist[i] = kTsensInvalidDeciC;
     }
 
@@ -611,7 +613,7 @@ struct ThermalDomainCap {
     void step20ms(int32_t tempDeciC, bool isBase100ms, uint64_t nowMs,
                   int32_t softDeciC = kThermalSoftDeciC,
                   int32_t coolDeciC = kThermalCoolDeciC,
-                  int32_t hotDeciC  = kThermalHotDeciC) {
+                  int32_t hotDeciC  = kThermalHotDeciC, bool averaged = false) {
         if (tempDeciC <= kTsensInvalidDeciC) return;
 
         // 1. Hard step-trip cap (matches OPD2515 DT 105/112/114 C + profile hot/cool hysteresis)
@@ -647,7 +649,10 @@ struct ThermalDomainCap {
         if (histCount < kThermalCeilTicks) histCount++;
 
         const int32_t slope = (t100 > kTsensInvalidDeciC && tempDeciC > t100) ? (tempDeciC - t100) : 0;
-        const int32_t pred  = tempDeciC + slope;
+        // In the range of the limits, and for a second after the last reading there, every single reading counts as it always did.
+        if (tempDeciC >= softDeciC) calmFromMs = nowMs + 1000ULL;
+        const bool calm = averaged && nowMs >= calmFromMs;
+        const int32_t pred  = calm ? predictCalm(tempDeciC, slope) : tempDeciC + slope;
         uint32_t want = topSustainedIdx;
         if (pred <= softDeciC) {
             want = topSustainedIdx;
@@ -660,11 +665,33 @@ struct ThermalDomainCap {
             want = (drop < topSustainedIdx - ceilFloorIdx) ? (topSustainedIdx - drop) : ceilFloorIdx;
         }
         if (want < pceilIdx) {
-            pceilIdx = want; // Immediate drop
-        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + 100ULL)) {
+            // Immediate drop; calm and not aimed past the limit: at most kAheadMaxDrop levels per tick, so that it ends where it is needed
+            pceilIdx = (calm && pred < hotDeciC && want + kAheadMaxDrop < pceilIdx) ? pceilIdx - kAheadMaxDrop : want;
+        } else if (want > pceilIdx && (nowMs >= lastCeilRiseMs + (calm && pred + kAheadCalm < softDeciC ? 36ULL : 100ULL))) {
             pceilIdx++;      // Smooth climb +1 level / 100 ms
             lastCeilRiseMs = nowMs;
         }
+    }
+
+    // One reading of the hottest core jumps by 5..11 C from tick to tick. The difference of two single readings took such a jump for a trend: with one
+    // thread at work (72..87 C, limits from 90 on) the clock fell from 3.4 to 2.0 GHz every 1.4 s and crept back, 2.7 GHz on average (traced 2026-12-24).
+    // So: the mean of the last 48 ms plus what it gained on the 48 ms before, or the last reading plus what it gained in 96 ms, each only as far as it is
+    // more than such jumps make; never less than the reading itself. histAt is the oldest one.
+    static constexpr uint32_t kAheadMaxDrop = 3u;
+    static constexpr int32_t kAheadNoise = 60, kAheadJump = 120;
+    static constexpr int32_t kAheadCalm = 20;   // this far below the limits (deci-C) the ceiling comes back three times as fast
+    int32_t predictCalm(int32_t tempDeciC, int32_t slope) const {
+        const int32_t single = tempDeciC + (slope > kAheadJump ? slope - kAheadJump : 0);
+        if (histCount < kThermalCeilTicks) return single;
+        int32_t before = 0, now = 0;
+        for (uint32_t k = 0u; k < kThermalCeilTicks / 2u; ++k) {
+            before += hist[(histAt + k) % kThermalCeilTicks];
+            now    += hist[(histAt + kThermalCeilTicks / 2u + k) % kThermalCeilTicks];
+        }
+        const int32_t half = static_cast<int32_t>(kThermalCeilTicks / 2u);
+        const int32_t gain = (now - before) / half - kAheadNoise;
+        const int32_t ahead = now / half + (gain > 0 ? gain : 0);
+        return ahead > single ? ahead : single;
     }
 
     uint32_t effectiveCeiling() const {
