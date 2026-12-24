@@ -2180,8 +2180,25 @@ bool startSession(uint32_t mode, uint32_t arm) {
     return ok;
 }
 
+// A kernel that died in a session over D+/D- has left them at the pump, and the chip that switches them keeps that through a restart: no data
+// over USB, no recognition of a charger, and nobody in this kernel knows of it.
+__attribute__((noinline))
+void routeAtStart() {
+    uint8_t st0 = 0u;
+    if (opd2515_was4783_read_regs(nullptr, nullptr, nullptr, &st0, nullptr) != 0) {
+        traceAppendLine("D+/D- switch: no answer");
+        return;
+    }
+    const WasRoute route = decodeWas4783Route(st0);
+    if (route != kWasRouteFastChg) return;
+    const bool ok = was4783SetFastChg(false);
+    sm8845_usbcon_printf("[chg] D+/D- were still at the pump, left there by a session that nobody ended: %s\r\n", ok ? "back to USB" : "NOT BACK");
+    traceAppendLine("D+/D- were still at the pump: %s", ok ? "back to USB" : "NOT BACK");
+}
+
 void svoocWorker() {
     traceAppendLine("worker started");
+    routeAtStart();
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u) {
         const uint32_t arm = armedNow();
         if (arm == 0u) {   // switched off (the loop ends) or about to sleep

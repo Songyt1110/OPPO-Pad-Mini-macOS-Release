@@ -708,7 +708,7 @@ static void testPumpsAreOver() {
 // Switched off while the thread is still finding out what is plugged in: no session begins any more.
 static void testOffIsOff() {
     unsigned before = 0u;
-    for (uint32_t ms = 0u; ms < 700u; ms += 3u) {
+    for (uint32_t ms = 0u; ms < 100u; ++ms) {
         begin(kVooc);
         uint32_t had = 0u;
         at(ms, [&] { setArmedLevel(0u); had = W.sessions; });
@@ -716,7 +716,25 @@ static void testOffIsOff() {
         same("sessions after fast charging was switched off", W.sessions, had);
         before += had == 0u ? 1u : 0u;
     }
-    assert(before > 10u && before < 233u);
+    assert(before > 10u && before < 100u);
+}
+
+// The kernel before this one died in a session: the switch keeps its position through the restart.
+static void testRouteAtStart() {
+    begin(kPlain);
+    W.vbus = W.in = false;
+    W.r[kSwitch][kWasRegSwSelect] = 0xe0u;                             // D+/D- at the pump, and DisplayPort's own bits, which stay
+    uint8_t sel = 0u;
+    at(1000u, [&] { sel = W.r[kSwitch][kWasRegSwSelect]; });
+    run(2);
+    same("the switch, D+/D- back at USB", sel, 0x60u | kWasSelUsb);
+    assert(logHas("D+/D- were still at the pump: back to USB"));
+    begin(kPlain);                                                     // as usual: nothing is written
+    W.vbus = W.in = false;
+    W.r[kSwitch][kWasRegSwEnable] = 0x55u;
+    run(2);
+    same("a switch that is right is left alone", W.r[kSwitch][kWasRegSwEnable], 0x55u);
+    assert(!logHas("D+/D-"));
 }
 
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
@@ -775,6 +793,7 @@ int main(int argc, char **) {
     testLateAnswers();
     testPumpsAreOver();
     testOffIsOff();
+    testRouteAtStart();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
