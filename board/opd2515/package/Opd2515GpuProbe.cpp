@@ -84,6 +84,7 @@ bool     opd2515_gpu_at_limit(void);
 void     opd2515_gpu_frame_turn(uint64_t job);
 uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_agx_usbcon_dump(void);
+void     opd2515_agx_cpulock(int on);
 void     opd2515_agx_set_rt_nc(uint32_t on);
 uint32_t opd2515_agx_get_rt_nc(void);
 int      gpuAgxMapAttr(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only, uint64_t pteAttr);
@@ -5443,6 +5444,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
         opd2515_agx_usbcon_dump();
         return 1;
     }
+    if (strncmp(arg, "cpulock", 7) == 0) {      // a CPU lock of an IOSurface waits for the GPU's last write (Opd2515AgxSurface.h)
+        opd2515_agx_cpulock(strcmp(arg + 7, " on") == 0 ? 1 : strcmp(arg + 7, " off") == 0 ? 0 : -1);
+        return 1;
+    }
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -5523,7 +5528,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              opd2515_gpu_queue_limit, opd2515_gpu_held, gFrameTurns, gFrameAsked, opd2515_gpu_job_us, opd2515_gpu_fence_early);
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu nm <names>\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu cpulock [on|off] | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90> | gpu nm <names>\r\n");
     return 1;
 }
 

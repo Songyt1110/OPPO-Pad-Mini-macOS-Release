@@ -2699,6 +2699,29 @@ board_tasks += [
 ]
 run_parallel(board_tasks)
 
+# IOSurface.kext's members the GPU driver calls so that a CPU lock waits for the GPU (Opd2515AgxSurface.h). Addresses of
+# the reviewed 26C5035r collection, each found by its own name in the symbol table of com.apple.iokit.IOSurface.
+surf_imports = {
+    '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
+    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+    '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
+    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+}
+surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
+require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
+surf_text, surf_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(surf_imports.items()):
+    surf_addresses += f'.globl {name}.original\n.set {name}.original, {va + slide:#x}\n'
+    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in [('surf-bindings', surf_text), ('surf-addresses', surf_addresses)]:
+    write_if_changed(BOARD_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
@@ -3218,7 +3241,7 @@ objects = [
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
-    agx_accel_late,
+    agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
