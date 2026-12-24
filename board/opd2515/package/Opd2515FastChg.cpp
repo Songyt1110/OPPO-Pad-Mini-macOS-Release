@@ -873,6 +873,16 @@ bool batteryFit(const Opd2515BatteryTelemetry &t, const char *what) {
     return false;
 }
 
+// The firmware was told that the pumps work: it hears of their end, twice if need be, before the charger gets its input back.
+__attribute__((noinline))
+void pumpsAreOver() {
+    int32_t res = -1;
+    int rc = sendSoccpSetSync(kPropCpWorkStart, 0, &res, nullptr);
+    if (rc != 0 || res != 0) rc = sendSoccpSetSync(kPropCpWorkStart, 0, &res, nullptr);
+    if (rc != 0 || res != 0) traceAppendLine("teardown: 'the pumps are over' NOT CONFIRMED (rc=%d res=%d)", rc, res);
+    gFc.cpWorkNotified = false;
+}
+
 __attribute__((noinline))
 void safeTeardownSession(const char *reason) {
     traceAppendLine("teardown: %s (mOn=%u sOn=%u sw=%u buck=%u)",
@@ -909,10 +919,7 @@ void safeTeardownSession(const char *reason) {
         gFc.ppsReqMa = 0u;
         IOSleep(120); // let PD source return to 5V before re-enabling main PMIC buck
     }
-    if (gFc.cpWorkNotified) {
-        (void)opd2515_battery_soccp_set(kPropCpWorkStart, 0);
-        gFc.cpWorkNotified = false;
-    }
+    if (gFc.cpWorkNotified) pumpsAreOver();
     if (gFc.buckSuspended) {
         gFc.buckSuspended = false;
         opd2515_battery_set_icl(-1, 0u);

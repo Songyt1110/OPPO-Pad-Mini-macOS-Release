@@ -685,6 +685,26 @@ static void testLateAnswers() {
     same("after PPS without answers", end, 5000u);
 }
 
+// At the end of a session the firmware has to know that the pumps are over, before the charger's input comes back.
+static void testPumpsAreOver() {
+    for (uint32_t lost = 0u; lost < 3u; ++lost) {
+        begin(kVooc);
+        size_t from = 0u;
+        at(15000u, [&] { W.lose = kPropCpWorkStart; W.loseTimes = lost; from = W.said.size(); });
+        run(16);
+        uint32_t told = 0u, input = 0u, toldFirst = 0u;
+        for (size_t i = from; i < W.said.size(); ++i) {
+            if (W.said[i].prop == kPropCpWorkStart && W.said[i].val == 0) told++;
+            if (W.said[i].prop == kPropIclOrSusp && W.said[i].val != 0 && input++ == 0u) toldFirst = told;
+        }
+        same("told that the pumps are over", told, lost == 0u ? 1u : 2u);
+        same("before the input came back", toldFirst, told);
+        same("the firmware believes that they work", static_cast<uint32_t>(W.fw[kPropCpWorkStart]), lost < 2u ? 0u : 1u);
+        same("the input is on", input, 1u);
+        assert(logHas("'the pumps are over' NOT CONFIRMED") == (lost == 2u));
+    }
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -734,11 +754,12 @@ static void testUnplugging() {
 
 int main(int argc, char **) {
     gSay = argc > 1;
-    if (gSay) setvbuf(stdout, nullptr, _IONBF, 0u);
+    setvbuf(stdout, nullptr, _IONBF, 0u);
     testCharges();
     testFaultsAreCounted();
     testUnplugging();
     testLateAnswers();
+    testPumpsAreOver();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
