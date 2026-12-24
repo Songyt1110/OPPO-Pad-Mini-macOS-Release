@@ -3972,6 +3972,81 @@ void gpuUnpark() {
     while (!ok) IOSleep(60000);   // no picture until a restart; tearing the service down under its users would be worse
 }
 
+// ---- A job that never ends ----
+// Without this the picture stood still until the next restart. The GPU is switched off and on as for a sleep, which also resets it; every job
+// that was queued counts as done (a picture or two may show garbage), and the next ones run. The answer to GetStatus says "a restart came back".
+volatile uint32_t gHangMs = 6000u;      // so long without any progress; 0 = only reported, as before
+volatile uint32_t gHangWant = 0u;       // console: 1 = queue a job that never ends
+uint32_t gHangSeen = 0u, gHangLostJobs = 0u, gHangLastMs = 0u;
+struct HangWatch { uint32_t fence, rptr; uint64_t since; };
+
+bool gpuStuck(HangWatch &w) {
+    const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE), retired = gFenceView[kFenceOff / 4u], rptr = gFenceView[0];
+    if (issued == retired || retired != w.fence || rptr != w.rptr || w.since == 0ULL) {
+        w = { retired, rptr, issued == retired ? 0ULL : mach_absolute_time() };
+        return false;
+    }
+    const uint32_t limit = gHangMs;
+    return limit != 0u && msSince(w.since) >= limit;
+}
+
+void gpuRestartStuck(uint32_t fsr) {
+    const uint64_t t0 = mach_absolute_time();
+    const uint32_t retired = gFenceView[kFenceOff / 4u];
+    IOLockLock(gSubmitLock);
+    const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    if (gFenceView[kFenceOff / 4u] != retired) {   // it went on after all
+        IOLockUnlock(gSubmitLock);
+        return;
+    }
+    gHangSeen++;
+    gHangLostJobs += issued - retired;
+    sm8845_usbcon_printf("\r\n[gpu] STUCK for %u ms: %u jobs lost (issued=%u done=%u irqs=%u fsr=0x%x curSpace=%u), restarting it\r\n", gHangMs,
+                         issued - retired, issued, retired, gIrqCount, fsr, gCurSpace);
+    if (gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u && gCoreOob) coreDumpState("stuck");
+    gpuDcvsDisable("stuck");
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+    IOLockLock(gSpaceLock);
+    gParkThread = current_thread();
+    __atomic_store_n(&gParkState, 1u, __ATOMIC_SEQ_CST);
+    IOSleep(3);
+    parkDown();
+    if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
+    __atomic_store_n(&gParkState, 2u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gSpaceLock);
+    gFenceView[kBvFenceOff / 4u] = issued;         // everything that was queued is over
+    gFenceView[kFenceOff / 4u] = issued;
+    settle();
+    __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
+    gpuUnpark();                                    // gives gSubmitLock back
+    statPublish();
+    thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+    checkDisplayWatchRetired();
+    gHangLastMs = msSince(t0);
+    sm8845_usbcon_printf("[gpu] restarted in %u ms, jobs run again\r\n", gHangLastMs);
+}
+
+void gpuQueueEndless() {   // the test: waits for a number that never comes
+    submitLock();
+    if (coreEnsureOobLocked() && ringRoom(32u)) {
+        gFenceView[kTest1Off / 4u] = 0u;
+        settle();
+        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+        ringPkt7(kCpWaitTimestamp, 4);
+        ringPush(0);
+        ringPush(kScratchIova + kTest1Off);
+        ringPush(0);
+        ringPush(0x7ffffff0u);
+        ringPkt7(kCpEventWrite7, 4);
+        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+        ringPush(kScratchIova + kFenceOff);
+        ringPush(0);
+        ringPush(f);
+        ringKick();
+    }
+    IOLockUnlock(gSubmitLock);
+}
+
 // One turn of the service thread while the GPU is off. Whoever waits gets it back at once unless a sleep is on its way.
 void parkTurn() {
     assert_wait_timeout(parkEvent(), THREAD_UNINT, 100, NSEC_PER_MSEC);
@@ -4280,11 +4355,20 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t stallTicks = 0;
                     uint32_t stallFence = 0;
                     uint32_t ipsPoll = 0;
+                    HangWatch hang = {};
                     uint64_t lastWatchAbs = mach_absolute_time();
                     for (;;) {
                         if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) == 2u) {
                             parkTurn();
                             lastWatchAbs = mach_absolute_time();
+                            stallTicks = 0;
+                            hang = {};
+                            continue;
+                        }
+                        if (__atomic_exchange_n(&gHangWant, 0u, __ATOMIC_ACQ_REL) != 0u) gpuQueueEndless();
+                        if (gpuStuck(hang)) {
+                            gpuRestartStuck(smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u);
+                            hang = {};
                             stallTicks = 0;
                             continue;
                         }
@@ -5348,6 +5432,16 @@ static int opd2515GpuUsbconCmd(const char *line) {
         }
         sm8845_usbcon_printf("\r\n[gpu] idle_util=%u%% (50..90%%)\r\n",
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strncmp(line, "gpu hang", 8) == 0 && (line[8] == '\0' || line[8] == ' ')) {   // gpu hang [test | <ms>]
+        const char *a = line + 8;
+        while (*a == ' ') ++a;
+        if (strcmp(a, "test") == 0) __atomic_store_n(&gHangWant, 1u, __ATOMIC_RELEASE);
+        else if (*a >= '0' && *a <= '9') gHangMs = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+        thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        sm8845_usbcon_printf("\r\n[gpu] hang: limit=%u ms seen=%u jobs lost=%u last restart took %u ms, done=%u failed=%u\r\n", gHangMs, gHangSeen, gHangLostJobs,
+                             gHangLastMs, gRestartDone, gRestartLost);
         return 1;
     }
     if (strncmp(line, "gpu queue", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {   // gpu queue [0..8] [fence 0|1]
