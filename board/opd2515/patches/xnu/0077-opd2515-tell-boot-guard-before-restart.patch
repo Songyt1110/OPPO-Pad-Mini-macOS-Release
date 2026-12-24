@@ -1,0 +1,31 @@
+The boot guard writes a start down as good after 180 s, or before an ordered restart. The restart by kern.opd2515_reboot_gbl (switch to Android,
+to GBL) goes to PSCI without IOKit's messages, so the boot guard is told here.
+
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2039,6 +2039,15 @@
+ 	os_atomic_store(&in_op, 0, release);
+ }
+ 
++/* Called before a restart that was asked for by kern.opd2515_reboot_gbl: it ends in PSCI at once, so IOKit tells nobody (Opd2515BootGuard.cpp). */
++static void (*usbcon_leaving_hook)(void);
++void sm8845_usbcon_register_leaving(void (*fn)(void));
++void
++sm8845_usbcon_register_leaving(void (*fn)(void))
++{
++	usbcon_leaving_hook = fn;
++}
++
+ static int
+ sysctl_opd2515_reboot_gbl SYSCTL_HANDLER_ARGS
+ {
+@@ -2062,6 +2071,9 @@
+ 		if (!u.sdam_probed) {
+ 			sdam71_probe_ro();
+ 		}
++	}
++	if (usbcon_leaving_hook) {
++		usbcon_leaving_hook();
+ 	}
+ 	uint32_t mapped = (val == 3) ? 4u : (uint32_t)val;
+ 	uint32_t st = os_atomic_load(&u.state, acquire);

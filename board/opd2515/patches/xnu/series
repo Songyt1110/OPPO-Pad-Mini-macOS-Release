@@ -71,3 +71,4 @@
 0074-opd2515-ufs-after-errors.patch
 0075-opd2515-slide-pages-in-one-read.patch
 0076-opd2515-early-watchdog.patch
+0077-opd2515-tell-boot-guard-before-restart.patch

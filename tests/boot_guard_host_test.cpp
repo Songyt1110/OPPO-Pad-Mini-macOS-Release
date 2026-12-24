@@ -130,7 +130,17 @@ void testWatchdogStateMachine() {
     bgWatchdogInit(wdOk, armedCell, 120u);
     assert(bgWatchdogStep(wdOk, true, 20u) == kBgWdogContinue);
     assert(bgWatchdogStep(wdOk, true, 22u) == kBgWdogContinue);
-    assert(bgWatchdogStep(wdOk, true, 24u) == kBgWdogConfirm);
+    // The desktop is there, but the start counts as good only after 180 s: a bite of the hardware watchdog before that has to be counted.
+    assert(!bgConfirmOnLeaving(wdOk));
+    assert(bgWatchdogStep(wdOk, true, 24u) == kBgWdogContinue);
+    assert(wdOk.healthy && !wdOk.confirmed && bgConfirmOnLeaving(wdOk));   // an ordered restart now is a good start
+    // A log-out later than the timeout (WindowServer restarts) must not reboot, and the confirmation waits until it is stable again.
+    assert(bgWatchdogStep(wdOk, false, 130u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, false, 181u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 183u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 185u) == kBgWdogContinue);
+    assert(bgWatchdogStep(wdOk, true, 187u) == kBgWdogConfirm);
+    assert(!bgConfirmOnLeaving(wdOk));
     assert(wdOk.confirmed);
     assert(bgWatchdogStep(wdOk, false, 200u) == kBgWdogDone);
 

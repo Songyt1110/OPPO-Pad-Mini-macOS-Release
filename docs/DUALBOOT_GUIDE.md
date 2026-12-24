@@ -133,7 +133,7 @@ macOS 27.3:UniXNU.efi
   - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
 - **双槽 Boot Guard 失败自动回退 `stable`**：
   - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；
-  - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行后自动清零 `pending`；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；
+  - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行、并且开机满 180 秒后自动清零 `pending`（满 180 秒之前正常重启、关机或切换系统，也算启动成功；此期间内核卡死被硬件看门狗重启则算失败）；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；
   - 日常可通过 `sysctl kern.opd2515.boot_guard` 或串口 `bootguard status` 查看当前状态（RAMDisk 联机 `fastboot boot` 启动会自动旁路，不干扰开发调试）。
 - **联机开发不冲突**：已内置 RAMDisk 优先补丁——连接电脑执行 `fastboot boot` 时，会自动优先启动内存镜像，不影响磁盘上的 `p17 unixnu_esp`。
 
