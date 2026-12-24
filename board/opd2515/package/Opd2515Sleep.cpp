@@ -414,9 +414,9 @@ void restore(void) {
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again (kIOMessageSystemHasPoweredOn)
 }
-const uint32_t kWakeLines[] = {OPD_PMIC_INTID};
+const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID};
 int shouldWake(uint32_t intid) {
-    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : 0;
+    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : (intid == OPD_COVER_INTID ? opd2515_cover_should_wake() : 0);
     if (says != 0) gPollSays = says;
     return says;
 }
@@ -435,7 +435,7 @@ int poll(void) {
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 1u, guardPing, kGuardPingS};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 2u, guardPing, kGuardPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -445,7 +445,7 @@ uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach t
 
 const char *wokeBy(uint32_t reason) {
     if (reason == kReasonTimer) return "timer";
-    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : (gPollSays == 3 ? "clock alarm" : "key read errors");
+    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : (gPollSays == 3 ? "clock alarm" : (gPollSays == 4 ? "cover" : "key read errors"));
     return reason == 3u ? "interrupt storm" : "nothing";
 }
 

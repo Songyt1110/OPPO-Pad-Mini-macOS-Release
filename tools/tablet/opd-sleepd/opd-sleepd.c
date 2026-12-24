@@ -5,6 +5,8 @@
 // itself. This daemon waits inside the kernel (kern.opd2515.screen_wait, no polling) for the screen to change, looks who holds a power
 // assertion (music, a download, caffeinate, ...) and otherwise calls IOPMSleepSystem.
 //
+// It passes macOS's Low Power Mode on to the kernel, which then keeps the processor at the clocks Android holds under a lasting load.
+//
 // It also turns the screen off when nobody touched the tablet for as long as System Settings > Lock Screen says ("Turn display off when
 // inactive", pmset displaysleep; 0 = never), after 8 s at a fifth of the brightness. A program that keeps the display on (a film) is respected.
 //
@@ -84,6 +86,23 @@ static double displayLimit(void) {
     if (v) CFNumberGetValue(v, kCFNumberIntType, &minutes);
     CFRelease(all);
     return minutes > 0 ? minutes * 60.0 : 0;
+}
+
+// macOS's Low Power Mode ("LowPowerMode" of the power source in use) limits the processor clocks. The kernel only hears of changes.
+static void tellLowPower(void) {
+    static int told = -1;
+    int on = 0;
+    CFDictionaryRef all = IOPMCopyActivePMPreferences();
+    if (!all) return;
+    CFDictionaryRef one = CFDictionaryGetValue(all, onBattery() ? CFSTR(kIOPMBatteryPowerKey) : CFSTR(kIOPMACPowerKey));
+    CFNumberRef v = one ? CFDictionaryGetValue(one, CFSTR("LowPowerMode")) : NULL;
+    if (v) CFNumberGetValue(v, kCFNumberIntType, &on);
+    CFRelease(all);
+    on = on == 1;   // 2 = High Power Mode
+    if (on == told) return;
+    if (on || told > 0) say("low power mode", on ? "on" : "off");
+    told = on;
+    console(on ? "s6 pm low 1" : "s6 pm low 0");
 }
 
 // The first process that needs the system (display = 0) or the display (1) awake, as text; 0 = nobody. powerd's own assertion for the
@@ -182,6 +201,7 @@ int main(int argc, char **argv) {
     say("started", dry ? "dry run" : "");
     double since = upSeconds();
     for (;;) {
+        tellLowPower();   // at least once a minute while the screen is on
         if (!(state & 1u)) {
             const uint32_t was = state;
             if (lit(&state, since, dry) != 0 && errno != EINTR) { perror("screen_wait"); return 1; }

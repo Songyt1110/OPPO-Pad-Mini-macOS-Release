@@ -521,6 +521,7 @@ static DdrBcmState gDdr = {
 static void ufsPreReadDdrBoost(void);
 static volatile uint32_t gIoFloorKhz = 1700000u;   // freq io <kHz>, 0 = off
 static volatile uint32_t gFrameFloorKhz = 1862400u;
+static volatile uint32_t gLowPower;   // s6 pm low <0|1>
 extern "C" void opd2515_gpu_wake_on_input(void);
 
 __attribute__((noinline))
@@ -1129,6 +1130,10 @@ static void govTickOnce() {
             if (d == 0u && bgCapPerfKhz > 0u) {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
                 if (bidx < effShellCap) effShellCap = bidx;
+            }
+            if (gLowPower != 0u) {   // the two clocks Android itself holds under a lasting load: about half the heat for two thirds of the speed
+                const uint32_t lidx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, d == 0u ? 2361600u : 2227200u);
+                if (lidx < effShellCap) effShellCap = lidx;
             }
             if (allCoreHot) {
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
@@ -2394,6 +2399,11 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     }
     if (strcmp(arg, "pm battery 1") == 0 || strcmp(arg, "pm battery 0") == 0) {
         opd2515_battery_pretend(arg[11] == '1');
+        return 1;
+    }
+    if (strcmp(arg, "pm low 1") == 0 || strcmp(arg, "pm low 0") == 0) {   // macOS's Low Power Mode, told by opd-sleepd
+        gLowPower = arg[7] == '1' ? 1u : 0u;
+        sm8845_usbcon_printf("\r\n[freq] low power mode: %u\r\n", gLowPower);
         return 1;
     }
     if (strcmp(arg, "pm chg_resume") == 0) {
