@@ -569,6 +569,28 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
 
+    def test_board_adds_apple_usb_drivers_to_the_collection(self) -> None:
+        # The kernel looks for a driver only among the collection's own, and XnuPrelink takes the personalities away from a kext
+        # that is there only because another one needs its code. Read from Apple's own 26C5035r kernelcache: usb.cdc.acm drives the
+        # interfaces of a serial adapter, usb.cdc the device (class 2, which AppleUSBHostCompositeDevice does not match),
+        # IOSerialFamily's IOSerialBSDClient makes /dev/cu.*, and AppleTopCaseDriverV2 names AppleUSBTopCaseDriver for 05ac:0324.
+        board = tomllib.loads((BOARD_DIR / "board.toml").read_text(encoding="utf-8"))
+        extra = board["kernel"]["prelink"]["extra_args"]
+        self.assertEqual(extra[::2], ["--root"] * (len(extra) // 2))
+        roots = extra[1::2]
+        self.assertEqual(len(roots) * 2, len(extra))
+        for kext in ("com.apple.driver.usb.cdc.acm", "com.apple.driver.usb.cdc", "com.apple.iokit.IOSerialFamily",
+                     "com.apple.driver.AppleUSBTopCaseDriver"):
+            self.assertIn(kext, roots)
+        self.assertEqual(set(board["kernel"]["prelink"]), {"extra_args"}, "the profile's own prelink values stay in charge")
+        profile = UNIXNU_DIR / "profiles" / "os" / board["board"]["os_profile"] / "profile.toml"
+        if profile.is_file():
+            prelink = tomllib.loads(profile.read_text(encoding="utf-8"))["kernel"]["prelink"]
+            self.assertNotIn("extra_args", prelink, "a board's list replaces the profile's: put these into ours")
+            self.assertFalse(set(roots) & set(prelink["roots"]), "UniXNU has it already: take it out here")
+            tool = (UNIXNU_DIR / "scripts" / "unixnu" / "kernel.py").read_text(encoding="utf-8")
+            self.assertIn("command += spec.get('extra_args', [])", tool)
+
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh
         drv_py = BUILD_DRIVERS_PY.read_text(encoding="utf-8")
