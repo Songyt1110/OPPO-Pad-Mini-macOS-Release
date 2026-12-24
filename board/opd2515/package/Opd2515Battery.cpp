@@ -431,6 +431,7 @@ struct Opd2515Battery : BatteryPollFixture {
         if (ev != 0u || (l.there && ok != had)) {
             sm8845_usbcon_printf("\r\n[bat] USB plug %d/%d C/10 (read %u), battery %d, %d mA: %s\r\n", plug.deciC[0], plug.deciC[1], ok, l.battDeciC, l.ibatMa,
                                  (ev & kEvOff) ? "HOT at 5 V too, input off" : (ev & kEvTrip) ? "HOT, back to 5 V" : (ev & kEvCool) ? "warm, 3 A at most"
+                                 : (ev & kEvBackOne) ? "this contact cool for a minute, the other NOT READ: charging again, 3 A at most"
                                  : ev != 0u ? "cool again" : ok == 3u ? "read" : "NOT READ, 3 A at most");
             if (ev & (kEvTrip | kEvOff)) IOLog("opd2515 battery: the USB plug is hot (%d/%d C/10)\n", plug.deciC[0], plug.deciC[1]);
         }

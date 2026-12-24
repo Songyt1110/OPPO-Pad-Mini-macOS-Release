@@ -24,6 +24,7 @@ constexpr int32_t  kBattWarmDeciC = 500;      // usbtemp_batt_temp_low/_high: ab
 constexpr uint8_t  kLooks         = 3u;       // RETRY_COUNT
 constexpr uint32_t kRestMs        = 300000u;  // USBTEMP_CC_RECOVER_INTERVAL
 constexpr uint32_t kCoolingMs     = 60000u;   // so long the plug may stay hot at 5 V
+constexpr uint32_t kOneCoolMs     = 60000u;   // so long cool where only one contact can be read
 constexpr uint32_t kBoilingMs     = 10000u;   // and so long above kHigh.hotC, or when nobody can tell how hot
 constexpr int32_t  kHotIclUa      = 1000000;  // and with this current at most
 constexpr uint32_t kSeenMs        = 3000u;
@@ -41,7 +42,8 @@ struct Look {
 
 struct Plug {
     uint64_t seenAt;       // both read, 0 = never
-    uint64_t highAt, tripAt;
+    uint64_t highAt, tripAt;   // tripAt 0 while tripped: that was an earlier plug
+    uint64_t oneAt;        // since then one contact is cool and the other not read
     int32_t  deciC[2], dropFrom[2];
     uint64_t wasAt[4];     // the last looks, newest first
     int32_t  was[4][2];
@@ -50,7 +52,7 @@ struct Plug {
     uint8_t  hot, rise, cool, back, boil;
 };
 
-enum Event : uint32_t { kEvCool = 1u, kEvCoolEnd = 2u, kEvTrip = 4u, kEvOff = 8u, kEvBack = 16u };
+enum Event : uint32_t { kEvCool = 1u, kEvCoolEnd = 2u, kEvTrip = 4u, kEvOff = 8u, kEvBack = 16u, kEvBackOne = 32u };
 
 // The stock driver takes nothing from 100 C on: a short circuit reads like that. It looks every 50 ms and has switched off long before; here a
 // contact that gets there may just have been hot, so it counts as too hot and not as unread. An open one reads -40 C.
@@ -139,6 +141,17 @@ static inline uint32_t step(Plug &p, const Look &l) {
             p.tripped = p.off = p.cooled = p.high = false;
             p.hot = p.cool = p.back = p.boil = 0u;
             ev |= kEvBack;
+        }
+        // A thermistor that is broken for good would keep every later plug from charging after one hot one. The contact that can be read decides
+        // for them, after a minute; more than kCapWarm they do not get, as before the trip. Not for the plug that got hot, and not when neither
+        // can be read.
+        const bool one = p.tripped && p.tripAt == 0u && p.ok[0] != p.ok[1] && coldLow;
+        if (!one || p.oneAt == 0u || l.now - p.wasAt[1] > kSeenMs) p.oneAt = one ? (l.now != 0u ? l.now : 1u) : 0u;
+        else if (l.now - p.oneAt >= kOneCoolMs) {
+            p.tripped = p.off = p.cooled = p.high = false;
+            p.hot = p.cool = p.back = p.boil = 0u;
+            p.oneAt = 0u;
+            ev |= kEvBackOne;
         }
         return ev;
     }

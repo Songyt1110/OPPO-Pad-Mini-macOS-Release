@@ -316,6 +316,53 @@ void testRunaway() {
     assert(f.hold(350, 350, 3) == kEvBack && !f.p.off && f.now() == 61u);
 }
 
+// One plug got hot, and one thermistor never answers again. Every later plug would stay without its input.
+void testOneContactForGood() {
+    for (unsigned dead = 0u; dead < 2u; ++dead) {
+        const auto hold = [dead](Rig &r, int32_t other, unsigned n) { return dead == 0u ? r.hold(0, other, n) : r.hold(other, 0, n); };
+        const auto next = [&](Rig &r) {
+            r.l.there = false;
+            (void)hold(r, 0, 1);
+            r.l.there = true;
+        };
+        Rig a(250, 1000);
+        a.l.ok[dead] = false;
+        assert((hold(a, 600, 3) & kEvTrip) != 0u);
+        assert((hold(a, 600, 30) & kEvOff) != 0u);
+        // The same plug: never.
+        assert(hold(a, 250, 4000) == 0u && a.p.off);
+        // The next one: a minute at 25 C. And 3 A, not 6.1.
+        next(a);
+        assert(hold(a, 250, 119) == kEvOff && a.p.off && a.now() == 0u);
+        assert(hold(a, 250, 3) == kEvBackOne && !a.p.off && a.now() == 30u && !fine(a.p, a.l.now));
+        assert((hold(a, 250, 100) & (kEvTrip | kEvOff)) == 0u);
+        assert((hold(a, 600, 3) & kEvTrip) != 0u && a.now() == 0u);          // it is still watched
+        // Warm, too far above the battery, or not read either: no.
+        next(a);
+        (void)hold(a, 490, 400);
+        assert(a.p.off);
+        (void)hold(a, 320, 400);
+        assert(a.p.off);
+        a.l.ok[1u - dead] = false;
+        (void)hold(a, 250, 400);
+        assert(a.p.off);
+        a.l.ok[1u - dead] = true;
+        // A minute without a break. Asleep nobody has looked.
+        (void)hold(a, 250, 100);
+        (void)hold(a, 490, 1);
+        assert(hold(a, 250, 119) == 0u && a.p.off);
+        assert((dead == 0u ? a.look(0, 250, 300000u) : a.look(250, 0, 300000u)) == 0u && a.p.off);
+        assert(hold(a, 250, 119) == 0u && hold(a, 250, 1) == kEvBackOne && !a.p.off);
+        // The unread one reads 100 C and more: that is hot, not unread.
+        Rig b(250, 1000);
+        (void)b.hold(1200, 1200, 40);
+        next(b);
+        b.l.ok[0] = b.l.ok[1] = true;
+        (void)(dead == 0u ? b.hold(1200, 250, 400) : b.hold(250, 1200, 400));
+        assert(b.p.off);
+    }
+}
+
 void testAdapterAndInput() {
     uint8_t n = 0u;
     assert(!adapterHot(n, 57, 3000) && !adapterHot(n, 57, 3000) && adapterHot(n, 57, 3000));
@@ -348,6 +395,7 @@ int main() {
     testBack();
     testUnread();
     testRunaway();
+    testOneContactForGood();
     testAdapterAndInput();
     printf("plug_temp_host_test: ALL PASSED\n");
     return 0;
