@@ -17,8 +17,10 @@ constexpr uint32_t kMaxAgeMs = 5000u;         // while fast charging each value 
 // ---- The thermistor ----
 // Two properties tell the battery's temperature (12 and OPPO's 67). When the charge pumps start, the gauge reads about 8 C less and gets it
 // back when they stop (seen on the tablet: 38.0 -> 30.0 C and 30.0 -> 37.0 C). Property 67 follows within seconds, 12 in one step 10.7-11.2 s
-// after the start, also when the pumps have stopped again by then. That one step is added back. It is bounded and belongs to the start of the
-// pumps: a sensor that comes loose looks the same, only that it falls further, or later.
+// after the start, also when the pumps have stopped again by then. That is added back, but only in part: a fall of less than 3 C from one
+// reading to the next is taken for the battery's own. Of the 8 C in the tablet's log 6 come back (testRecordedStart), so in a session the
+// battery may be some 2 C hotter than the value that everything goes by, and more if the fall should come in small pieces. What is added back
+// is bounded and belongs to the start of the pumps: a sensor that comes loose looks the same, only that it falls further, or later.
 constexpr int32_t  kTempOpenCentiC  = -2000;   // from here down nothing is connected (the stock driver says "no battery" at -39 C)
 constexpr int32_t  kTempShortCentiC = 12000;   // from here up it is a short circuit, not a battery
 constexpr int32_t  kTempJumpCentiC  = 300;     // more than this between two readings is not the battery's doing
@@ -28,7 +30,7 @@ constexpr uint64_t kTempStepMs      = 30000u;  // and it comes within this time
 
 struct TempWatch {
     int32_t  last;     // the reading before
-    int32_t  hidden;   // added back now
+    int32_t  hidden;   // added back now; not all that is missing, see above
     int32_t  step;     // what this start of the pumps has taken away
     uint64_t since;    // the pumps have run, or rested, since then
     uint64_t started;  // their last start, 0 = none yet
@@ -92,7 +94,7 @@ struct BatterySample {
     uint32_t socPct;
     int32_t  vbatMv;           // the gauge's
     int32_t  ibatMa;           // into the battery: positive
-    int32_t  centiC;           // the hotter sensor, with the pumps' step added back
+    int32_t  centiC;           // the hotter sensor, with the larger part of the pumps' step added back
     int32_t  oemCentiC;        // property 67 as read
     int32_t  hidden;
     bool     hotOk;            // for the power-off alone: both are within the sensor's range, whatever tempOk says

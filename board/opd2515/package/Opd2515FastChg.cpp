@@ -860,7 +860,8 @@ bool dropPdVoltage(const char *why) {
     return ok;
 }
 
-// The battery's temperature, with what the gauge reads too little while the pumps run added back (Opd2515BatteryWatch.h).
+// The battery's temperature. Of what the gauge reads too little while the pumps run the larger part is added back, not all of it: falls of less
+// than 3 C from one reading to the next are not (Opd2515BatteryWatch.h).
 bool batTemp(const Opd2515BatteryTelemetry &t, int32_t *outTemp) {
     *outTemp = t.watch.centiC;
     return t.watch.up && t.watch.tempOk;

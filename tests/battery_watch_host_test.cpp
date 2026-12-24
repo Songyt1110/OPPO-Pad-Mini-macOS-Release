@@ -58,7 +58,7 @@ void testRecordedStart() {
             assert(tempWatchStep(w, raw, t >= 167902u, t, &out));
             assert(out >= 3600 && out <= 3800);          // never colder than the sensor that had not fallen yet
         }
-        assert(w.hidden == 600);
+        assert(w.hidden == 600);                         // of 800: the first 2 C fell in one that is less than 3
     }
 }
 
