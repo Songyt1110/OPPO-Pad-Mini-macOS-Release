@@ -150,8 +150,29 @@ void testRefused() {
     assert(!guardSettled(s.g));                // worth waiting for before a sleep
     s.steps(19u, 500u);
     assert(s.fw.got == 5u && keepRefused(s.g.k[kOutput]) && !keepDone(s.g.k[kOutput]) && guardSettled(s.g));
-    s.steps(7200u, 500u);                      // an hour
-    assert(s.fw.got >= 5u + 11u && s.fw.got <= 5u + 12u);
+    s.steps(7200u, 500u);                      // an hour. A stop, so every ten seconds
+    assert(s.fw.got >= 5u + 358u && s.fw.got <= 5u + 360u);
+    // The charger's input is to go off and stays on: taken at the latest ten seconds after the firmware has come to its senses.
+    Sim off;
+    off.l.plug = off.l.session = true;
+    off.fw.refuse = 40;
+    off.steps(200u, 500u);
+    off.fw.refuse = 0;
+    off.steps(20u, 500u);
+    assert(off.fw.v[kInput] == 0 && keepDone(off.g.k[kInput]));
+    // What stops nothing: every five minutes.
+    Sim slow;
+    slow.l.plug = true;
+    slow.l.s.centiC = 3600;                    // 4470 mV instead of 4490
+    slow.step(500u);
+    slow.fw.v[kVolt] = 4490;
+    keepAgain(slow.g.k[kVolt]);
+    slow.fw.refuse = 1000000;
+    slow.steps(20u, 500u);
+    const unsigned had = slow.fw.got;
+    assert(keepRefused(slow.g.k[kVolt]));
+    slow.steps(7200u, 500u);
+    assert(slow.fw.got >= had + 11u && slow.fw.got <= had + 12u);
     // A new value, a new plug, a firmware that has started again: at once.
     unsigned got = s.fw.got;
     s.l.atLimit = false;

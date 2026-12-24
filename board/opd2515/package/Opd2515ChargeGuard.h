@@ -23,8 +23,9 @@ struct Keep {
     uint8_t  refused;  // so often in a row has the firmware answered with an error
     uint64_t sentAt;   // 0 = not yet
 };
-// Refused five times it is not a moment's trouble: asked for every five minutes only, and at once after a new value, plug or channel. Not given
-// up altogether, it may be what keeps a warm battery from being charged.
+// Refused five times it is not a moment's trouble: asked for every five minutes only, and at once after a new value, plug or channel. A stop
+// (0: input off, no current, battery not charged) goes on every ten seconds: somebody waits for it, and nothing else keeps a warm battery from
+// being charged.
 constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u, kKeepRefusedMs = 300000u;
 constexpr uint8_t  kKeepTries = 5u;
 
@@ -43,9 +44,8 @@ static inline void keepAgain(Keep &k) {   // the confirmation is worth nothing a
 }
 static inline bool keepRefused(const Keep &k) { return k.refused >= kKeepTries; }
 static inline bool keepDone(const Keep &k) { return !k.used || (k.known && k.have == k.want); }
-static inline bool keepDue(const Keep &k, uint64_t now) {
-    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (keepRefused(k) ? kKeepRefusedMs : k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
-}
+static inline uint32_t keepPauseMs(const Keep &k) { return keepRefused(k) && k.want != 0 ? kKeepRefusedMs : k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs; }
+static inline bool keepDue(const Keep &k, uint64_t now) { return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= keepPauseMs(k)); }
 static inline void keepSent(Keep &k, uint64_t now) {
     k.sent = k.want;
     k.known = false;
