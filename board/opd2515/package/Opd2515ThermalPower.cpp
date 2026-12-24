@@ -2398,6 +2398,7 @@ extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_backlight_boost(uint32_t on);
 extern "C" void opd2515_colour_dim(uint32_t percent);
+extern "C" void opd2515_battery_set_bypass(uint32_t on);
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)); }
@@ -2429,6 +2430,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "screen.boost", 1u,  1u,     nullptr,       opd2515_backlight_boost },   // full brightness goes into the panel's high brightness range
+    { "charge.bypass", 1u, 1u,     nullptr,       opd2515_battery_set_bypass },   // the charger feeds the tablet, the battery rests
     { "screen.dim", 10u,   100u,   nullptr,       opd2515_colour_dim },        // percent of the light that is left, below the lowest brightness
 };
 static bool tuneCmd(const char *p) {
