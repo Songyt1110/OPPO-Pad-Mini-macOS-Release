@@ -18,6 +18,9 @@
 //   - Zero polling overhead when unlocked and not paused (`shouldPoll == false`).
 //   - Trigger `SIGSTOP` only after `audiomxd` sustains >= 30% CPU (300 permille)
 //     across >= 2 consecutive valid sample intervals while at UID 0.
+//   - A paused `audiomxd` "breathes": 50 ms of every second it runs. A program that asks it something gets its answer within a second instead
+//     of hanging until the unlock (sounds on the lock screen, 30 s delay before every sleep), for ~4 % of one CPU instead of ~76 %. When it
+//     uses little of a breath the loop is over and it stays awake.
 //   - Fail-safe `SIGCONT` guarantees:
 //       1) Immediate resume on `touch_release`
 //       2) Immediate resume on console user transition to UID != 0
@@ -38,6 +41,8 @@ struct AudioSpinGuardConfig {
     uint32_t consecutiveSamplesToStop = 2u;                 // >= 2 consecutive intervals above threshold
     uint64_t minSampleIntervalNs      = 250000000ULL;       // 250 ms minimum delta window
     uint64_t maxSampleIntervalNs      = 30000000000ULL;     // 30 s max delta window (sleep/stall reset)
+    uint32_t breathMs                 = 50u;                // a paused target runs this long at every tick
+    uint64_t externalResumeSlackNs    = 20000000ULL;        // CPU time it may still use until SIGSTOP takes hold
 };
 
 enum class AudioSpinAction : uint8_t {
@@ -182,6 +187,26 @@ public:
         resetSamplingState();
     }
 
+    // A paused target was let run from (startNs, startCpuNs) to now: stop it again, or leave it running when it no longer spins.
+    AudioSpinDecision onBreathEnd(int32_t liveTargetPid, uint64_t startNs, uint64_t startCpuNs, uint64_t nowNs, uint64_t nowCpuNs) {
+        AudioSpinDecision d;
+        if (!pausedByGuard_ || liveTargetPid <= 0 || liveTargetPid != pausedPid_) return d;
+        const uint64_t dtNs = nowNs > startNs ? nowNs - startNs : 1u;
+        const uint64_t dCpuNs = nowCpuNs > startCpuNs ? nowCpuNs - startCpuNs : 0u;
+        d.cpuPermille = static_cast<uint32_t>(static_cast<unsigned __int128>(dCpuNs) * 1000u / dtNs);
+        setBaseline(liveTargetPid, nowNs, nowCpuNs);
+        lastCpuPermille_ = d.cpuPermille;
+        if (d.cpuPermille < cfg_.spinThresholdPermille) {
+            pausedByGuard_ = false;
+            pausedPid_ = -1;
+            return d;
+        }
+        d.action = AudioSpinAction::StopTarget;
+        d.actionPid = liveTargetPid;
+        d.pausedByGuard = true;
+        return d;
+    }
+
     // Periodic tick evaluation (invoked ~1s while `shouldPoll` is true).
     AudioSpinDecision evaluateSample(const AudioSpinSample &s) {
         AudioSpinDecision d;
@@ -222,7 +247,7 @@ public:
             }
             // If target was externally resumed (CPU time advanced while we thought it was stopped),
             // drop paused state and resume normal spin detection.
-            if (s.targetCpuTimeValid && hasBaseline_ && s.targetCpuTimeNs > lastCpuTimeNs_) {
+            if (s.targetCpuTimeValid && hasBaseline_ && s.targetCpuTimeNs > lastCpuTimeNs_ + cfg_.externalResumeSlackNs) {
                 pausedByGuard_ = false;
                 pausedPid_ = -1;
                 setBaseline(s.targetPid, s.nowNs, s.targetCpuTimeNs);

@@ -827,6 +827,30 @@ static void testAudioSpinGuard() {
               "external SIGCONT detected via CPU advance");
     }
 
+    // 8b. A paused target breathes: it is stopped again while it spins, and left running once it does not
+    {
+        AudioSpinGuard g;
+        AudioSpinSample s;
+        s.consoleIsUid0 = true;
+        s.targetPid = 900;
+        s.nowNs = 1 * kSec; s.targetCpuTimeNs = 0; (void)g.evaluateSample(s);
+        s.nowNs = 2 * kSec; s.targetCpuTimeNs = 700 * kMs; (void)g.evaluateSample(s);
+        s.nowNs = 3 * kSec; s.targetCpuTimeNs = 1400 * kMs;
+        CHECK(g.evaluateSample(s).action == AudioSpinAction::StopTarget, "stop pid 900");
+        s.targetIsStopped = true;
+        s.nowNs = 4 * kSec; s.targetCpuTimeNs = 1404 * kMs;   // SIGSTOP took 4 ms to take hold
+        auto d1 = g.evaluateSample(s);
+        CHECK(d1.action == AudioSpinAction::None && d1.pausedByGuard, "a little CPU time after SIGSTOP is no external resume");
+        auto b1 = g.onBreathEnd(900, s.nowNs, 1404 * kMs, s.nowNs + 50 * kMs, 1442 * kMs);
+        CHECK(b1.action == AudioSpinAction::StopTarget && b1.actionPid == 900 && g.isPausedByGuard(), "still spinning: stopped again");
+        s.nowNs = 5 * kSec; s.targetCpuTimeNs = 1445 * kMs;
+        CHECK(g.evaluateSample(s).pausedByGuard, "the CPU time of a breath is no external resume");
+        CHECK(g.onBreathEnd(901, s.nowNs, 0, s.nowNs + 50 * kMs, 50 * kMs).action == AudioSpinAction::None, "another PID is never stopped");
+        auto b2 = g.onBreathEnd(900, s.nowNs, 1445 * kMs, s.nowNs + 50 * kMs, 1447 * kMs);
+        CHECK(b2.action == AudioSpinAction::None && !g.isPausedByGuard(), "the loop is over: left running");
+        CHECK(g.onBreathEnd(900, s.nowNs, 0, s.nowNs + 50 * kMs, 50 * kMs).action == AudioSpinAction::None, "not paused: a late breath stops nothing");
+    }
+
     // 9. Daemon startup self-heal & shutdown cleanup
     {
         AudioSpinGuard g;

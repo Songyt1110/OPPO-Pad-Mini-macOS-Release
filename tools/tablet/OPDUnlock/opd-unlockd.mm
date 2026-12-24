@@ -253,7 +253,26 @@ private:
         s.targetIsStopped = p.isStopped;
         AudioSpinDecision d = guard_.evaluateSample(s);
         applyDecisionLocked(d, "tick");
+        if (d.action == AudioSpinAction::None && d.pausedByGuard && p.hasCpuTime) breatheLocked(p);
         reconcileTimerLocked();
+    }
+
+    // Lets the paused audiomxd answer what has been asked of it. Nothing is logged, this happens every second.
+    void breatheLocked(const AudioMxdProbe &before) {
+        const int32_t pid = before.pid;
+        const uint64_t startCpuNs = before.cpuTimeNs, startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (!verifyAudioMxdPid(pid) || kill(pid, SIGCONT) != 0) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(guard_.config().breathMs) * static_cast<int64_t>(NSEC_PER_MSEC)), queue_, ^{
+            if (!this->started_ || !this->guard_.isPausedByGuard()) return;   // resumed for good meanwhile
+            AudioMxdProbe p = this->probeAudioMxdLocked(/*needCpuTime=*/true);
+            if (!p.hasCpuTime) return;
+            const AudioSpinDecision d = this->guard_.onBreathEnd(p.pid, startNs, startCpuNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), p.cpuTimeNs);
+            if (d.action == AudioSpinAction::StopTarget && (!this->verifyAudioMxdPid(d.actionPid) || kill(d.actionPid, SIGSTOP) != 0)) {
+                this->guard_.onStopSignalFailed();
+            } else if (d.action == AudioSpinAction::None && !this->guard_.isPausedByGuard()) {
+                os_log(OS_LOG_DEFAULT, "[opd-unlockd] audio_spin_guard: audiomxd pid=%d no longer spins, left running", pid);
+            }
+        });
     }
 
     void applyDecisionLocked(const AudioSpinDecision &d, const char *reason) {
