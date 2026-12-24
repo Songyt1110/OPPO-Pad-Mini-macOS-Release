@@ -288,6 +288,7 @@ uint32_t readLiveMask(uint8_t &ponSts, uint8_t &gpioSts, int &rcPon, int &rcGpio
 }
 
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
+extern "C" int opd2515_sleep_screen_later(void);   // Opd2515Sleep.cpp
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
@@ -327,6 +328,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
                                  src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
+        if (opd2515_sleep_screen_later() != 0) return true;   // its parts are being switched off right now
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
         panelOk = opd2515_dpu_panel_transition(false, epoch);
         __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);

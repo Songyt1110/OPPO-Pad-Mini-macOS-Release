@@ -987,7 +987,7 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    constexpr size_t kCap = 640u;   // too large for this file's stack limit
+    constexpr size_t kCap = 768u;   // too large for this file's stack limit
     char *buf = static_cast<char *>(IOMallocData(kCap));
     if (!buf) return ENOMEM;
     opd2515_sleep_format_status(buf, kCap);
