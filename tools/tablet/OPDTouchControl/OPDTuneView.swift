@@ -247,7 +247,7 @@ struct OPDTuneSettingsView: View {
                 choice("GPU 最高频率", .gpuMax, zero: "不限制（1225 MHz）", [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
                 choice("GPU 工作时最低频率", .gpuMin, zero: "自动", [403, 500, 646, 826, 975, 1225], mhz)
                 choice("GPU 开始降频的温度", .gpuTemp, zero: "跟随模式（86 / 满血 98 °C）", [65, 70, 75, 80, 86, 92, 98], celsius)
-                choice("GPU 工作时的内存频率", .gpuMemory, zero: "和安卓一样", [1, 2, 3]) { $0 == 1 ? "低一些（省电）" : $0 == 2 ? "高一些" : "最高" }
+                choice("GPU 工作时的内存频率", .gpuMemory, zero: "跟随模式（省电档低一些）", [1, 2]) { $0 == 1 ? "低一些（满载省约 0.7 W，慢约 1 %）" : "和安卓一样" }
                 Picker("内存频率", selection: Binding(get: { tune[.memoryAuto] == 0 ? 2 : tune[.memoryHigh] }, set: {
                     tune.set(.memoryAuto, $0 == 2 ? 0 : 1)
                     tune.set(.memoryHigh, $0 == 1 ? 1 : 0)

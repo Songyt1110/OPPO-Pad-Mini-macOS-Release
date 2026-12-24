@@ -1657,18 +1657,14 @@ inline uint32_t adrenoGbifCurAbMbps(uint64_t ramBeats, uint64_t spanNs) {
     return (ab > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ab);
 }
 
-// Which memory step goes with a GPU step: what the device tree says, or what the owner prefers. gpuBwDcvsStep still raises it when the
-// measured traffic asks for more, so "less" costs speed only where a load is new.
-enum : uint32_t { kGpuMemStock = 0u, kGpuMemLess = 1u, kGpuMemMore = 2u, kGpuMemMost = 3u };
-inline uint32_t gpuBwPreferred(uint32_t stockIdx, uint32_t count, uint32_t preference) {
-    if (stockIdx == 0u || count < 2u) return stockIdx;   // no vote stays no vote
-    const uint32_t top = count - 1u;
-    switch (preference) {
-    case kGpuMemLess: return stockIdx > 3u ? stockIdx - 2u : (stockIdx > 1u ? stockIdx - 1u : 1u);
-    case kGpuMemMore: return stockIdx + 2u < top ? stockIdx + 2u : top;
-    case kGpuMemMost: return top;
-    default:          return stockIdx;
-    }
+// Which memory step goes with a GPU step: what the device tree says, or up to two steps less. gpuBwDcvsStep still raises it when the measured
+// traffic asks for more. Measured 2026-12-24 at 1225 MHz, there and back: a load that only computes takes 0.5-0.9 W less of 9.7-10.2 and
+// loses 1 % speed; copying memory stays the same; more memory than stock gives nothing.
+enum : uint32_t { kGpuMemFollow = 0u, kGpuMemLess = 1u, kGpuMemStock = 2u };   // follow: less in the saver mode
+inline uint32_t gpuBwPreferred(uint32_t stockIdx, uint32_t preference, bool saverMode) {
+    const bool less = preference == kGpuMemLess || (preference == kGpuMemFollow && saverMode);
+    if (!less || stockIdx <= 1u) return stockIdx;   // no vote stays no vote
+    return stockIdx > 3u ? stockIdx - 2u : stockIdx - 1u;
 }
 
 struct GpuBwDcvsState {

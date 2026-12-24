@@ -2406,6 +2406,7 @@ static void powerModeApply(void) {
 }
 
 extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
+extern "C" int opd2515_power_saver_on(void) { return powerSaver() ? 1 : 0; }
 
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
@@ -2445,7 +2446,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
     { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
-    { "gpu.mem",    1u,    3u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 more, 3 most
+    { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "screen.boost", 1u,  1u,     nullptr,       opd2515_backlight_boost },   // full brightness goes into the panel's high brightness range
     { "charge.bypass", 1u, 1u,     nullptr,       opd2515_battery_set_bypass },   // the charger feeds the tablet, the battery rests

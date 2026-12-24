@@ -39,7 +39,7 @@ static const Knob knobs[] = {
     { "gpu.max",         0, 1225, 0, "gpu cap %ld", NULL },
     { "gpu.min",         0, 1225, 0, "s6 tune gpu.min %ld", NULL },
     { "gpu.temp",        0, 98, 0,   "s6 tune gpu.temp %ld", NULL },
-    { "gpu.mem",         0, 3, 0,    "s6 tune gpu.mem %ld", NULL },        // memory clock with the GPU: 0 stock, 1 less, 2 more, 3 most
+    { "gpu.mem",         0, 2, 0,    "s6 tune gpu.mem %ld", NULL },        // memory clock with the GPU: 0 less in the saver mode, 1 less, 2 stock
     { "cpu.max0",        0, 3801, 0, "s6 tune cpu.max0 %ld", NULL },
     { "cpu.max1",        0, 3801, 0, "s6 tune cpu.max1 %ld", NULL },
     { "cpu.min",         0, 2400, 0, "s6 tune cpu.min %ld", NULL },

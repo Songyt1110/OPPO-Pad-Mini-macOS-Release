@@ -1777,6 +1777,7 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
 static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
 
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
@@ -1787,7 +1788,7 @@ static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
             if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
         }
     }
-    return opd2515_power::gpuBwPreferred(bwIdx, gNumBw, gGpuMemPref);
+    return opd2515_power::gpuBwPreferred(bwIdx, gGpuMemPref, opd2515_power_saver_on() != 0);
 }
 
 __attribute__((noinline))
