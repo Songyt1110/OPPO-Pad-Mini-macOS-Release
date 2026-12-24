@@ -12,11 +12,13 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <list>
 #include <map>
 #include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -64,9 +66,9 @@ struct Surface final : Object {
     std::atomic<int> refs{1};
     std::atomic<Cache *> current{nullptr};     // not retained; read without the lock by getCurrentDeviceCache
     std::list<Cache *> caches;
-    std::atomic<unsigned> settling{0};
+    std::atomic<unsigned> settling{0}, sleepers{0};
     unsigned seed = 1;
-    bool memoryValid = true;
+    bool memoryValid = true;                   // bit 3 of the flags at +1000: set_current_device_cache clears it, processorDataUpdated sets it
     Purge purge = NonVolatile;
     std::atomic<uint32_t> pixels{0};           // the last job whose drawing has reached memory
 
@@ -75,7 +77,7 @@ struct Surface final : Object {
 
     std::list<Cache *> listed() { for (Cache *c : caches) c->retain(); return caches; }
     void synchronize(bool writes) {            // lock held, as on return
-        while (settling) { lock.unlock(); std::this_thread::yield(); lock.lock(); }
+        while (settling) { ++sleepers; lock.unlock(); std::this_thread::yield(); lock.lock(); --sleepers; }    // no limit of its own
         Cache *const c = current;
         if (c && c->id != 0) {
             c->retain();
@@ -109,7 +111,7 @@ struct Surface final : Object {
             lock.unlock();
             for (Cache *c : all) { c->call(7, state); c->call(3); }
             lock.lock();
-        } else if (caches.empty()) {
+        } else if (memoryValid = false; caches.empty()) {            // what was in memory is gone
             if (Cache *c = current) { c->retain(); c->release(); }   // the panic: release() takes the lock
         } else {
             Cache *const c = current;
@@ -167,6 +169,7 @@ struct Gpu {
 
 // ---- the driver ----
 int gAccelerator;
+thread_local bool compositor = false;       // this thread is WindowServer's
 struct Os;
 Os *gOs;
 Table gTable;
@@ -180,13 +183,15 @@ struct Os {
     bool threaded = false;
     std::atomic<uint32_t> waits{0}, setCurrents{0};
     std::atomic<uint64_t> clock{0};
-    uint32_t limit = 1000;
+    uint32_t limit = 1000;                                  // 0: the driver's own
+    std::function<void()> onWait;
     uint64_t signalled = 0;
     explicit Os(Gpu &g) : gpu(g) {}
 
     bool done(uint32_t f) { return gpu.done(f); }
     int wait(uint32_t f, uint32_t ms) {
         ++waits;
+        if (onWait) std::exchange(onWait, nullptr)();
         for (uint32_t t = 0; t < ms || threaded; ++t) {     // a step is a millisecond
             if (gpu.done(f)) return 0;
             if (threaded) std::this_thread::yield(); else (void)gpu.step();
@@ -194,7 +199,7 @@ struct Os {
         }
         return gpu.done(f) ? 0 : -1;
     }
-    uint32_t limitMs() { return limit; }
+    uint32_t limitMs() { return limit ? limit : waitLimitMs(compositor); }
     uint64_t now() { return clock; }
     void *cacheFor(void *surface) {
         Surface *const s = static_cast<Surface *>(surface);
@@ -213,7 +218,14 @@ struct Os {
         ++setCurrents;
         CHECK(tableOwner != std::this_thread::get_id());    // never the surface's lock inside the table's
         c->surface->lock.lock();
-        if (c->surface->current == nullptr || c->surface->current == c) { c->surface->current = c; ++c->surface->seed; c->surface->memoryValid = true; }
+        if (c->surface->current == nullptr || c->surface->current == c) { c->surface->current = c; ++c->surface->seed; c->surface->memoryValid = false; }
+        c->surface->lock.unlock();
+    }
+    void markValid(void *cache) {                           // processorDataUpdated(false): the seed stays
+        Cache *const c = static_cast<Cache *>(cache);
+        CHECK(tableOwner != std::this_thread::get_id());
+        c->surface->lock.lock();
+        c->surface->memoryValid = true;
         c->surface->lock.unlock();
     }
     void signal(void *, uint64_t value) { signalled = value; }
@@ -324,6 +336,45 @@ void aHangDoesNotHoldTheProgram() {
     detach(r.os, gTable, slot);
 }
 
+// A program waits for its long job; the compositor comes to the same surface and sleeps in IOSurface until that wait is over, whatever
+// its own limit is. A frame or two late is a hiccup, a second is a desktop that stands still.
+void theCompositorBehindAWaitingProgram() {
+    for (const bool writes : {false, true}) {
+        Rig r;
+        Surface s;
+        const int slot = r.import(s);
+        r.os.limit = 0;
+        r.gpu.hung = true;
+        (void)r.draw(s, slot, kAccessReadWrite);
+        uint64_t came = 0, went = 0;
+        std::thread server;
+        r.os.onWait = [&] {
+            came = r.os.clock;
+            server = std::thread([&] { compositor = true; CHECK(s.cpuLock(writes)); went = r.os.clock; });
+            while (s.sleepers == 0) std::this_thread::yield();
+        };
+        CHECK(s.cpuLock(false));                            // the program's
+        server.join();
+        CHECK(went - came >= 200 && went - came <= 300);    // the program's 250, and its own 50 if it writes
+        CHECK(r.os.waits == (writes ? 2u : 1u) && gStats.late == r.os.waits);
+        r.gpu.hung = false;
+        while (r.gpu.step()) {}
+        detach(r.os, gTable, slot);
+    }
+    Rig r;                                                  // first at the surface, it has its own limit
+    Surface s;
+    const int slot = r.import(s);
+    r.os.limit = 0;
+    r.gpu.hung = true;
+    (void)r.draw(s, slot, kAccessReadWrite);
+    compositor = true;
+    CHECK(s.cpuLock(true) && r.os.clock == 50);
+    compositor = false;
+    r.gpu.hung = false;
+    while (r.gpu.step()) {}
+    detach(r.os, gTable, slot);
+}
+
 void emptiedAndAskedForAgain() {
     Rig r;
     Surface s;
@@ -336,11 +387,47 @@ void emptiedAndAskedForAgain() {
     while (r.gpu.step()) {}
     CHECK(s.setPurgeable(Surface::Volatile) == Surface::NonVolatile);
     CHECK(s.setPurgeable(Surface::NonVolatile) == Surface::Volatile);      // the picture is in memory: not lost
+    // Made volatile, and the kernel took the pages: IOSurface empties it. Our cache stays the current one all the time.
+    for (int round = 0; round < 3; ++round) {
+        const unsigned before = r.os.setCurrents;
+        CHECK(s.current != nullptr && s.setPurgeable(Surface::Empty) == Surface::NonVolatile);
+        CHECK(s.setPurgeable(Surface::NonVolatile) == Surface::Empty && !s.memoryValid);
+        (void)r.draw(s, slot, kAccessReadWrite);
+        while (r.gpu.step()) {}
+        CHECK(s.memoryValid && r.os.setCurrents == before);
+        CHECK(s.setPurgeable(Surface::Volatile) == Surface::NonVolatile);
+        CHECK(s.setPurgeable(Surface::NonVolatile) == Surface::Volatile);
+    }
     detach(r.os, gTable, slot);
     CHECK(s.refs == 1);
 }
 
-void framesDoNotTouchTheSurfacesLock() {
+// A client's name for an import counts only if the import is that surface's memory. Physical pages, as the driver compares them.
+void theImportIsTheSurfaces() {
+    using Pages = std::vector<uint64_t>;
+    const auto at = [](const Pages &p, uint64_t head = 0) {
+        return [&p, head](uint64_t offset) -> uint64_t { offset += head; return offset / 4096 < p.size() ? p[offset / 4096] + offset % 4096 : 0; };
+    };
+    const Pages surface{0x9000, 0x4000, 0x7000, 0x1000}, other{0x20000, 0x21000, 0x22000, 0x23000};
+    const Span whole = spanOf(4 * 4096, at(surface));
+    CHECK(whole.first == 0x9000 && whole.last == 0x1000 && whole.bytes == 4 * 4096);
+    CHECK(isItsMemory(whole, 4 * 4096, at(surface)));
+    CHECK(isItsMemory(whole, 3 * 4096 + 1, at(surface)));                               // the client rounds up to whole pages
+    CHECK(!isItsMemory(whole, 3 * 4096, at(surface)));                                  // longer than the surface
+    CHECK(isItsMemory(spanOf(2 * 4096, at(surface)), 4 * 4096, at(surface)));           // a part, from its beginning
+    CHECK(isItsMemory(spanOf(4096, at(surface)), 100, at(surface)));
+    CHECK(!isItsMemory(whole, 4 * 4096, at(other)));                                    // the number of another surface
+    CHECK(!isItsMemory(spanOf(4096, at(surface, 4096)), 4 * 4096, at(surface)));        // not from its beginning
+    CHECK(!isItsMemory(Span{0x9000, 0x8000, 4 * 4096}, 4 * 4096, at(surface)));         // begins alike, goes on elsewhere
+    CHECK(isItsMemory(whole, 4 * 4096 - 0x100, at(surface, 0x100)));                    // the surface begins inside its first page
+    CHECK(isItsMemory(whole, 3 * 4096, at(surface, 0x100)));
+    CHECK(!isItsMemory(whole, 3 * 4096 - 0x100, at(surface, 0x100)));
+    for (const uint64_t bytes : {0ull, 1ull, 4095ull, 4097ull}) CHECK(spanOf(bytes, at(surface)).bytes == 0);
+    CHECK(!isItsMemory(Span{}, 4 * 4096, at(surface)) && !isItsMemory(whole, 0, at(surface)));
+    CHECK(!isItsMemory(spanOf(4096, at(Pages{})), 4096, at(Pages{})));                  // no page is not the same page
+}
+
+void framesLeaveTheSeedAlone() {
     Rig r;
     Surface s;
     const int slot = r.import(s);
@@ -471,8 +558,10 @@ int main() {
     onlyTheLastWriterCounts();
     doneMeansAtOnce();
     aHangDoesNotHoldTheProgram();
+    theCompositorBehindAWaitingProgram();
     emptiedAndAskedForAgain();
-    framesDoNotTouchTheSurfacesLock();
+    framesLeaveTheSeedAlone();
+    theImportIsTheSurfaces();
     twoProgramsOneSurface();
     anEventIsSignalledAfterTheWrite();
     fencesWrapAndComeOutOfOrder();
