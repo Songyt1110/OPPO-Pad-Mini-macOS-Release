@@ -41,6 +41,8 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 int  opd2515_buttons_is_screen_off(void);
 uint8_t opd2515_thermal_get_pressure(void);
+int armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context);   // UniXNU drivers/ArmCpu
+int armcpu_spi_mask(uint32_t intid, bool masked);
 }
 
 namespace {
@@ -262,6 +264,116 @@ struct BbI2cBus {
     }
 };
 
+// ---- The pump's interrupt line ----
+// GPIO 61, falling edge, like the stock driver (IRQF_TRIGGER_FALLING). It arrives through the interrupt all pins share: device tree
+// "qcom,alor-tlmm", interrupts = <0 0xd0 4>. Bits of the pin's interrupt register (+8) from Linux pinctrl-alor.c: 0 on, 1 polarity,
+// 2-3 edge, 4 raw status, 8-10 which processor (3 = this one); +0xc bit 0 = fired, cleared by writing 0.
+// The pin needs its pull-up ("charging_inter_active" in the device tree): the pump only pulls it down. The firmware leaves a pull-down
+// there, with which the line reads low for ever.
+// While the interrupt does not work the pump's registers are read every 150 us, which costs up to half a core.
+constexpr uint32_t kPinsIntId = 32u + 0xd0u;
+constexpr uint32_t kPinIntrCfg = 0x08u, kPinIntrStatus = 0x0cu;
+constexpr uint32_t kPinPullUp = 3u, kPinCtlMask = 0x3ffu;   // +0: pull, function (0 = plain pin), drive strength, output
+constexpr uint32_t kPumpStrangersMax = 64u, kPumpMissedMax = 3u;
+
+struct PumpIrq {
+    Window pin;                          // mapped once and kept, the handler may run at any time
+    volatile uint32_t listening = 0u;    // a session waits
+    volatile uint32_t seq = 0u;
+    volatile uint64_t at = 0ULL;
+    volatile uint32_t strangers = 0u;    // in a row, not from our pin
+    volatile uint32_t stormed = 0u;
+    // The session's thread only:
+    uint32_t seen = 0u;
+    bool look = true;                    // read the pump even if nothing has fired
+    uint32_t missed = 0u;                // frames in a row that came without an interrupt
+    uint32_t cfgWas = 0u;
+    int32_t rc = 1;
+};
+PumpIrq gPumpIrq;
+
+void pumpIrqHandler(void *) {
+    if (__atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) != 0u && (mmioRd32(gPumpIrq.pin.va, kPinIntrStatus) & 1u) != 0u) {
+        mmioWr32(gPumpIrq.pin.va, kPinIntrStatus, 0u);
+        gPumpIrq.strangers = 0u;
+        __atomic_store_n(&gPumpIrq.at, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gPumpIrq.seq, 1u, __ATOMIC_ACQ_REL);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gPumpIrq.seq)));
+        return;
+    }
+    // Another pin whose interrupt nobody answers would keep the shared line up for ever.
+    gPumpIrq.strangers = gPumpIrq.strangers + 1u;
+    if (gPumpIrq.strangers >= kPumpStrangersMax) {
+        (void)armcpu_spi_mask(kPinsIntId, true);
+        __atomic_store_n(&gPumpIrq.stormed, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void pumpIrqStop() {
+    if (__atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u) return;
+    mmioWr32(gPumpIrq.pin.va, kPinIntrCfg, gPumpIrq.cfgWas);
+    (void)armcpu_spi_mask(kPinsIntId, true);
+    __atomic_store_n(&gPumpIrq.listening, 0u, __ATOMIC_RELEASE);
+}
+
+bool pumpLineOpen() {
+    if (!gPumpIrq.pin.open(kTlmmPhys + static_cast<uint64_t>(kGpioMasterIrq) * kTlmmStride, 0x1000ULL)) return false;
+    mmioWr32(gPumpIrq.pin.va, 0x00u, (mmioRd32(gPumpIrq.pin.va, 0x00u) & ~kPinCtlMask) | kPinPullUp);
+    return true;
+}
+
+bool pumpLineLow() { return (mmioRd32(gPumpIrq.pin.va, 0x04u) & 1u) == 0u; }
+
+void pumpIrqStart() {
+    gPumpIrq.look = true;
+    if (gPumpIrq.stormed != 0u) return;
+    gPumpIrq.cfgWas = mmioRd32(gPumpIrq.pin.va, kPinIntrCfg);
+    const uint32_t cfg = (gPumpIrq.cfgWas & ~((7u << 8) | (3u << 2) | 1u)) | (3u << 8) | (1u << 4) | (2u << 2) | (1u << 1);
+    mmioWr32(gPumpIrq.pin.va, kPinIntrCfg, cfg);
+    mmioWr32(gPumpIrq.pin.va, kPinIntrStatus, 0u);   // turning the raw status on may count as an edge
+    gPumpIrq.missed = 0u;
+    gPumpIrq.strangers = 0u;
+    gPumpIrq.seen = __atomic_load_n(&gPumpIrq.seq, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gPumpIrq.listening, 1u, __ATOMIC_RELEASE);
+    if (gPumpIrq.rc != 0) gPumpIrq.rc = armcpu_spi_share(kPinsIntId, pumpIrqHandler, nullptr);
+    if (gPumpIrq.rc == 0) gPumpIrq.rc = armcpu_spi_mask(kPinsIntId, false);
+    if (gPumpIrq.rc != 0) {
+        pumpIrqStop();
+        return;
+    }
+    mmioWr32(gPumpIrq.pin.va, kPinIntrCfg, cfg | 1u);
+}
+
+// Is there something to read? *fired: the pump has said so.
+bool pumpDue(bool *fired) {
+    const uint32_t seq = __atomic_load_n(&gPumpIrq.seq, __ATOMIC_ACQUIRE);
+    *fired = seq != gPumpIrq.seen || pumpLineLow();
+    gPumpIrq.seen = seq;
+    return *fired || gPumpIrq.look || __atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u;
+}
+
+void pumpNoteFrame(bool fired) {
+    if (fired || __atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u) gPumpIrq.missed = 0u;
+    else if (++gPumpIrq.missed >= kPumpMissedMax) pumpIrqStop();   // frames come and no interrupt does
+}
+
+// Until the pump pulls its line low. After ms without that its registers are read all the same.
+__attribute__((noinline))
+void pumpWait(uint32_t ms) {
+    gPumpIrq.look = true;
+    if (__atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u || gPumpIrq.stormed != 0u) {
+        IODelay(150u);
+        return;
+    }
+    (void)assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gPumpIrq.seq)), THREAD_UNINT, ms, NSEC_PER_MSEC);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gPumpIrq.seq, __ATOMIC_ACQUIRE) != gPumpIrq.seen || pumpLineLow()) {
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    gPumpIrq.look = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
+}
+
 constexpr uint32_t kTraceCap = 8192u;
 
 struct FastChgState {
@@ -296,7 +408,7 @@ struct FastChgState {
     volatile uint32_t svoocSeen = 0u;      // an adapter has answered
     volatile uint32_t usbBad = 0u;         // it says the cable is bad: ordinary charging until VBUS goes away
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
-    volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u;
+    volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u, maxAnswerUs = 0u;
     volatile int32_t contact = -1;
     volatile uint64_t settleUntilMs = 0ULL;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
@@ -827,24 +939,25 @@ void runSvoocSession(uint8_t initLevel) {
     }
 
     BbI2cBus mb;
-    Window wIrq;
     if (!mb.begin(kGpioMasterSda, kGpioMasterScl, 1250u) || // ~400 kHz for <0.2ms TX
-        !wIrq.open(kTlmmPhys + static_cast<uint64_t>(kGpioMasterIrq) * kTlmmStride, 0x1000ULL)) {
-        wIrq.close(); mb.end();
+        !pumpLineOpen()) {
+        mb.end();
         safeTeardownSession("master-bus-open-fail");
         return;
     }
     if (!sc8547StartVoocphy(mb)) {
-        wIrq.close(); mb.end();
+        mb.end();
         safeTeardownSession("voocphy-init-fail");
         return;
     }
-    traceAppendLine("voocphy armed (0x2b=0x81), waiting 0xa8...");
+    pumpIrqStart();
+    traceAppendLine("voocphy armed (0x2b=0x81, irq=%u rc=%d storm=%u), waiting 0xa8...", gPumpIrq.listening, gPumpIrq.rc, gPumpIrq.stormed);
 
     uint64_t lastRxMs = nowMs();
     uint64_t lastSlowMs = lastRxMs;
     uint32_t txFailCnt = 0u, garbledCnt = 0u;
     uint32_t gapStartMs = 0u, gapRunMs = 0u;   // longest silence before and after the pumps started
+    uint32_t answerUs = 0u;                    // longest from the interrupt to the answer
     uint8_t oddCurrCnt = 0u;
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
@@ -865,10 +978,10 @@ void runSvoocSession(uint8_t initLevel) {
         }
         svoocFsmSetTargetCurr(gFc.fsm, effTarget);
 
-        // Poll GPIO61 active-low IRQ or VOOC_FLAG
         bool justAnsweredRx = false;
-        const bool irqLow = ((mmioRd32(wIrq.va, 0x04u) & 1u) == 0u);
-        if (irqLow) {
+        bool fired = false;
+        const bool due = pumpDue(&fired);
+        if (due) {
             uint8_t pair[2] = { 0u, 0u };
             if (mb.readBlock(kI2cAddrSc8547, kScRegVoocRxData, pair, 2u) == 0) {
                 const uint8_t rx = pair[0];
@@ -881,6 +994,7 @@ void runSvoocSession(uint8_t initLevel) {
                     if (what == kTxFailRestart) { exitReason = "answer lost in the handshake"; break; }
                 }
                 if ((flag & kVoocFlagRxDone) && flag != 0x0fu) {
+                    pumpNoteFrame(fired);
                     const uint64_t rxMs = nowMs();
                     if (gFc.fsm.firstFrameOk) {
                         const uint32_t gap = static_cast<uint32_t>(rxMs - lastRxMs);
@@ -906,6 +1020,13 @@ void runSvoocSession(uint8_t initLevel) {
                     int txRc = 0;
                     if (step.sendTx) {
                         txRc = mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocTxHi, step.reg2c, step.reg2d);
+                        if (gPumpIrq.listening != 0u) {
+                            uint64_t ns = 0ULL;
+                            absolutetime_to_nanoseconds(mach_absolute_time() - __atomic_load_n(&gPumpIrq.at, __ATOMIC_ACQUIRE), &ns);
+                            const uint32_t us = static_cast<uint32_t>(ns / 1000ULL);
+                            if (us < 40000u && us > answerUs) answerUs = us;
+                            if (us < 40000u && us > gFc.maxAnswerUs) gFc.maxAnswerUs = us;
+                        }
                         if (step.writePredataSame) {
                             (void)mb.writeReg16Pair(kI2cAddrSc8547, kScRegVoocPreHi, step.reg2c, step.reg2d);
                         }
@@ -992,9 +1113,9 @@ void runSvoocSession(uint8_t initLevel) {
         const uint64_t tNow = nowMs();
         const uint64_t idleMs = tNow - lastRxMs;
         if (!gFc.fsm.firstFrameOk && idleMs > 2500ULL) { exitReason = "no-handshake"; break; }
-        // Before the pumps run silence does no harm. A frame that waits because this thread was held up is not silence.
+        // Before the pumps run silence does no harm. Only right after a look: this thread may have been held up.
         if (gFc.fsm.firstFrameOk && idleMs > (gFc.masterCpOn ? static_cast<uint64_t>(kSvoocSilenceMs) : 1000ULL) &&
-            (mmioRd32(wIrq.va, 0x04u) & 1u) != 0u) { exitReason = "silence"; break; }
+            due) { exitReason = "silence"; break; }
 
         // Phase-lock slow-path I2C (slave CP reads/toggles) right after answering an RX frame
         // so it lands in the ~40 ms quiet window between heartbeats instead of colliding with
@@ -1109,14 +1230,14 @@ void runSvoocSession(uint8_t initLevel) {
             }
         }
 
-        // Steady-state heartbeat period is 44..48 ms; sleep the first 32 ms of the quiet window
-        // so the CPU core can enter C4 instead of hitting a 6.67 kHz timer storm, leaving >=12 ms
-        // of tight 150 us polling before the next <1.536 ms TX window.
+        // A frame comes every 44..48 ms and its answer is due within 1.5 ms.
         const uint64_t afterMs = nowMs();
         const uint64_t sinceRx = (afterMs >= lastRxMs) ? (afterMs - lastRxMs) : 0ULL;
-        if (gFc.masterCpOn && gFc.fsm.rxFrames > 20u &&
+        if (gPumpIrq.listening != 0u && !(due && !justAnsweredRx && pumpLineLow())) {
+            pumpWait(50u);
+        } else if (justAnsweredRx && gFc.masterCpOn && gFc.fsm.rxFrames > 20u &&
             gFc.fsm.currChangeReq == 0u && gFc.fsm.adjustState == 0u &&
-            (!irqLow || justAnsweredRx) && sinceRx < 28ULL) {
+            sinceRx < 28ULL) {
             IOSleep(static_cast<uint32_t>(28ULL - sinceRx));
         } else {
             IODelay(150u);
@@ -1147,11 +1268,12 @@ void runSvoocSession(uint8_t initLevel) {
             traceAppendLine("no-handshake limit (%u) reached; pausing until unplug", gFc.noHsStreak);
         }
     }
-    wIrq.close();
+    const uint32_t byIrq = gPumpIrq.listening;
+    pumpIrqStop();
     mb.end();
-    traceAppendLine("session end: %s after %u s of charging, frames=%u lost=%u garbled=%u silence=%u/%u ms",
+    traceAppendLine("session end: %s after %u s of charging, frames=%u lost=%u garbled=%u silence=%u/%u ms irq=%u answer<=%uus",
                     exitReason, chargingSinceMs ? static_cast<uint32_t>((nowMs() - chargingSinceMs) / 1000ULL) : 0u,
-                    gFc.fsm.rxFrames, txFailCnt, garbledCnt, gapStartMs, gapRunMs);
+                    gFc.fsm.rxFrames, txFailCnt, garbledCnt, gapStartMs, gapRunMs, byIrq, answerUs);
     __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
     safeTeardownSession(exitReason);
 }
@@ -1836,8 +1958,9 @@ void buildDiagBuf() {
                gFc.masterCpOn ? 1u : 0u, gFc.masterAdc.vbusMv, gFc.masterAdc.ibusMa,
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
-    diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u full=%u | lost=%u garbled=%u silence=%ums | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
+    diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u full=%u | lost=%u garbled=%u silence=%ums irq=%u/%d answer<=%uus | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
                __atomic_load_n(&gFc.contact, __ATOMIC_ACQUIRE), gFc.returns, gFc.usbBad, gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
+               gPumpIrq.listening, gPumpIrq.rc, gFc.maxAnswerUs,
                gFc.curve.band, gFc.curve.row,
                gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt);
 
@@ -2164,6 +2287,7 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
         __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.garbled, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.maxGapMs, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.maxAnswerUs, 0u, __ATOMIC_RELEASE);
     }
     return (gFc.keep.kept ? kOpdFastChgHold : 0u) |
            (online && now < __atomic_load_n(&gFc.settleUntilMs, __ATOMIC_ACQUIRE) ? kOpdFastChgSettle : 0u);
