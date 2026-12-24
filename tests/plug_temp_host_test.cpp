@@ -36,6 +36,13 @@ void testReading() {
     assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x4bu && cfg.regs[6] == 2u);
     opd2515_power::buildAdc5Gen3ImmediateCfg(opd2515_power::kAdc5ChPlugR, cur, cfg);
     assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x49u);
+    // The two pins: PMIC 7, 0x8800 + 0x100 for every pin after the first; without a pull and high impedance (live.dts:15347-15361). The
+    // numbers of the pulls: Linux 6.12, pinctrl-spmi-gpio.c:79-80 and :110.
+    using namespace opd2515_power;
+    assert(kSpmiPpidPlugPinL == (7u << 8 | (0x88u + 5u)) && kSpmiPpidPlugPinR == (7u << 8 | (0x88u + 17u)));
+    for (unsigned pull = 0u; pull < 8u; ++pull) {
+        assert(plugPinAsStock(static_cast<uint8_t>(pull), 0x00u) == (pull == 5u) && !plugPinAsStock(static_cast<uint8_t>(pull), 0x80u));
+    }
     // Nothing there reads -40 C, a short circuit 127 C.
     assert(!plausible(deciAt(1870)) && !plausible(deciAt(5)) && plausible(250) && plausible(999) && !plausible(1000));
 }

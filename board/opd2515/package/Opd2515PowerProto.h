@@ -1489,6 +1489,14 @@ constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (u
 // the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
 constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
 constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA GPIO 18
+// These two pins. The stock system has both without a pull and with a high impedance (live.dts:15347-15361): a pull would bend the voltage
+// that is measured. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
+constexpr uint16_t kSpmiPpidPlugPinL  = 0x78du; // PMIC 7, 0x8800 + 0x100 for every pin after the first
+constexpr uint16_t kSpmiPpidPlugPinR  = 0x799u;
+constexpr uint8_t  kPinRegMode = 0x40u, kPinRegVin = 0x41u, kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.5, 31.5 or 1.5+30 uA, 4 down
+constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance
+inline bool plugPinAsStock(uint8_t pull, uint8_t en) { return (pull & kPinPullMask) == kPinPullNone && (en & kPinEnable) == 0u; }
 
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
