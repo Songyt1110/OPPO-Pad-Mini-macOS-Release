@@ -47,6 +47,65 @@ void testReading() {
     assert(!plausible(deciAt(1870)) && !plausible(deciAt(5)) && plausible(250) && plausible(999) && !plausible(1000));
 }
 
+// A PMIC pin: what is written arrives, or not.
+struct Pin {
+    uint8_t reg[256] = {};
+    bool deaf = false, unreadable = false;
+    unsigned writes = 0u;
+    opd2515_power::PlugPin p = {};
+    bool settle(bool ours) {
+        return opd2515_power::plugPinSettle(p, ours,
+            [&](uint8_t r, uint8_t *v) { *v = reg[r]; return unreadable ? -3 : 0; },
+            [&](uint8_t r, uint8_t v) {
+                assert(r == 0x42u || r == 0x46u);
+                assert(r != 0x46u || deaf || (reg[0x42] & 7u) == 5u);      // the pull first
+                writes++;
+                if (!deaf) reg[r] = v;
+                return 0;
+            });
+    }
+};
+
+void testPins() {
+    // Why: the pull-up of the converter is 100 kOhm at 1.875 V. 30 uA more from the pin make a contact of 69 C read cooler than 40, and
+    // 10 uA away one of 40 C hotter than 57.
+    const auto reads = [](double c, double ua) {
+        const double r = opd2515_power::kAdcMap7_100k_Ohms[static_cast<int>(c) + 40], v = 1.875 * r / (r + 1e5) + ua * 1e-6 * r * 1e5 / (r + 1e5);
+        return deciAt(static_cast<uint32_t>(v * 1000.0));
+    };
+    assert(abs(reads(69, 0) - 690) < 10 && reads(69, 30) < 400 && reads(40, -10) > 570);
+    // As the stock system has it: nothing is written, and the first look counts.
+    Pin a;
+    a.reg[0x42] = 5u;
+    assert(a.settle(true) && a.settle(false) && a.writes == 0u);
+    // Every other state is set once and read back at the next look; what was found stays known, other bits stay.
+    for (unsigned pull = 0u; pull < 8u; ++pull) for (unsigned en = 0u; en < 2u; ++en) {
+        if (pull == 5u && en == 0u) continue;
+        Pin b;
+        b.reg[0x42] = static_cast<uint8_t>(0x40u | pull);
+        b.reg[0x46] = static_cast<uint8_t>(0x01u | en << 7);
+        b.reg[0x40] = 0x12u;
+        assert(!b.settle(true) && b.settle(true) && b.settle(true) && b.writes == 2u);
+        assert(b.reg[0x42] == 0x45u && b.reg[0x46] == 0x01u && b.reg[0x40] == 0x12u);
+        assert(b.p.foundPull == (0x40u | pull) && b.p.foundEn == (0x01u | en << 7) && b.p.tries == 1u);
+        // Not ours: nothing is written, and the thermistor is not believed.
+        Pin f;
+        f.reg[0x42] = static_cast<uint8_t>(pull);
+        f.reg[0x46] = static_cast<uint8_t>(en << 7);
+        for (int i = 0; i < 10; ++i) assert(!f.settle(false));
+        assert(f.writes == 0u);
+    }
+    // It does not stay: three tries, then the thermistor counts as not read. It cannot be read: the same, without a write.
+    Pin d;
+    d.deaf = true;
+    for (int i = 0; i < 100; ++i) assert(!d.settle(true));
+    assert(d.writes == 6u);
+    Pin u;
+    u.reg[0x42] = 5u;
+    u.unreadable = true;
+    assert(!u.settle(true) && u.writes == 0u && !u.p.seen);
+}
+
 struct Rig {
     Plug p = {};
     Look l = {};
@@ -282,6 +341,7 @@ void testAdapterAndInput() {
 
 int main() {
     testReading();
+    testPins();
     testHot();
     testRise();
     testCurrentDrops();

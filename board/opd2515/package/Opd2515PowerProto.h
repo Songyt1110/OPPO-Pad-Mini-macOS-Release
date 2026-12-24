@@ -1498,6 +1498,34 @@ constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.
 constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance
 inline bool plugPinAsStock(uint8_t pull, uint8_t en) { return (pull & kPinPullMask) == kPinPullNone && (en & kPinEnable) == 0u; }
 
+struct PlugPin {
+    bool    seen;                 // read at least once
+    uint8_t foundPull, foundEn;   // as whoever started the tablet has left them
+    uint8_t pull, en;             // now
+    uint8_t tries;                // writes
+};
+constexpr uint8_t kPlugPinTries = 3u;
+
+// Before every measurement. True: the pin is as the stock system has it, the voltage is the thermistor's. If it is not, it is set like that,
+// in the stock driver's order (pmic_gpio_config_set: the pull first, the enable bit last), and the next look measures: the voltage needs a
+// moment. Not ours to set, or it does not stay: nobody knows what would be measured.
+template <typename Read, typename Write>
+inline bool plugPinSettle(PlugPin &p, bool ours, Read rd, Write wr) {
+    if (rd(kPinRegPull, &p.pull) != 0 || rd(kPinRegEn, &p.en) != 0) return false;
+    if (!p.seen) {
+        p.seen = true;
+        p.foundPull = p.pull;
+        p.foundEn = p.en;
+    }
+    if (plugPinAsStock(p.pull, p.en)) return true;
+    if (!ours || p.tries >= kPlugPinTries) return false;
+    p.tries++;
+    if (wr(kPinRegPull, static_cast<uint8_t>((p.pull & ~kPinPullMask) | kPinPullNone)) == 0) {
+        (void)wr(kPinRegEn, static_cast<uint8_t>(p.en & ~kPinEnable));
+    }
+    return false;
+}
+
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).
 inline bool isAllowedAdc5Sdam0WriteOff(uint8_t off) {
