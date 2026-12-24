@@ -36,7 +36,8 @@ struct Driver {
     std::set<uint32_t> dead;                            // address spaces that are gone
     uint32_t compositor = 1, retired, issued, rptr = 0, restarted = 0, restarts = 0, allLost = 0;
     uint64_t now = 1000, left = 0;
-    bool broken = false, keep = true, early = false;
+    bool broken = false, keep = true;
+    uint32_t look = kLookNever, looks = 0;
     int shades = -2;                                    // -2: as it is
     Watch watch = {};
     Plan last = {};
@@ -106,7 +107,7 @@ struct Driver {
         for (uint32_t t = 0; t < ms; t += 16) {
             now += 16;
             gpu(16);
-            if (stuck(watch, issued, retired, rptr, now, 6000u, early, [&] { return shading(); })) { restart(); watch = {}; }
+            if (stuck(watch, issued, retired, rptr, now, 6000u, look, [&] { ++looks; return shading(); })) { restart(); watch = {}; }
         }
     }
     unsigned times(uint32_t space, uint64_t ib) const {
@@ -214,24 +215,28 @@ void whatCannotBeRepeated() {
 }
 
 void aLongComputationIsNoHang() {
-    for (const bool early : {false, true}) {
+    for (const uint32_t look : {0u, 1u, 2u}) {              // `gpu hang early`: no look, look and act, look and count
+        const bool early = look == 1u;
         Driver d;
-        d.early = early;
+        d.look = look;
         d.costMs[0x70] = 5000;
         CHECK(d.submit(7, {0x70}) && d.submit(1, {0x10}));
         d.run(5200);
-        CHECK(d.restarts == 0 && d.times(7, 0x70) == 1 && d.times(1, 0x10) == 1 && d.watch.sawBusy >= 7 && d.watch.sawIdle == 0);
+        CHECK(d.restarts == 0 && d.times(7, 0x70) == 1 && d.times(1, 0x10) == 1 && d.watch.sawIdle == 0);
+        // A look takes the lock of the ring and may wait for the GMU with it, in front of every program: only when asked for.
+        CHECK(look == 0 ? d.looks == 0 && d.watch.sawBusy == 0 : d.looks >= 7 && d.watch.sawBusy == d.looks);
 
         Driver w;                       // waits for a number that never comes: seen early only when asked to
-        w.early = early;
+        w.look = look;
         CHECK(w.submit(7, {kWaits}) && w.submit(1, {0x10}));
         w.run(1700);
         CHECK(w.restarts == (early ? 1u : 0u) && w.times(1, 0x10) == (early ? 1u : 0u));
         w.run(4600);
-        CHECK(w.restarts == 1 && w.times(1, 0x10) == 1);
+        CHECK(w.restarts == 1 && w.times(1, 0x10) == 1 && (w.looks == 0) == (look == 0));
+        if (look == 2) CHECK(w.looks >= 9);
 
         Driver u;                       // cannot be read: as before
-        u.early = early;
+        u.look = look;
         u.shades = -1;
         CHECK(u.submit(7, {kWaits}));
         u.run(5900);
@@ -240,7 +245,7 @@ void aLongComputationIsNoHang() {
         CHECK(u.restarts == 1);
     }
     Watch off = {};
-    for (uint64_t t = 1; t < 100000; t += 16) CHECK(!stuck(off, 2, 1, 0, t, 0u, true, [] { return 0; }));
+    for (uint64_t t = 1; t < 100000; t += 16) CHECK(!stuck(off, 2, 1, 0, t, 0u, kLookAct, [] { return 0; }));
 }
 
 void anyOrderAnyFence() {   // random programs, hangs and lengths, over the wrap of the fence; what is lost belongs to who hung
