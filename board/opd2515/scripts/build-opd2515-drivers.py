@@ -3121,27 +3121,24 @@ for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
 for old, new in (
-    ('directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);',
-     'directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited, uint64_t base);'),
-    ('                                         uint64_t *waited)\n{\n', '                                         uint64_t *waited, uint64_t base)\n{\n'),
     # Without a copy: the storage controller gets the pages of the request themselves (opd2515_store_pages). directDiskIO still decides page by
     # page where the data is; its stage is an address nobody touches (kNoStage), and copying from or to it does nothing.
     ('    IOMemoryDescriptor *buffer;\n'
      '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }\n'
      '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }\n'
      '  } bops = {buffer};',
-     '    IOMemoryDescriptor *buffer;\n    uint64_t base;   // where in the buffer this piece of the request begins\n    bool zero;\n'
+     '    IOMemoryDescriptor *buffer;\n    bool zero;\n'
      '    static bool nowhere(const void *p) { return reinterpret_cast<uintptr_t>(p) < 2u * kNoStage; }\n'
-     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->readBytes(base + at, p, n); }\n'
-     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->writeBytes(base + at, p, n); }\n'
-     '  } bops = {buffer, base, false};'),
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->readBytes(at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->writeBytes(at, p, n); }\n'
+     '  } bops = {buffer, false};'),
     ('  uint8_t *buf = takeStage();\n',
      '  uint64_t few[16], *pages = few;\n'
      '  bops.zero = opd2515_disk_zero_copy != 0 && ((offset | bytes) & 4095) == 0 && bytes <= kMaxTransferBytes;\n'
      '  uint8_t *buf = bops.zero && bytes <= sizeof few / sizeof few[0] * 4096 ? nullptr : takeStage();\n'
      '  if (bops.zero) {\n'
      '    if (buf) pages = reinterpret_cast<uint64_t *>(buf);\n'
-     '    bops.zero = opd2515_disk_pages(buffer, base, bytes, pages);\n'
+     '    bops.zero = opd2515_disk_pages(buffer, bytes, pages);\n'
      '    if (!bops.zero && !buf) buf = takeStage();\n'
      '    __atomic_fetch_add(&opd2515_disk_zero_count[bops.zero ? 0 : 1], 1, __ATOMIC_RELAXED);\n'
      '  }\n'),
@@ -3169,13 +3166,11 @@ job_to = '    completion->action(completion->target, completion->parameter, resu
 require(ram_block_patched.count(job_from) == 1 and ram_block_patched.count(job_to) == 1, 'NativeRamBlock direct request anchors changed')
 job_at, job_end = ram_block_patched.index(job_from), ram_block_patched.index(job_to) + len(job_to)
 job_body = ram_block_patched[job_at:job_end]
-for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('&done, &waited)', '&done, &waited, job.at)'),
-                 ('const IOReturn result', 'IOReturn result'), ('completion->', 'job.done.'),
-                 ('    IOLockLock(gate);\n', '    if (!workers.last(job, &result, &done)) return;\n    IOLockLock(gate);\n')):
+for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('completion->', 'job.done.')):
     require(old in job_body, f'NativeRamBlock direct request: {old} missing')
     job_body = job_body.replace(old, new)
 ram_block_patched = (ram_block_patched[:job_at] +
-                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion, 0, nullptr};\n'
+                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
                      '    if (!workers.give(job)) runJob(job);\n' + ram_block_patched[job_end:])
 method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
 require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
