@@ -696,6 +696,25 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             req_body,
         )
 
+    def test_slide_pages_are_read_in_one_request(self) -> None:
+        """A fault's lo_offset..hi_offset is what vm_object_cluster_size() may read around it, and a cluster_size above one page says that all of it
+        is wanted. With the bounds of a single page every missing 4 KiB part of a 16 KiB slide or fixup page is a disk read of its own."""
+        self.assertIn("0075-opd2515-slide-pages-in-one-read.patch", _parse_series(XNU_DIR / "series"))
+        patch = (XNU_DIR / "0075-opd2515-slide-pages-in-one-read.patch").read_text(encoding="utf-8")
+        files = re.split(r"^--- a/", patch, flags=re.M)[1:]
+        self.assertEqual([f.split("\n", 1)[0] for f in files], ["osfmk/vm/vm_dyld_pager.c", "osfmk/vm/vm_shared_region_pager.c"])
+        for text in files:
+            for gone in ("-\tlocal_fault.lo_offset = backing_offset;", "-\tlocal_fault.hi_offset = backing_offset + PAGE_SIZE;"):
+                self.assertIn(gone, text)
+            for needle in ("+\tlocal_fault.lo_offset = run_start;", "+\tlocal_fault.hi_offset = run_end;",
+                           "+\tlocal_fault.cluster_size = (vm_size_t)(run_end - run_start);", "+\tlocal_fault.behavior = VM_BEHAVIOR_DEFAULT;"):
+                self.assertIn(needle, text)
+            # Per attempt: a shadow walk moves the bounds, so they are set after the copy that every retry makes.
+            self.assertLess(text.index(" \tlocal_fault = *fault_info;"), text.index("+\tlocal_fault.lo_offset = run_start;"))
+        self.assertIn("+\t\t\t\t    base_off, base_off + mwli_page_size, ", files[0])
+        # The shared cache needs the parts before the wanted one only.
+        self.assertIn("pager, walked, walked, slide_page + (vm_object_offset_t)part * PAGE_SIZE,", files[1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

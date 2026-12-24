@@ -1,0 +1,91 @@
+Shared cache and dyld fixups: the rest of a 16 KiB page in one read.
+
+Apple's caches and binaries have their slide and fixup chains per 16 KiB; this kernel pages 4 KiB. To fix up one part the pagers also look at the
+other parts, and asked for each with bounds of a single page (native-4k-shared-region-slide.patch of UniXNU, 0009 of ours). The bounds are what
+vm_object_cluster_size() may read around a fault, so every part that was not in memory became a disk read of its own, up to three in a row while the
+program waits.
+
+Now the bounds are the run that is really needed, and its size is given as the cluster size, which means "all of this will be used":
+- vm_dyld_pager.c: the whole fixup page;
+- vm_shared_region_pager.c: from the part where the known chain ends up to the part that is wanted. The parts after it are not needed.
+Pages in memory are not read again, nothing outside the run is read, and the source page is still let go before (APFS reads whole verification
+blocks and would wait for it). The behaviour hint of the program's own mapping does not apply to this run: with "random" the cluster would be one page.
+
+What to expect, from Apple's own vm_object_cluster_size() fed with both sets of bounds (on the host, 40000 random cases each): the same pages are
+read, never in more requests. Where the first read already brought the neighbours nothing changes; in a program that reads forward 2.5 requests
+become 1.75.
+
+The idea is from yzddmr6, OnePlus Pad 2 Pro port, 07cedfb87.
+
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -965,6 +965,8 @@ static kern_return_t
+ dyld_pager_peek(
+ 	vm_object_t                    object,
+ 	vm_object_offset_t             backing_offset,
++	vm_object_offset_t             run_start,
++	vm_object_offset_t             run_end,
+ 	void                           *buffer,
+ 	struct vm_object_fault_info    *fault_info)
+ {
+@@ -976,8 +978,11 @@ dyld_pager_peek(
+ 
+ retry:
+ 	local_fault = *fault_info;
+-	local_fault.lo_offset = backing_offset;
+-	local_fault.hi_offset = backing_offset + PAGE_SIZE;
++	/* All of the run is needed: one request brings what is not resident, and nothing beyond it. */
++	local_fault.lo_offset = run_start;
++	local_fault.hi_offset = run_end;
++	local_fault.cluster_size = (vm_size_t)(run_end - run_start);
++	local_fault.behavior = VM_BEHAVIOR_DEFAULT;
+ 	vm_page_grab_prime();
+ 	vm_object_lock(object);
+ 	vm_object_paging_begin(object);
+@@ -1320,7 +1325,7 @@ retry_src_fault:
+ 					continue;
+ 				}
+ 				kr = dyld_pager_peek(src_top_object, base_off + (vm_object_offset_t)i * PAGE_SIZE,
+-				    (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
++				    base_off, base_off + mwli_page_size, (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
+ 				if (kr != KERN_SUCCESS) {
+ 					retval = kr;
+ 					if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -486,6 +486,8 @@ static kern_return_t
+ shared_region_pager_peek(
+ 	shared_region_pager_t           pager,
+ 	vm_object_offset_t              backing_offset,
++	vm_object_offset_t              run_start,
++	vm_object_offset_t              run_end,
+ 	void                            *buffer,
+ 	struct vm_object_fault_info     *fault_info)
+ {
+@@ -498,8 +500,11 @@ shared_region_pager_peek(
+ 
+ retry:
+ 	local_fault = *fault_info;
+-	local_fault.lo_offset = backing_offset;
+-	local_fault.hi_offset = backing_offset + PAGE_SIZE;
++	/* All of the run is needed: one request brings what is not resident, and nothing beyond it. */
++	local_fault.lo_offset = run_start;
++	local_fault.hi_offset = run_end;
++	local_fault.cluster_size = (vm_size_t)(run_end - run_start);
++	local_fault.behavior = VM_BEHAVIOR_DEFAULT;
+ 	vm_page_grab_prime();
+ 	vm_object_lock(object);
+ 	vm_object_paging_begin(object);
+@@ -643,8 +648,10 @@ shared_region_pager_slide_part(
+ 				kr = KERN_FAILURE;
+ 				break;
+ 			}
+-			kr = shared_region_pager_peek(pager,
+-			    si->si_start + (vm_object_offset_t)page_index * v5->page_size + (vm_object_offset_t)known * PAGE_SIZE,
++			const vm_object_offset_t slide_page = si->si_start + (vm_object_offset_t)page_index * v5->page_size;
++			const vm_object_offset_t walked = slide_page + (vm_object_offset_t)known * PAGE_SIZE;
++			/* The walk goes on up to this part: the parts from here to there are the run. */
++			kr = shared_region_pager_peek(pager, walked, walked, slide_page + (vm_object_offset_t)part * PAGE_SIZE,
+ 			    buffer, fault_info);
+ 			if (kr == KERN_SUCCESS) {
+ 				uint32_t next;
