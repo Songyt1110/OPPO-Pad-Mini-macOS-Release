@@ -66,3 +66,4 @@
 0069-opd2515-usbcon-reconnect-backoff.patch
 0070-opd2515-busy-threads-to-prime.patch
 0071-opd2515-memory-outside-more.patch
+0072-opd2515-ufs-no-early-poll.patch

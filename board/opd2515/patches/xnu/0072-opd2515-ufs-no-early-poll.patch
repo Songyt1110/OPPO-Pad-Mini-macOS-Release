@@ -1,0 +1,46 @@
+UFS: a request waits for the interrupt at once instead of looking for its answer during the first 10 us with the queue lock taken each time
+(kern.opd_ufs_no_early_poll = 0: as before), and a request that the interrupt has marked as done is not looked up in the controller again.
+
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -191,6 +191,7 @@
+ uint32_t opd_ufs_coherent_lost;     /* times the translation unit had lost its settings in a sleep */
+ static bool g_coh_probe;            /* the proof is running: no cache maintenance */
+ static bool g_coh_probe_cmd;        /* memory holds another command than the caches */
++int opd_ufs_no_early_poll = 1;      /* kern.opd_ufs_no_early_poll: a request waits for the interrupt at once */
+ uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
+ static LCK_MTX_DECLARE(g_reset_mtx, &ufs_grp);  /* one reset of the controller at a time */
+ static volatile bool g_resetting;               /* no request goes out; set under g_q_lock */
+@@ -820,8 +821,12 @@
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+-		uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++		uint32_t reaped = 0u;
+ 		done = opd_ufs_q_is_done(&g_q, slot);
++		if (!done) {                                    /* the interrupt has seen it already in most cases: no register read under the lock */
++			reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++			done = opd_ufs_q_is_done(&g_q, slot);
++		}
+ 		if (done) {
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -839,7 +844,8 @@
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			break;
+ 		}
+-		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
++		/* No storage answers within 10 us. Looking for it that long, with the lock taken each time, made parallel requests queue for the lock. */
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (opd_ufs_no_early_poll != 0 || now_us() - t0 >= 10ULL)) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7295,3 +7295,6 @@
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_write_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_write_pipe, 0, "");
+ SYSCTL_QUAD(_kern, OID_AUTO, opd_idle_shallow, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_idle_shallow_cnt, "");
+ SYSCTL_QUAD(_kern, OID_AUTO, opd_ufs_retries, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_retries, "");
++
++extern int opd_ufs_no_early_poll;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_no_early_poll, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_no_early_poll, 0, "");
