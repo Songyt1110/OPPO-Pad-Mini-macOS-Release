@@ -269,11 +269,10 @@ static bool scmiEnsureMapped() {
 }
 
 __attribute__((noinline))
-static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
-                          const uint32_t *in, uint32_t nin,
-                          uint32_t *outWords) {
-    if (!scmiEnsureMapped() || nin > kScmiMaxPayloadWords) return -1;
-    volatile uint8_t *sh = gScmi.shmemVa + kPdpShmemTxOff;
+static int scmiXferOn(volatile uint8_t *sh, volatile uint8_t *bell, uint8_t protoId, uint8_t msgId,
+                      const uint32_t *in, uint32_t nin,
+                      uint32_t *outWords) {
+    if (!sh || !bell || nin > kScmiMaxPayloadWords) return -1;
 
     uint32_t st = 0;
     for (uint32_t t = 0; t < 2000u; ++t) {
@@ -296,7 +295,7 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
         mmioWr32(sh, 0x1cu + i * 4u, in[i]);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    mmioWr32(gScmi.pdp0Va, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
+    mmioWr32(bell, kPdpTxDoorbellOff, static_cast<uint32_t>(tok) | 1u);
     __asm__ volatile("dsb sy" ::: "memory");
 
     bool done = false;
@@ -322,6 +321,43 @@ static int scmiXferLocked(uint8_t protoId, uint8_t msgId,
     if (outWords) *outWords = nw;
     if (nw == 0u) return -5;
     return static_cast<int32_t>(gScmi.outBuf[0]);
+}
+
+static int scmiXferLocked(uint8_t protoId, uint8_t msgId, const uint32_t *in, uint32_t nin, uint32_t *outWords) {
+    if (!scmiEnsureMapped()) return -1;
+    return scmiXferOn(gScmi.shmemVa + kPdpShmemTxOff, gScmi.pdp0Va, protoId, msgId, in, nin, outWords);
+}
+
+// The processor's thermal wall (Opd2515PowerProto.h, buildWallMsg). The sensors' own power-off (130 C) and our emergency shutdown are not touched.
+static IOMemoryMap *gWallMap[2];
+static volatile uint8_t *gWallSh, *gWallBell;
+static volatile uint32_t gTuneWallC;       // the user's choice, 0 = as the firmware has it
+static volatile uint32_t gWallMilliC[2];   // what the firmware said last, 0 = never asked
+static volatile int32_t  gWallRc[2];       // 0 fine, -5 out of range, -3 refused (the memory is hot)
+// set false: only asks. The firmware forgets a value with a restart, so after a set there is always an asked value.
+__attribute__((noinline))
+static void wallExchange(bool set, uint32_t wallC) {
+    if (!gScmi.lock) return;
+    IOLockLock(gScmi.lock);
+    if (!gWallSh) gWallMap[0] = mapDevicePage(kCpucpShmemPhys, &gWallSh);
+    if (!gWallBell) gWallMap[1] = mapDevicePage(kCpucpTxPhys, &gWallBell);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        uint32_t in[6], nw = 0u;
+        int rc = 0;
+        if (set) {
+            const uint32_t n = buildWallMsg(in, c, wallC);
+            rc = n == 0u ? -5 : scmiXferOn(gWallSh, gWallBell, kScmiVendorProto, kScmiVendorSet, in, n, &nw);
+        }
+        const int ask = scmiXferOn(gWallSh, gWallBell, kScmiVendorProto, kScmiVendorGet, in, buildWallMsg(in, c, 0u), &nw);
+        gWallMilliC[c] = ask == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
+        gWallRc[c] = rc != 0 ? rc : ask;
+    }
+    IOLockUnlock(gScmi.lock);
+    sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
+}
+// A deep sleep may have cost the setting (Opd2515Sleep.cpp).
+extern "C" void opd2515_wall_after_sleep(void) {
+    if (gTuneWallC != 0u) wallExchange(true, gTuneWallC);
 }
 
 __attribute__((noinline))
@@ -690,7 +726,7 @@ static const char *thermalProfileName(uint8_t p) {
 __attribute__((noinline))
 static void applyThermalProfile(uint8_t p) {
     if (p > kThermalProfileFree) p = kThermalProfileBalanced;
-    gPolicyTuned = thermalPolicyTuned(thermalPolicyParams(p), gTuneDieC, gTuneGpuC);
+    gPolicyTuned = thermalPolicyTuned(thermalPolicyParams(p), gTuneDieC, gTuneGpuC, gTuneWallC);
     __atomic_store_n(&gPolicyUse, (gTuneDieC | gTuneGpuC) != 0u ? 1u : 0u, __ATOMIC_RELEASE);
     const ThermalPolicyParams &pol = policyNow(p);
     if (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) == 0u) {
@@ -2366,6 +2402,11 @@ static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)); }
 static void tuneMode(uint32_t) { powerModeApply(); }
+static void tuneWall(uint32_t v) {
+    const uint32_t was = __atomic_exchange_n(&gTuneWallC, v, __ATOMIC_ACQ_REL);
+    if (v != 0u || was != 0u) wallExchange(true, v != 0u ? v : kWallStockC);   // nobody chose anything: nothing is sent
+    tunePolicy(0u);
+}
 static void tuneRamp(uint32_t v) {
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
 }
@@ -2379,7 +2420,8 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
-    { "cpu.temp",   60u,   93u,    &gTuneDieC,    tunePolicy },    // C
+    { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
+    { "cpu.wall",   kWallMinC, kWallMaxC, nullptr, tuneWall },     // C, the limiter in hardware (stock 95)
     { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
     { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
@@ -2514,6 +2556,7 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         powerModeApply();
         return 1;
     }
+    if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return 1; }
     if (strncmp(arg, "tune ", 5) == 0) {
         if (!tuneCmd(arg + 5)) sm8845_usbcon_printf("\r\n[tune] refused: %s\r\n", arg + 5);
         return 1;

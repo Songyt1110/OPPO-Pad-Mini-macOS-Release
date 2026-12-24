@@ -672,6 +672,19 @@ struct ThermalDomainCap {
     }
 };
 
+// ---- The processor's thermal wall ----
+// Below the governor each cluster has a limiter in hardware that takes the clock down at 95 C. Its threshold can be moved, not removed: the stock
+// kernel's qti_dynamic_hw_trip.c does it through the vendor protocol 0x80 of the CPU control processor, algorithm "dyntj", parameter 1.
+constexpr uint8_t  kScmiVendorProto = 0x80u, kScmiVendorSet = 0x10u, kScmiVendorGet = 0x11u;
+constexpr uint64_t kCpucpShmemPhys = 0x1d838000ULL, kCpucpTxPhys = 0x18830000ULL;   // device tree: cpucp-sram, qcom,cpucp
+constexpr uint32_t kWallStockC = 95u, kWallMinC = 80u, kWallMaxC = 100u;   // the firmware would take 105; not offered
+// Fills the message, returns its words; 0 = not a request this driver makes. wallC 0 = only ask.
+inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wallC) {
+    if (cluster > 1u || (wallC != 0u && (wallC < kWallMinC || wallC > kWallMaxC))) return 0u;
+    out[0] = 0u; out[1] = 0x746e7964u; out[2] = 0x6au; out[3] = 1u; out[4] = cluster; out[5] = wallC * 1000u;
+    return wallC == 0u ? 5u : 6u;
+}
+
 // ============================================================================
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
@@ -732,10 +745,12 @@ inline bool cpuHoldLater(uint32_t &loadMs, uint32_t delayMs, bool loaded, uint32
 }
 
 // The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The pressure
-// levels, the case limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile.
-inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC) {
+// levels, the case limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile, unless the user
+// has moved the processor's own limiter up as well (wallC, stock 95): then the last step down still comes 1 C before it.
+inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
+inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
     ThermalPolicyParams p = base;
-    if (dieC >= 60u && dieC <= 93u) {
+    if (dieC >= 60u && dieC <= dieLimitMaxC(wallC)) {
         const int32_t t = static_cast<int32_t>(dieC) * 10;
         p.dieSoftDeciC = t - 40; p.dieCoolDeciC = t; p.dieHotDeciC = t + 30;
         p.boostMaxTempDeciC = t + 10;

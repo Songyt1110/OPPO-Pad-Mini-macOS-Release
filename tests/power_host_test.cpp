@@ -974,6 +974,20 @@ static void testTunes() {
     const ThermalPolicyParams &f = thermalPolicyParams(kThermalProfileFree);
     p = thermalPolicyTuned(b, 93u, 98u);
     assert(p.dieHotDeciC <= f.dieHotDeciC && p.gpuPassiveDeciC <= f.gpuPassiveDeciC);
+    // A higher limit for the die only together with a higher limiter in hardware, and always below it.
+    p = thermalPolicyTuned(b, 96u, 0u);
+    assert(p.dieHotDeciC == b.dieHotDeciC);
+    p = thermalPolicyTuned(b, 96u, 0u, 100u);
+    assert(p.dieCoolDeciC == 960 && p.dieHotDeciC == 990);
+    assert(thermalPolicyTuned(b, 97u, 0u, 100u).dieHotDeciC == b.dieHotDeciC);
+    assert(thermalPolicyTuned(b, 96u, 0u, 101u).dieHotDeciC == b.dieHotDeciC);
+    assert(thermalPolicyTuned(b, 93u, 0u, 80u).dieCoolDeciC == 930);
+    for (uint32_t w = 97u; w <= kWallMaxC; ++w) assert(thermalPolicyTuned(b, dieLimitMaxC(w), 0u, w).dieHotDeciC < static_cast<int32_t>(w) * 10);
+    // The message of the stock kernel's qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1, {cluster, milli-C}.
+    uint32_t m[6] = {};
+    assert(buildWallMsg(m, 0u, 0u) == 5u && buildWallMsg(m, 1u, 100u) == 6u);
+    assert(m[0] == 0u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[3] == 1u && m[4] == 1u && m[5] == 100000u);
+    assert(buildWallMsg(m, 2u, 90u) == 0u && buildWallMsg(m, 0u, 79u) == 0u && buildWallMsg(m, 0u, 101u) == 0u);
     uint32_t load = 0u, ms = 0u;
     assert(!cpuHoldLater(load, 0u, true, 12u));   // no delay: the stock rule at once
     for (load = 0u; cpuHoldLater(load, 10000u, true, 12u); ms += 12u) {}
