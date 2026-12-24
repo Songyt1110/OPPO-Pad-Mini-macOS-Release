@@ -198,6 +198,10 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
     private var isStarted: Bool = false
     private var consecutiveFailures: Int = 0
     private var nextRetryMonotonic: CFAbsoluteTime = 0
+    private var idleStop: DispatchWorkItem?
+    /// A running engine keeps the system from sleeping, and the keyboard stays visible on the login and lock screens. So
+    /// the engine stops when no key was pressed for this long; the next key starts it again.
+    private static let idleStopDelay: TimeInterval = 15
 
     init() {
         queue.setSpecific(key: Self.queueTagKey, value: 1)
@@ -250,7 +254,15 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
             nextRetryMonotonic = 0
             guard isDesiredActive() else { return }
             ensureStartedOnQueue()
+            if isStarted { scheduleIdleStopOnQueue() }
         }
+    }
+
+    private func scheduleIdleStopOnQueue() {
+        idleStop?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.teardownOnQueue() }
+        idleStop = item
+        queue.asyncAfter(deadline: .now() + Self.idleStopDelay, execute: item)
     }
 
     func suspendAsync() {
@@ -295,6 +307,7 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
                 ensureStartedOnQueue()
             }
             guard isStarted, isDesiredActive(), let player else { return }
+            scheduleIdleStopOnQueue()
             let buf: AVAudioPCMBuffer?
             switch style {
             case .letter:   buf = bufLetter
@@ -370,6 +383,8 @@ final class OPDKeySoundAudioCore: @unchecked Sendable {
     }
 
     private func teardownOnQueue() {
+        idleStop?.cancel()
+        idleStop = nil
         guard isStarted || engine != nil else { return }
         player?.stop()
         engine?.stop()
