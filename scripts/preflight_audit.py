@@ -86,6 +86,7 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -808,6 +809,44 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_iris_media():
+        label = "iris_media_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
+        c_srcs = [
+            iris_dir / "src/IrisBuffers.c",
+            iris_dir / "src/IrisHfi.c",
+            iris_dir / "src/IrisSession.c",
+            iris_linux / "iris_vpu_buffer.c",
+        ]
+        cxx_srcs = [IRIS_MEDIA_HOST_TEST_CPP, iris_dir / "kernel/IrisMedia.cpp"]
+        inc_dirs = [ROOT / "tests/host_shims", iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_dir / "kernel", iris_linux]
+        flags = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-O1", "-fsanitize=address,undefined"]
+        cc, cxx = _host_cc(cxx=False), _host_cc(cxx=True)
+        deps = _collect_local_includes([*c_srcs, *cxx_srcs], inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            objs = [str(Path(td) / f"{s.stem}.o") for s in c_srcs]
+            cmds = [[cc, "-std=c11", *flags, *incs, "-c", str(s), "-o", o] for s, o in zip(c_srcs, objs)]
+            cmds.append([cxx, "-std=c++17", *flags, *incs, *(str(s) for s in cxx_srcs), *objs, "-lpthread", "-o", str(exe)])
+            for cmd in cmds:
+                c = subprocess.run(cmd, capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_fw_replay():
         label = "fw_loader_replay_host_test"
         srcs = [
@@ -969,6 +1008,8 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
+        if IRIS_MEDIA_HOST_TEST_CPP.is_file():
+            jobs.append(_run_iris_media)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
 

@@ -151,7 +151,9 @@ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_ty
         }
     }
     switch (buffer_type) {
-    case BUF_INPUT: return (int)iris_yuv_buffer_size_nv12(inst);
+    case BUF_INPUT:
+        return (int)(inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? iris_yuv_buffer_size_p010(inst)
+                                                                               : iris_yuv_buffer_size_nv12(inst));
     case BUF_OUTPUT: return (int)iris_enc_bitstream_buffer_size(inst);
     default: return 0;
     }
@@ -182,7 +184,7 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->dst.fmt.pix_mp.width = q->dst_width;
     v->dst.fmt.pix_mp.height = q->dst_height;
     if (q->encoder) {
-        v->src.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+        v->src.fmt.pix_mp.pixelformat = q->ten_bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
         v->dst.fmt.pix_mp.pixelformat = v->inst.codec;
     } else {
         v->src.fmt.pix_mp.pixelformat = v->inst.codec;
@@ -205,13 +207,52 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->inst.hfi_layer_count = q->layer_count;
 }
 
+/* One reference picture of the encoder, compressed (8 bits: 32x8 tiles; 10 bits: three samples in four bytes, 48x4 tiles), with the
+ * tile metadata of both planes: HFI_BUFFER_DPB_ENC of OPPO's driver, hfi_buffer_scratch2_enc of mainline's. */
+static u32 encoder_reference_size(u32 width, u32 height, bool ten_bit)
+{
+    const u32 stride = ten_bit ? ALIGN(DIV_ROUND_UP(width, 192) * 256, 128) : ALIGN(width, 128);
+    const u32 luma_rows = ALIGN(height, 32), chroma_rows = ALIGN((height + 1) >> 1, 32);
+    const u32 metadata = ALIGN(ALIGN(DIV_ROUND_UP(width, ten_bit ? 48 : 32), META_STRIDE_ALIGNED) *
+                               ALIGN(DIV_ROUND_UP(height, ten_bit ? 4 : 8), META_SCANLINE_ALIGNED), PIXELS_4K);
+    if (!ten_bit) return stride * (luma_rows + chroma_rows) + 2 * metadata;
+    return ALIGN(stride * luma_rows, PIXELS_4K) + ALIGN(stride * chroma_rows, PIXELS_4K) + 2 * metadata;
+}
+/* The pinned calculator sizes the encoder's internal buffers for 8 bits only (it passes is_ten_bit 0). What a Main 10 session needs
+ * more, after OPPO's published driver for this chip (hfi_buffer_iris4.h, HEVC, coding tree blocks of 32; the numbers of the macros are
+ * in tests/iris_session_host_test.c). BIN has its five quarters already, COMV and ARP are the same for both. */
+static u32 encoder_ten_bit_size(const struct qcom_iris_buffer_query *q, enum qcom_iris_buffer type, u32 size)
+{
+    const u32 pipes = q->num_vpp_pipe ? q->num_vpp_pipe : 1;
+    const u32 columns = DIV_ROUND_UP(q->dst_width, 32), rows = DIV_ROUND_UP(q->dst_height, 32), pipe_rows = DIV_ROUND_UP(rows, pipes);
+    const u32 width = columns * 32, height = rows * 32;
+    if (!size) return 0;
+    switch (type) {
+    case QcomIrisBufOutput: return ALIGN(size * 5 / 4, PIXELS_4K);
+    case QcomIrisBufNonComv: return size + 8192 + 512;   /* the HDR10 table (HDR10_LUT_TBL_SIZE), and SIZE_LAMBDA_LUT's 13 rows for 11 */
+    case QcomIrisBufLine:
+        /* the reconstructed samples left and above, then the deblocking filter's lines: luma and chroma 768 bytes a row for 256, and
+         * 768 and 1024 a column for 512 */
+        return size + (ALIGN(DIV_ROUND_UP(6 * height, pipes), 256) - ALIGN(DIV_ROUND_UP(3 * height, pipes), 256)) * pipes +
+               ALIGN(3 * width, 256) - ALIGN(2 * width, 256) + 2 * (768 - 256) * pipe_rows * pipes + (256 + 512) * columns;
+    case QcomIrisBufVpss: return encoder_reference_size(q->dst_width, q->dst_height, true);
+    case QcomIrisBufScratch2:   /* the reference pictures, in one buffer: as many as for 8 bits */
+        return (size - 4096) / encoder_reference_size(q->dst_width, q->dst_height, false) *
+               encoder_reference_size(q->dst_width, q->dst_height, true) + 4096;
+    default: return size;
+    }
+}
+
 uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom_iris_buffer type)
 {
     static struct view v;
     if (!q || type < QcomIrisBufInput || type >= QcomIrisBufTypeMax) return 0;
     view(&v, q);
-    if (type == QcomIrisBufInput || type == QcomIrisBufOutput) return (uint32_t)iris_get_buffer_size(&v.inst, (enum iris_buffer_type)type);
-    uint32_t size = iris_vpu4x_buf_size(&v.inst, (enum iris_buffer_type)type);
+    const bool format = type == QcomIrisBufInput || type == QcomIrisBufOutput;
+    uint32_t size = format ? (uint32_t)iris_get_buffer_size(&v.inst, (enum iris_buffer_type)type)
+                           : iris_vpu4x_buf_size(&v.inst, (enum iris_buffer_type)type);
+    if (q->encoder && q->ten_bit && type != QcomIrisBufInput) return encoder_ten_bit_size(q, type, size);
+    if (format) return size;
     /* Enforce stock Iris 4 (alor vpu40_1v) minimum persist buffer sizes verified from msm_video.ko. */
     if (!q->encoder && type == QcomIrisBufPersist) {
         if (q->codec == QcomIrisCodecHevc) {

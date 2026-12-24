@@ -263,6 +263,7 @@ static void testVtWireBplistAndEncoderProps() {
         assert(parseProfileLevel("H264_ConstrainedHigh_AutoLevel", false, spec) && spec.profile == 17 && spec.level == -1);
         assert(parseProfileLevel("H264_High_5_2", false, spec) && spec.profile == 4 && spec.level == 16);
         assert(parseProfileLevel("HEVC_Main_AutoLevel", true, spec) && spec.profile == 0 && spec.level == -1);
+        assert(parseProfileLevel("HEVC_Main10_AutoLevel", true, spec) && spec.profile == 2 && spec.level == -1);
         assert(!parseProfileLevel("HEVC_Main_AutoLevel", false, spec));
         assert(!parseProfileLevel("H264_High_AutoLevel", true, spec));
         assert(!parseProfileLevel("", false, spec));
@@ -297,13 +298,14 @@ static void testVtWireBplistAndEncoderProps() {
             assert(bp.init(supParam.value, supParam.size));
 
             bool sawProfile = false, sawVbv = false, sawPrimaries = false, sawEntropy = false, sawHw = false;
-            bool sawTargetProfile = false;
+            bool sawTargetProfile = false, sawHdr = false;
             const char *wantProfile = hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel";
             assert(bp.forEachDict(bp.top, [&](const char *k, uint64_t vi) {
                 if (!strcmp(k, "UsingHardwareAcceleratedVideoEncoder")) sawHw = true;
                 else if (!strcmp(k, "VBVMaxBitRate")) sawVbv = true;
                 else if (!strcmp(k, "ColorPrimaries")) sawPrimaries = true;
                 else if (!strcmp(k, "H264EntropyMode")) sawEntropy = true;
+                else if (!strcmp(k, "MasteringDisplayColorVolume")) sawHdr = true;
                 else if (!strcmp(k, "ProfileLevel")) {
                     sawProfile = true;
                     bool sawEnum = false, sawRw = false, sawList = false;
@@ -320,7 +322,7 @@ static void testVtWireBplistAndEncoderProps() {
                             uint64_t off = 0, cnt = 0, at = 0;
                             assert(bp.objectOffset(pvi, off) && (bp.p[off] & 0xf0u) == 0xa0u);
                             assert(bp.readCount(off, cnt, at));
-                            assert(cnt == (hevc ? 1u : 33u));
+                            assert(cnt == (hevc ? 2u : 33u));
                             for (uint64_t i = 0; i < cnt; ++i) {
                                 uint64_t ref = 0;
                                 assert(bp.readBe(at + i * bp.refSize, bp.refSize, ref));
@@ -334,11 +336,152 @@ static void testVtWireBplistAndEncoderProps() {
                 }
             }));
             assert(sawHw && sawProfile && sawVbv && sawPrimaries && sawTargetProfile);
-            assert(sawEntropy == !hevc);
+            assert(sawEntropy == !hevc && sawHdr == hevc);
         };
         verifyEsup(false);
         verifyEsup(true);
     }
+}
+
+static std::vector<uint8_t> hex(const char *h) {
+    std::vector<uint8_t> out;
+    for (; *h; h += 2) {
+        unsigned v = 0;
+        assert(std::sscanf(h, "%2x", &v) == 1);
+        out.push_back(uint8_t(v));
+    }
+    return out;
+}
+
+// The hvcC made of an encoder's parameter sets, against the one ffmpeg 9.1 writes into an mp4 for the same stream of x265's: Main 10
+// (HDR10, 1920x1080p60), Main, and Main 10 in the high tier with three temporal layers. ffmpeg leaves array_completeness 0, because
+// x265 repeats the sets in the stream, and adds an array for the SEI: both apart from what is compared.
+static void testHvcC() {
+    using namespace vtwire;
+    const struct { const char *record; uint8_t profile, depth, level; } cases[] = {
+        {"0102200000009000000000007bf000fcfdfafa00000f04a00001001840010c01ffff02200000030090000003000003007b959809a10001002f"
+         "42010102200000030090000003000003007ba003c08010e4d96566924caf016a12201208000003000800000301e040a2000100074401c172b46240"
+         "27000200094e01900403e8019080001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180", 2, 10, 123},
+        {"0101600000009000000000007bf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003007b959809a10001002d"
+         "42010101600000030090000003000003007ba003c08010e596566924caf016a020202080000003008000001e04a2000100074401c172b46240", 1, 8, 123},
+        {"01222000000090000000000096f000fcfdfafa00001b03a00001001e40010c04ffff22200000030090000003000003009600009594aca5650240"
+         "a1000100314201042220000003009000000300000300960000a00280802d13659594aca565924caf016808000003000800000300f040"
+         "a2000100074401c172b46240", 0x22, 10, 150},
+    };
+    for (const auto &c : cases) {
+        const std::vector<uint8_t> want = hex(c.record);
+        std::vector<uint8_t> nal[3];
+        size_t at = 23;
+        for (auto &n : nal) {
+            const size_t size = size_t(want[at + 3]) << 8 | want[at + 4];
+            n.assign(want.begin() + long(at + 5), want.begin() + long(at + 5 + size));
+            at += 5 + size;
+        }
+        uint8_t got[512];
+        const uint32_t size = hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()),
+                                                      nal[2].data(), uint32_t(nal[2].size()), got, sizeof got);
+        assert(size == at);
+        assert(got[1] == c.profile && got[12] == c.level && (got[17] & 7) + 8 == c.depth && (got[18] & 7) + 8 == c.depth);
+        for (size_t i = 0, array = 23; i < at; ++i) {
+            if (i == 22) { assert(got[i] == 3); continue; }   // VPS, SPS and PPS
+            if (i == array) {
+                assert(got[i] == (want[i] | 0x80));
+                array += 5 + (size_t(want[i + 3]) << 8 | want[i + 4]);
+            } else assert(got[i] == want[i]);
+        }
+        assert(!hevcConfigurationRecord(nal[0].data(), uint32_t(nal[0].size()), nal[1].data(), uint32_t(nal[1].size()), nal[2].data(),
+                                        uint32_t(nal[2].size()), got, size - 1));
+        for (size_t n = 0; n < 30; ++n) {   // cut off: no read outside, no record
+            const std::vector<uint8_t> part(nal[1].begin(), nal[1].begin() + long(n));
+            HevcFormat f;
+            assert(!hevcFormat(part.data(), uint32_t(n), f) || n > 20);
+        }
+    }
+
+    // The SEI messages, against the NAL units x265 writes for --master-display
+    // G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) and --max-cll 1000,400 (the numbers of the payload are H.265
+    // D.2.28's and D.2.35's); the least luminance needs an emulation prevention byte.
+    const std::vector<uint8_t> display = hex("33c286c41d4c0bb884d03e803d1340420098968000000001"), light = hex("03e80190");
+    const std::vector<uint8_t> displayNal = hex("4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180"), lightNal = hex("4e01900403e8019080");
+    assert(display.size() == MasteringDisplayBytes && light.size() == ContentLightBytes);
+    uint8_t out[64];
+    uint32_t n = hevcSei(SeiMasteringDisplay, display.data(), MasteringDisplayBytes, out, sizeof out);
+    assert(n == displayNal.size() && !memcmp(out, displayNal.data(), n));
+    assert(!hevcSei(SeiMasteringDisplay, display.data(), MasteringDisplayBytes, out, n - 1));
+    n = hevcSei(SeiContentLight, light.data(), ContentLightBytes, out, sizeof out);
+    assert(n == lightNal.size() && !memcmp(out, lightNal.data(), n));
+    // The worst payload, all zeros, stays within the room VtHost has for one (60 bytes).
+    const std::vector<uint8_t> zeros(24, 0);
+    n = hevcSei(SeiMasteringDisplay, zeros.data(), 24, out, sizeof out);
+    assert(n && n <= 60);
+
+    // The property as an app's CFData arrives: plistlib.dumps(bytes, fmt=FMT_BINARY) of the light level.
+    const std::vector<uint8_t> plist = hex("62706c69737430304403e80190080000000000000101000000000000000100000000000000000000"
+                                           "00000000000d");
+    BplistView bp;
+    uint8_t value[4] = {};
+    assert(bp.init(plist.data(), uint32_t(plist.size())) && bp.readData(bp.top, value, 4) && !memcmp(value, light.data(), 4));
+    assert(!bp.readData(bp.top, value, 3));
+}
+
+// The frame rate an encoder's rate control is told. The times are CMTimes as CoreMedia defines them (value / timescale seconds);
+// the rates expected are the clips' own.
+static void testEncoderFrameRate() {
+    using namespace vtwire;
+    auto time = [](int64_t value, int32_t scale, uint32_t flags, uint8_t *big) {
+        put64(big, uint64_t(value));
+        put32(big + 8, uint32_t(scale));
+        put32(big + 12, flags);
+        put64(big + 16, 0);
+    };
+    uint8_t t[24];
+    int64_t us = 0;
+    time(1001, 30000, 1, t);
+    assert(cmTimeUs(t, us) && us == 33366);
+    time(123456789012345678ll, 1000000000, 1, t);   // a host time in nanoseconds
+    assert(cmTimeUs(t, us) && us == 123456789012345ll);
+    time(-3, 600, 3, t);
+    assert(cmTimeUs(t, us) && us == -5000);
+    time(1, 60, 0, t);              assert(!cmTimeUs(t, us));   // invalid
+    time(0, 0, 1, t);               assert(!cmTimeUs(t, us));
+    time(0, 0, 0x11, t);            assert(!cmTimeUs(t, us));   // indefinite
+    time(0, 0, 5, t);               assert(!cmTimeUs(t, us));   // plus infinity
+    time(INT64_MAX, 1, 1, t);       assert(!cmTimeUs(t, us));
+
+    const struct { int64_t numerator; int32_t scale; double fps; } clips[] = {
+        {1, 60, 60}, {1001, 60000, 60000.0 / 1001}, {1001, 24000, 24000.0 / 1001}, {20, 600, 30}, {1, 120, 120}, {1, 240, 240}, {1, 1, 1}};
+    for (const auto &c : clips) {
+        FrameRateMeter m;
+        for (int i = 0; i < 300; ++i) {
+            time(i * c.numerator, c.scale, 1, t);
+            assert(cmTimeUs(t, us));
+            m.add(us);
+            if (i < 2) assert(!m.q16);
+            else assert(m.q16 > c.fps * 65536 * 0.999 && m.q16 < c.fps * 65536 * 1.001);
+        }
+    }
+    // Milliseconds: 60 a second as 0 17 33 50 67 ...; near enough to 60 not to be told again.
+    FrameRateMeter m;
+    for (int i = 0; i < 100; ++i) {
+        m.add((i * 1000 + 30) / 60 * 1000);
+        if (i > 8) assert(!frameRateMoved(60u << 16, m.q16));
+    }
+    // A pause, then a jump back: neither is a rate, and the steady rate before is kept until the new one is known.
+    const uint32_t before = m.q16;
+    m.add(1000000000);             assert(m.q16 == before);
+    m.add(1000033333);             assert(m.q16 == before);
+    m.add(1000066667);             assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+    m.add(5);                      assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+
+    // 60 expected, before the first pictures; a clip of 60 in an app that said 30, or nothing; a screen that stands still.
+    assert(encoderFrameRate(60u << 16, 0, false) == 60u << 16);
+    assert(encoderFrameRate(0, 0, false) == 30u << 16);
+    assert(encoderFrameRate(30u << 16, 60u << 16, false) == 60u << 16);
+    assert(encoderFrameRate(0, 60u << 16, true) == 60u << 16);
+    assert(encoderFrameRate(60u << 16, 24u << 16, false) == 24u << 16);
+    assert(encoderFrameRate(60u << 16, 1u << 16, true) == 60u << 16);
+    assert(frameRateMoved(0, 30u << 16) && frameRateMoved(30u << 16, 60u << 16) && frameRateMoved(60u << 16, 50u << 16));
+    assert(!frameRateMoved(60u << 16, 3928228u));   // 59.94
 }
 
 // Interlaced H.264 is not the hardware's: the avcC tells. The parameter sets are x264's and ffmpeg's bit stream filter's; the
@@ -381,6 +524,19 @@ static void testAvcInterlaced() {
     assert(!known);
 }
 
+static void testStreamSize() {
+    using vtwire::takeStreamSize;
+    uint32_t w = 854, h = 480;
+    assert(!takeStreamSize(856, 480, false, w, h) && w == 854 && h == 480);     // the coded size rounded up: the same picture
+    assert(!takeStreamSize(854, 480, false, w, h) && !takeStreamSize(0, 0, true, w, h) && w == 854);
+    assert(takeStreamSize(1920, 1080, true, w, h) && w == 1920 && h == 1080);   // a change inside the stream
+    assert(!takeStreamSize(1920, 1088, false, w, h) && h == 1080);
+    assert(!takeStreamSize(1920, 1080, true, w, h));                            // a change of something else
+    assert(takeStreamSize(1918, 1080, true, w, h) && w == 1918);                // there nothing else says the size
+    w = 1920;
+    assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
+}
+
 static void testDeviceRoom() {
     using namespace vtwire;
     const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160), k8 = pictureBlocks(7680, 4320);
@@ -406,8 +562,11 @@ int main() {
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
+    testEncoderFrameRate();
+    testHvcC();
     testAvcInterlaced();
     testDeviceRoom();
+    testStreamSize();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");
     return 0;
 }

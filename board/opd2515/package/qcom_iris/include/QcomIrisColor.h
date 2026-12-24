@@ -9,6 +9,7 @@
 #define QCOM_IRIS_COLOR_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -173,6 +174,38 @@ static inline struct qcom_iris_apple_color qcom_iris_v4l2_to_apple_color(uint32_
     a.valid = (a.ycbcr_matrix != NULL || a.color_primaries != NULL ||
                a.transfer_function != NULL || a.full_range);
     return a;
+}
+
+/* CoreVideo's names (CVImageBuffer.h) and the code points of ITU-T H.273 (tables 2 to 4) they stand for: what an encoder's stream says
+ * in its VUI. ITU_R_2020's transfer function is 14 (10 bits; 15 is the same curve). 0: not a value of that property. */
+enum qcom_iris_color_kind { QcomColorPrimaries, QcomColorTransfer, QcomColorMatrix };
+struct qcom_iris_color_name { const char *name; uint8_t code[3]; };
+static inline const struct qcom_iris_color_name *qcom_iris_color_names(unsigned *count) {
+    static const struct qcom_iris_color_name names[] = {
+        {"ITU_R_709_2", {1, 1, 1}},       {"ITU_R_2020", {9, 14, 9}},        {"P3_D65", {12, 0, 0}},
+        {"DCI_P3", {11, 0, 0}},           {"SMPTE_C", {6, 0, 0}},            {"EBU_3213", {5, 0, 0}},
+        {"IEC_sRGB", {0, 13, 0}},         {"SMPTE_ST_2084_PQ", {0, 16, 0}},  {"ITU_R_2100_HLG", {0, 18, 0}},
+        {"SMPTE_ST_428_1", {0, 17, 0}},   {"Linear", {0, 8, 0}},             {"SMPTE_240M_1995", {0, 7, 7}},
+        {"ITU_R_601_4", {0, 0, 6}},
+    };
+    *count = sizeof names / sizeof names[0];
+    return names;
+}
+static inline uint8_t qcom_iris_apple_color_code(const char *name, enum qcom_iris_color_kind kind) {
+    unsigned count = 0;
+    const struct qcom_iris_color_name *n = qcom_iris_color_names(&count);
+    for (unsigned i = 0; i < count; ++i) {
+        const char *a = n[i].name, *b = name;
+        while (*a && *a == *b) { ++a; ++b; }
+        if (*a == *b) return n[i].code[kind];
+    }
+    return 0;
+}
+static inline const char *qcom_iris_apple_color_name(uint8_t code, enum qcom_iris_color_kind kind) {
+    unsigned count = 0;
+    const struct qcom_iris_color_name *n = qcom_iris_color_names(&count);
+    for (unsigned i = 0; code && i < count; ++i) if (n[i].code[kind] == code) return n[i].name;
+    return NULL;
 }
 
 /* Select CoreVideo FourCC ('x420'/'xf20' for 10-bit, '420v'/'420f' for 8-bit) */

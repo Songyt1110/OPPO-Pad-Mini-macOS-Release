@@ -43,7 +43,7 @@ python3 scripts/verify_scenario.py run all-l0
 | **E** | 待机续航 / 深度睡眠（C4/CL5/SS3/真息屏） | **L0**：LPM/Power 协议单测 + **L2** 热开关验证 | **L4**：`nightly_thermal_battery.py --sleep-cycles 30`（`chg_suspend` 净放电 + 自动 E2） | `power` |
 | **F** | 新硬件 Bring-Up / SMMU / 闭源固件 RCA | 优先查本地 `capture/oppo-kernel/`（OPPO 官方 SM8845P DTS & 外设驱动源码，见 `DEV_WORKFLOW.md §5.1`）+ `audit_oppo_dts_specs.py`，辅以 `fw_cache.py` / `ko_decompile_cache.py` / `diff_runtime_trace.py` | **L3** 探针二分 + 严格 `opd2515-rca` E2/E3 门禁 | `smoke` |
 | **G** | 多分支/多 Agent 并行回归 & 发版总门禁 | 各分支各自过 **L0 + L1** | **L3**：`hil_queue enqueue --suite full --autoreset 600` | `full` |
-| **H** | 媒体子系统：Iris VPU 视频 / Camera ISP / Audio | **L0**：Gate C（`iris_session_host_test`、`video`/`camera`/`flash`） | **L3**：`media` 套件（严格遵守 `L-19` 不中断活跃音频流） | `media` |
+| **H** | 媒体子系统：Iris VPU 视频 / Camera ISP / Audio | **L0**：Gate C（`iris_session_host_test`、`iris_media_host_test`、`video`/`camera`/`flash`） | **L3**：`media` 套件（严格遵守 `L-19` 不中断活跃音频流） | `media` |
 | **I** | 外设连接：USB-C / DP Alt Mode / FastChg / Pen | **L0**：Gate C（`usb`/`dp`/`aux`/`fastchg`/`penchg`/`stylus`） | **L3**：`peripherals` 套件 | `peripherals` |
 | **J** | 构建链路 / OTA 自建 / `.pins` / 许可证与卫生门禁 | **L0**：`check_pr_hygiene.py` + `check_pr_policy.py` + 全部 Python 单测 | **L3**：`smoke` | `smoke` |
 
