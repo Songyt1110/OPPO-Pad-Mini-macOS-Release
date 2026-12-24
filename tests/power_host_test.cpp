@@ -203,16 +203,33 @@ static void testThermalProtectionAndShellGears() {
 
     // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it.
     ThermalBlind b = {};
-    assert(b.step(650, 12u) == ThermalBlind::kSees);
+    assert(b.step(dieUnseen(650, true, 2500), 12u) == ThermalBlind::kSees);
     uint32_t slowAt = 0u, offAt = 0u;
     for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
-        const uint8_t s = b.step(kTsensInvalidDeciC, 12u);
+        const uint8_t s = b.step(dieUnseen(kTsensInvalidDeciC, false, 0), 12u);
         if (s == ThermalBlind::kSlow && slowAt == 0u) slowAt = ms;
         if (s == ThermalBlind::kOff) offAt = ms;
     }
     assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u);
-    assert(b.step(650, 12u) == ThermalBlind::kSees && b.step(kTsensInvalidDeciC, 12u) == ThermalBlind::kSees);
-    assert(b.step(kTsensInvalidDeciC, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    assert(b.step(false, 12u) == ThermalBlind::kSees && b.step(true, 12u) == ThermalBlind::kSees);
+    assert(b.step(true, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    // Dead sensors answer: all zeros or all ones in every register. A warm battery gives them away; in real frost, or when nobody knows the
+    // battery's temperature, zero is a temperature.
+    const uint32_t kDead[] = { 0u, 0xffffffffu };
+    for (const uint32_t reg : kDead) {
+        const int32_t t = tsensResolveReads(reg, reg, reg);
+        assert(t > kTsensInvalidDeciC && t <= 0);
+        ThermalBlind d = {}, frost = {}, nobody = {};
+        uint8_t seen = 0u;
+        for (uint32_t ms = 12u; ms <= 1100u; ms += 12u) seen = d.step(dieUnseen(t, true, 2500), 12u);
+        assert(seen == ThermalBlind::kSlow);
+        for (uint32_t ms = 0u; ms <= 60000u; ms += 12u) {
+            seen = d.step(dieUnseen(t, true, 2500), 12u);
+            assert(frost.step(dieUnseen(t, true, 500), 12u) == ThermalBlind::kSees && nobody.step(dieUnseen(t, false, 2500), 12u) == ThermalBlind::kSees);
+        }
+        assert(seen == ThermalBlind::kOff && groupTempDeciC(t, 910) == 910);
+    }
+    assert(!dieUnseen(1, true, 6000) && groupTempDeciC(-50, -30) == -30);
     assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
 
     // 6. The hardware limiter counts as set when the firmware says the same for both groups of cores.

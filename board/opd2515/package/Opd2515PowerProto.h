@@ -578,18 +578,24 @@ struct ThermalShutdownTracker {
 // Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware (95 C, at most
 // 105) and the sensors' own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt
 // there and cools. A minute of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+// Sensors without power or clock do answer: every register reads all zeros or all ones, 0.0 or -0.1 C. A chip at work next to a battery of
+// more than 5 C is never that cold, not one of its sensors is above zero then.
 constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+constexpr int32_t  kBlindBattCentiC = 500;
+inline bool dieUnseen(int32_t hottestDieDeciC, bool battKnown, int32_t battCentiC) {
+    return hottestDieDeciC <= kTsensInvalidDeciC || (hottestDieDeciC <= 0 && battKnown && battCentiC > kBlindBattCentiC);
+}
 struct ThermalBlind {
     uint32_t ms;
     enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
-    uint8_t step(int32_t hottestDieDeciC, uint32_t dtMs) {
-        if (hottestDieDeciC > kTsensInvalidDeciC) { ms = 0u; return kSees; }
+    uint8_t step(bool unseen, uint32_t dtMs) {
+        if (!unseen) { ms = 0u; return kSees; }
         ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
         return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
     }
 };
-// The hottest sensor stands in for a group of cores whose own do not answer.
-inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > kTsensInvalidDeciC ? group : overall; }
+// The hottest sensor stands in for a group of cores whose own do not answer, or say nothing above zero.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
