@@ -1803,7 +1803,11 @@ static void goodixChipSleep(GoodixSession &s, bool sleep) {
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     gChipWakeMs = static_cast<uint32_t>(ns / 1000000u);
     gChipWakes = gChipWakes + 1u;
-    gChipAsleep = 0u;
+    if (ok) { gChipAsleep = 0u; return; }
+    // It stays "asleep", so the touch thread tries again and again: a tablet whose screen does not answer cannot be used.
+    static uint32_t row = 0u;
+    if (++row <= 3u || row % 60u == 0u) sm8845_usbcon_printf("\r\n[touch] the controller does not wake, tries again (%u)\r\n", row);
+    IOSleep(500);
 }
 
 __attribute__((noinline))
