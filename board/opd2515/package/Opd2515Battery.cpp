@@ -34,6 +34,7 @@ extern "C" {
 #include <pexpert/pexpert.h>
 void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
+void opd2515_buttons_show_plug(void);
 void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.cpp");
 }
 
@@ -148,6 +149,7 @@ constexpr uint32_t kPollPlug = (1u << kIdxStatus) | (1u << 4) | (1u << kIdxOnlin
 
 // Notifications of the charger side after which the stock driver looks at the plug at once (handle_notification in oplus_hal_adsp.c):
 // USB status, OTG off, CID, Type-C state, plug-in interrupt, charger type known.
+constexpr uint32_t kPlugWoke = 0x100u;   // not a notification: the charge pump ended a sleep
 static inline bool isPlugNews(uint32_t code) {
     return code == 0x32u || code == 0x51u || code == 0x53u || code == 0x55u || code == 0x57u || code == 0x58u;
 }
@@ -200,7 +202,7 @@ class Opd2515Battery : public IOPMPowerSource {
 
     OpdGlinkHandle *chan = nullptr;
     volatile uint32_t chanUp = 0, chanChanged = 0;
-    volatile uint32_t refreshReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
+    volatile uint32_t refreshReq = 0, plugLookReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
     volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0;
     volatile uint32_t oemGetReq = 0, oemGetProp = 0, oemGetPendingProp = 0xffffffffu;
@@ -511,6 +513,7 @@ class Opd2515Battery : public IOPMPowerSource {
             if (wasUp && !scanning && !inFlight) beginCycle();
             if (wasUp) refreshTimer->setTimeoutMS(refreshPeriod());
         }
+        if (__atomic_exchange_n(&plugLookReq, 0u, __ATOMIC_ACQ_REL) && wasUp) onPlugNews(kPlugWoke);
         if (__atomic_exchange_n(&probeSuspReq, 0u, __ATOMIC_ACQ_REL)) {
             if (wasUp) {
                 uint8_t pkt[20] = {};
@@ -910,6 +913,7 @@ class Opd2515Battery : public IOPMPowerSource {
         updateStatus();
         if (wasOnline != before) {
             const uint64_t now = uptimeMs();
+            if (ext) opd2515_buttons_show_plug();
             sm8845_usbcon_printf("[bat] macOS told: %s%s, %u ms after notification 0x%x (online %d, vbus %d, status %d)\r\n",
                                  ext ? "plugged in" : "on battery", charging ? ", charging" : "",
                                  plugNewsAt != 0ULL ? static_cast<uint32_t>(now - plugNewsAt) : 0u, plugNews,
@@ -1023,6 +1027,11 @@ public:
 
     void requestRefresh() {
         __atomic_store_n(&refreshReq, 1u, __ATOMIC_RELEASE);
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+
+    void requestPlugLook() {
+        __atomic_store_n(&plugLookReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
@@ -1284,6 +1293,10 @@ extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out) {
 
 extern "C" void opd2515_battery_refresh_now(void) {
     if (gBattery) gBattery->requestRefresh();
+}
+
+extern "C" void opd2515_battery_look_for_plug(void) {
+    if (gBattery) gBattery->requestPlugLook();
 }
 
 extern "C" void opd2515_battery_probe_susp_ro(void) {

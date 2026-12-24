@@ -57,6 +57,8 @@ extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern volatile uint32_t armcpu_sleep_polls;
 extern volatile int32_t armcpu_sleep_last_cpu_off_rc;
 
+void opd2515_buttons_show_plug(void);
+void opd2515_battery_look_for_plug(void);
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 int  opd2515_qmp_send(const char *msg);
@@ -416,9 +418,10 @@ void restore(void) {
     readModes(gModeAfter);
     guardPing();   // it stays on until the drivers are up again (kIOMessageSystemHasPoweredOn)
 }
-const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID};
+const uint32_t kWakeLines[] = {OPD_PMIC_INTID, OPD_COVER_INTID, OPD_PLUG_INTID};
 int shouldWake(uint32_t intid) {
-    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : (intid == OPD_COVER_INTID ? opd2515_cover_should_wake() : 0);
+    const int says = intid == OPD_PMIC_INTID ? opd2515_pmic_irq_should_wake() : (intid == OPD_COVER_INTID ? opd2515_cover_should_wake() :
+                     (intid == OPD_PLUG_INTID ? opd2515_plug_should_wake() : 0));
     if (says != 0) gPollSays = says;
     return says;
 }
@@ -437,7 +440,7 @@ int poll(void) {
     if (says != 0) gPollSays = says;
     return says;
 }
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 2u, guardPing, kGuardPingS};
+const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeLines, 3u, guardPing, kGuardPingS};
 
 uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach timebase
     uint64_t hz = 0;
@@ -447,7 +450,7 @@ uint64_t counterMs(uint64_t ticks) {   // counter ticks (CNTFRQ), not the Mach t
 
 const char *wokeBy(uint32_t reason) {
     if (reason == kReasonTimer) return "timer";
-    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : (gPollSays == 3 ? "clock alarm" : (gPollSays == 4 ? "cover" : "key read errors"));
+    if (reason == kReasonSource) return gPollSays == 1 ? "power key" : (gPollSays == 3 ? "clock alarm" : (gPollSays == 4 ? "cover" : (gPollSays == 5 ? "charger" : "key read errors")));
     return reason == 3u ? "interrupt storm" : "nothing";
 }
 
@@ -530,6 +533,7 @@ volatile uint32_t gDown;          // the parts are put to rest
 thread_call_t gLateCall;
 constexpr uint32_t kLateMs = 20000u;
 
+int gPlugRc[2];   // the pump watched for a charger during the last sleep; it saw one
 uint32_t gGpuPark = 1u;   // slp gpu, boot-arg opd-sleep-gpu=0 against it: the GPU is switched off for a deep sleep
 int gParkRc = 1;
 void goDown(void) {
@@ -551,6 +555,7 @@ void goDown(void) {
     IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
     gParkRc = gGpuPark && gDepth >= 3u ? opd2515_gpu_park(1, 600u) : 1;
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
+    gPlugRc[0] = opd2515_plug_wake_set(1);
     if (gLateCall) {
         uint64_t when = 0;
         clock_interval_to_deadline(kLateMs, kMillisecondScale, &when);
@@ -564,6 +569,7 @@ void comeUp(const char *how) {
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
+    gPlugRc[1] = opd2515_plug_wake_set(0);
     if (gLongestOurs != 0u) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, 0u); }
     gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
@@ -573,14 +579,16 @@ void comeUp(const char *how) {
     const bool person = reason == kReasonSource && gPollSays != OpdPmicAlarm;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
-    if (slept && root) root->requestUserActive(root, person ? "opd2515 power key" : "opd2515 wake timer");
-    if (slept && person) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    const bool plug = person && gPollSays == OpdPmicPlug;
+    if (slept && root) root->requestUserActive(root, plug ? "opd2515 charger" : (person ? "opd2515 power key" : "opd2515 wake timer"));
+    if (slept && plug) { opd2515_battery_look_for_plug(); opd2515_buttons_show_plug(); }
+    else if (slept && person) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
-    sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s)\r\n", wokeBy(reason),
-                         counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
+    sm8845_usbcon_printf("\r\n[slp] woke by %s after %llu ms (slept=%d, %s, charger watched %d seen %d)\r\n", wokeBy(reason),
+                         counterMs(armcpu_sleep_stats.asleep_ticks), slept, how, gPlugRc[0], gPlugRc[1]);
 }
 
 // The sleep did not happen, or its end was not announced: this runs only in a system that is awake for 20 s.
@@ -599,7 +607,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *arg, vm
             if (lit && !stays && !opd2515_buttons_is_screen_off()) opd2515_buttons_set_screen_off(1, "sleep");
             if (had && !has) goDown();
             if (!had && has && root && armcpu_sleep_stats.entries != gEntriesBefore && armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm)
-                root->claimSystemWakeEvent(root, kWakeEventSource, "opd2515 power key");
+                root->claimSystemWakeEvent(root, kWakeEventSource, gPollSays == OpdPmicPlug ? "opd2515 charger" : "opd2515 power key");
         } else if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !had && has) {
             comeUp(stays ? "full wake" : "dark wake");
         }

@@ -43,6 +43,7 @@ int  opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outCount,
 enum { kOpdFastChgHold = 1u,      // the adapter restarts between two sessions: still plugged in and charging
        kOpdFastChgSettle = 2u };  // a session is beginning: charging, whatever the gauge still says
 uint32_t opd2515_fastchg_note_vbus(int online, int contact);
+int opd2515_fastchg_plug_watch(int on);   // before and after a sleep: the pump tells of a charger being plugged in
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
 uint32_t opd2515_battery_get_chg_limit_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);

@@ -352,6 +352,10 @@ bool pumpDue(bool *fired) {
     return *fired || gPumpIrq.look || __atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u;
 }
 
+// Asleep the pump's "adapter inserted" ends the sleep (pin 61 passes through the wake controller, Opd2515PmicIrq.cpp). Awake it stays
+// masked like in the stock driver, the audio processor tells of the plug then.
+constexpr uint8_t kScIntAdapter = 0x02u;   // the same bit in the flags and in the mask
+
 void pumpNoteFrame(bool fired) {
     if (fired || __atomic_load_n(&gPumpIrq.listening, __ATOMIC_ACQUIRE) == 0u) gPumpIrq.missed = 0u;
     else if (++gPumpIrq.missed >= kPumpMissedMax) pumpIrqStop();   // frames come and no interrupt does
@@ -2264,6 +2268,31 @@ extern "C" void opd2515_fastchg_get_hwmon(uint32_t *outArmed, uint8_t *outActive
         if (outVbusMv) *outVbusMv = 0;
         if (outIbusMa) *outIbusMa = 0;
     }
+}
+
+// 1: the pump pulls its line low once a charger is plugged in; 0: not (a charger is there already, or the pump does not answer).
+// Off: 1 when that has happened meanwhile.
+extern "C" int opd2515_fastchg_plug_watch(int on) {
+    static bool watching = false;
+    if (on != 0 && (watching || gFc.keep.lostMs == 0ULL || gFc.keep.kept || __atomic_load_n(&gFc.activeMode, __ATOMIC_ACQUIRE) != 0u)) return watching ? 1 : 0;
+    if (on == 0 && !watching) return 0;
+    BbI2cBus bus;
+    uint8_t flags = 0u, mask = 0u;
+    int rc = -1;
+    if (bus.begin(kGpioMasterSda, kGpioMasterScl)) {
+        rc = bus.writeReg8(kI2cAddrSc8547, kScRegIntMask, on != 0 ? 0x00u : kScIntAdapter);
+        if (rc == 0) rc = bus.readReg8(kI2cAddrSc8547, kScRegIntMask, &mask);
+        if (rc == 0) rc = bus.readReg8(kI2cAddrSc8547, kScRegIntFlag, &flags);   // reading clears them
+    }
+    bus.end();
+    if (on == 0) {
+        watching = false;
+        return rc == 0 && (flags & kScIntAdapter) != 0u ? 1 : 0;
+    }
+    if (rc != 0 || (mask & kScIntAdapter) != 0u || !pumpLineOpen()) return 0;
+    IODelay(20);
+    watching = !pumpLineLow();
+    return watching ? 1 : 0;
 }
 
 extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {

@@ -41,6 +41,7 @@ void opd2515_touch_post_lock_action(void);
 int  opd2515_touch_ctrl_active(void);
 }
 
+extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" void opd2515_sensors_set_sleep(int sleeping);
 extern "C" void opd2515_penchg_set_screen_on(int on);
 extern "C" void opd2515_flash_set_screen_off(int off);
@@ -397,6 +398,19 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
     }
 }
 
+// The charger was plugged in with the screen off: the screen shows it for some seconds, unless somebody uses the tablet by then.
+constexpr uint32_t kShowPlugMs = 8000u;
+volatile uint64_t gShowPlugAt = 0ULL;
+void showPlugEnd(void) {
+    const uint64_t at = __atomic_load_n(&gShowPlugAt, __ATOMIC_ACQUIRE);
+    if (at == 0ULL) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+    const bool used = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE) > at;
+    if (!used && ns < kShowPlugMs * NSEC_PER_MSEC) return;
+    __atomic_store_n(&gShowPlugAt, 0ULL, __ATOMIC_RELEASE);
+    if (!used) applyScreenOffState(true, "charger shown");
+}
 // A key's interrupt (Opd2515PmicIrq.cpp) wakes the thread below, which then reads the keys until they are all up again.
 volatile uint32_t gKeySeq = 0;
 constexpr uint32_t kKeyFallbackMs = 1000u;   // looks this often anyway, should an interrupt ever get lost
@@ -431,6 +445,7 @@ void buttonPollThread(void *, wait_result_t) {
             gBtn.pressMask = stableMask;
             applyScreenOffState(false, "wake");
         }
+        showPlugEnd();
         gBtn.polls++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
@@ -450,6 +465,7 @@ void buttonPollThread(void *, wait_result_t) {
         if (candCnt >= 2u && candMask != stableMask) {
             uint32_t prev = stableMask;
             stableMask = candMask;
+            __atomic_store_n(&gShowPlugAt, 0ULL, __ATOMIC_RELEASE);   // somebody is there
             gBtn.pressMask = stableMask;
             handleButtonTransition(prev, stableMask, comboUsed);
         }
@@ -739,6 +755,12 @@ extern "C" int opd2515_buttons_sleep_poll(void) {
 extern "C" void opd2515_buttons_wake_by_power(void) {
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
     keyDown();
+}
+
+extern "C" void opd2515_buttons_show_plug(void) {
+    if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_store_n(&gShowPlugAt, mach_absolute_time(), __ATOMIC_RELEASE);
+    opd2515_buttons_wake_by_power();
 }
 
 // Bit 0: the screen is off; above it a count of the changes. Waits while that is still what the caller saw last, up to timeoutMs (0 = no limit).
