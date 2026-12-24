@@ -1314,8 +1314,11 @@ public:
         }
     }
 
-    uint32_t getChgLimitPaused() const {
-        return __atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE);
+    /// Bit 0: at the charge limit; bit 1: running from the battery on request. The pumps go past both switches of the charger, so their
+    /// sessions must end by themselves.
+    uint32_t chargingPaused() const {
+        return (__atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingAtLimit : 0u) |
+               (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingSuspended : 0u);
     }
 
     int getSoccpTemp(int32_t *outCentiC) const {
@@ -1612,8 +1615,8 @@ extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusM
     if (gBattery) gBattery->setFastChgInfo(active, vbusMv, ibusMa);
 }
 
-extern "C" uint32_t opd2515_battery_get_chg_limit_paused(void) {
-    return gBattery ? gBattery->getChgLimitPaused() : 0u;
+extern "C" uint32_t opd2515_battery_charging_paused(void) {
+    return gBattery ? gBattery->chargingPaused() : 0u;
 }
 
 extern "C" int opd2515_battery_get_soccp_temp(int32_t *outCentiC) {
