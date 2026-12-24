@@ -148,6 +148,17 @@ static inline void put32(uint8_t *p, uint32_t v) {
 
 } // namespace
 
+// powerd reads the battery per pack and per bank and looks for these two objects every 250 ms while they are missing. This battery is one
+// pack with one bank.
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+class AppleSmartBatteryBank : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+
 class Opd2515Battery : public IOPMPowerSource {
     OSDeclareDefaultStructors(Opd2515Battery)
 
@@ -626,6 +637,63 @@ class Opd2515Battery : public IOPMPowerSource {
         return weak;
     }
 
+    AppleSmartBatteryPack *pack = nullptr;
+    AppleSmartBatteryBank *bank = nullptr;
+
+    static void put(OSDictionary *d, const char *key, int64_t val) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(val), 64)) {
+            d->setObject(key, n);
+            n->release();
+        }
+    }
+
+    void publishPack(int pct, int mv, int ma, int temp, bool full, bool held) {
+        const auto val = [&](unsigned idx) -> int64_t { return ((validMask >> idx) & 1u) && vals[idx] > 0 ? vals[idx] : 0; };
+        OSDictionary *d = OSDictionary::withCapacity(16);
+        if (!d) return;
+        const int64_t now = val(6) / 1000, whole = val(9) / 1000;
+        put(d, "Temperature", temp);
+        put(d, "VirtualTemperature", temp);
+        put(d, "Voltage", mv);
+        put(d, "StateOfCharge", pct);
+        put(d, "DesignCapacity", val(8) / 1000);
+        put(d, "FullChargeCapacity", whole);
+        put(d, "MaxCapacity", whole);
+        put(d, "NominalChargeCapacity", whole);
+        put(d, "AppleRawMaxCapacity", whole);
+        put(d, "RemainingCapacity", now);
+        put(d, "AppleRawCurrentCapacity", now);
+        put(d, "AverageCurrent", ma);
+        put(d, "InstantAmperage", ma);
+        put(d, "FullyCharged", full ? 1 : 0);
+        put(d, "CycleCount", val(7));
+        if (const OSSymbol *k = OSSymbol::withCString("BatteryData")) { setPSProperty(k, d); k->release(); }
+        if (OSDictionary *c = OSDictionary::withCapacity(1)) {
+            put(c, "NotChargingReason", held ? 1LL << 24 : 0);   // bit 24: held by the charge limit
+            if (const OSSymbol *k = OSSymbol::withCString("ChargerData")) { setPSProperty(k, c); k->release(); }
+            c->release();
+        }
+        const bool fresh = !pack;
+        if (fresh) {
+            AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
+            AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
+            if (p && b && p->init() && b->init() && p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
+                b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
+                pack = p;
+                bank = b;
+            } else {
+                OSSafeReleaseNULL(b);
+                OSSafeReleaseNULL(p);
+            }
+        }
+        if (pack) {
+            pack->setProperty("BatteryData", d);
+            bank->setProperty("BatteryData", d);
+            if (fresh) { pack->registerService(); bank->registerService(); }
+        }
+        d->release();
+    }
+
     void finishCycle() {
         cycles++;
         const auto has = [&](unsigned idx) -> bool { return ((validMask >> idx) & 1u) != 0; };
@@ -722,6 +790,8 @@ class Opd2515Battery : public IOPMPowerSource {
             }
             adapter->release();
         }
+
+        if (has(3) && has(6) && has(9)) publishPack(pct, mv, ma, temp, full, chgLimit.paused);
 
         if (!published && validMask != 0) {
             published = true;
