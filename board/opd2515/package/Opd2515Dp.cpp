@@ -15,6 +15,7 @@
 #include "Opd2515DpProto.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Rproc.h"
+#include "Opd2515Rails.h"
 #include "Opd2515Usb.h"
 
 #include <IOKit/IODeviceMemory.h>
@@ -598,6 +599,7 @@ __attribute__((noinline))
 bool s2PhyPowerOnLocked(int rateIdx, uint8_t lanes, bool reverseOrient) {
     volatile uint8_t *qmp = gDp.wQmp.va;
     const DpPllRateCfg &rc = kDpPllRates[rateIdx];
+    (void)opd2515_rail_need(opd2515_rails::kExtDisplay, 256u, 256u, 0u);   // link clock up to 810 MHz: NOM (dispcc-canoe.c)
 
     // 1. SERDES COM common + rate-specific table
     for (size_t i = 0u; i < sizeof(kSerdesComCommon) / sizeof(kSerdesComCommon[0]); ++i) {
@@ -986,6 +988,7 @@ __attribute__((noinline))
 void s2TeardownLocked(const char *reason) {
     s2AudioOffLocked(reason);
     if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u && !gDp.linkClkOn && !gDp.pixelClkOn) {
+        (void)opd2515_rail_need(opd2515_rails::kExtDisplay, 0u, 0u, 0u);
         return;
     }
     if (gDp.wDp.va && gDp.linkClkOn) {
@@ -1014,6 +1017,7 @@ void s2TeardownLocked(const char *reason) {
     }
     s2PixelClkOffLocked();
     s2LinkClksOffLocked();
+    (void)opd2515_rail_need(opd2515_rails::kExtDisplay, 0u, 0u, 0u);
     if (gDp.wQmp.va) {
         // Keep AUX powered (0x67) if S1 remains active, else S1 teardown powers PHY down (0x02)
         mmioWr32(gDp.wQmp.va, kQmpOffDpPhy + kPhyPdCtl,

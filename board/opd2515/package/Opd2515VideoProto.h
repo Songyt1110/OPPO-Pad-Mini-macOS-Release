@@ -88,7 +88,7 @@ constexpr uint32_t kPllTestCtlU      = 0x30u;
 
 constexpr uint32_t kPllCalL          = 0x48u;
 constexpr uint32_t kPllCfgCtl        = 0x25c400e7u;
-constexpr uint32_t kPllCfgCtlU       = 0x0a8062e0u;
+constexpr uint32_t kPllCfgCtlU       = 0x0a8060e0u; // alor (videocc-canoe.c, video_cc_canoe_fixup_alor); 0x0a8062e0 is canoe's
 constexpr uint32_t kPllCfgCtlU1      = 0xf51dea20u;
 constexpr uint32_t kPllUsrCtl        = 0x00000008u;
 constexpr uint32_t kPllUsrCtlU       = 0x00000002u;

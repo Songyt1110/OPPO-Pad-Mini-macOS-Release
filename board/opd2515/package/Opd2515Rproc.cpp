@@ -43,6 +43,7 @@ extern "C" {
 #include "qcom/ShengAudioReach.h"
 #include "qcom/GeniI2c.h"
 #include "Opd2515Rproc.h"
+#include "Opd2515Rails.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
@@ -4163,6 +4164,37 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     return done ? 0 : -60;
 }
 
+// ---- Rails shared by several blocks (Opd2515Rails.h) ----
+static IOLock *gRailLock;
+static opd2515_rails::State gRails = {{{0u, opd2515_rails::kDisplayLevel, opd2515_rails::kDisplayLevel}, {}, {}, {}}};
+static uint32_t gRailVoted[opd2515_rails::kRails];   // 0: nothing asked for yet, the boot firmware's vote stands
+extern "C" int opd2515_rail_need(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx) {
+    using namespace opd2515_rails;
+    static const char *const names[kRails] = {"mx.lvl", "mxc.lvl", "mmcx.lvl"};
+    if (client >= kClients || !gRailLock) return -22;
+    int rc = 0;
+    IOLockLock(gRailLock);
+    gRails.need[client][kMx] = mx;
+    gRails.need[client][kMxc] = mxc;
+    gRails.need[client][kMmcx] = mmcx;
+    for (uint32_t i = 0u; i < 2u * kRails; ++i) {   // up: the memories first; then down: the logic first
+        const bool up = i < kRails;
+        const uint32_t rail = up ? i : 2u * kRails - 1u - i, want = highest(gRails, rail);
+        if (up ? want <= gRailVoted[rail] : want >= gRailVoted[rail]) continue;
+        uint32_t addr = 0u, idx = 0u;
+        const int r = opd2515_rpmh_arc_vote(names[rail], want, &addr, &idx);
+        if (r == 0) gRailVoted[rail] = want;
+        else rc = r;
+    }
+    IOLockUnlock(gRailLock);
+    return rc;
+}
+extern "C" void opd2515_rail_line(char *out, size_t cap) {
+    using namespace opd2515_rails;
+    snprintf(out, cap, "mx=%u mxc=%u mmcx=%u (mmcx: display %u video %u camera %u ext %u)", gRailVoted[kMx], gRailVoted[kMxc], gRailVoted[kMmcx],
+             gRails.need[kDisplay][kMmcx], gRails.need[kVideo][kMmcx], gRails.need[kCamera][kMmcx], gRails.need[kExtDisplay][kMmcx]);
+}
+
 // ---- Sleep and wake votes (platform sleep, Opd2515Sleep.cpp) ----
 // qcom,tcs-config of drv@2: active TCS 0..2, sleep 3..4, wake 5..6, fast path 7. The firmware sends the sleep set when the last core
 // enters SS3 and the wake set on the way out (Linux rpmh-rsc.c). The table is filled by console commands; the sets are written with
@@ -4711,6 +4743,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd_wifi_fault_init();
     gClientLock = IOLockAlloc();
     gRpmhLock = IOLockAlloc();
+    gRailLock = IOLockAlloc();
     gCmdLock = IOSimpleLockAlloc();
     gCmdApiLock = IOLockAlloc();
     if (!gClientLock || !gRpmhLock || !gCmdLock || !gCmdApiLock) return;

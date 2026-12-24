@@ -21,6 +21,8 @@
 
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
+#include "Opd2515VideoScale.h"
+#include "Opd2515Rails.h"
 #include "QcomIrisDevice.h"
 extern "C" {
 #include "ArmSmmu4KLive.h"
@@ -29,6 +31,7 @@ extern "C" {
 #include "qcom/QcomScm.h"
 void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable as kern.opd2515.cmd
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
@@ -39,6 +42,7 @@ int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
 extern volatile uint32_t iris_media_stats[14];
+extern volatile uint64_t iris_media_work[4];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
@@ -279,8 +283,10 @@ struct VideoPlatform {
     uint32_t bank;
     uint64_t cbOff;
     uint32_t smrIdx[4];
-    bool     rpmhVoted;
     bool     ccInited;
+    uint32_t corner;        // clock level in use (kCorners)
+    uint64_t scaleAt;       // the next look at the load, while the core is powered
+    ScaleState scale;
     bool     ready;
     bool     initSignalled;
     unsigned irqDepth;
@@ -353,6 +359,58 @@ static bool pllLock(uint32_t base, uint32_t lVal, uint32_t alphaVal) {
     return true;
 }
 
+// Off until pllLock: out of reset it takes the values written meanwhile.
+static void pllOff(uint32_t base) {
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u, 0u);
+    mmioWr32(gV.vcc.va, base + kPllOpmode, 0u);
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u << 2, 0u);
+}
+
+// Another rate while it runs and feeds the core (clk-alpha-pll.c, __alpha_pll_trion_set_rate).
+static bool pllRate(uint32_t base, uint32_t lVal, uint32_t alphaVal) {
+    mmioRmw32(gV.vcc.va, base + kPllL, 0xffffu, lVal);
+    mmioWr32(gV.vcc.va, base + kPllAlpha, alphaVal);
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u << 22, 1u << 22);   // latch
+    IODelay(1);
+    const bool taken = (mmioRd32(gV.vcc.va, base + kPllMode) & (1u << 29)) != 0u;
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u << 22, 0u);
+    const bool locked = pollReg(gV.vcc.va, base + kPllMode, 1u << 31, 1u << 31, 20u, 2000u);
+    IODelay(100);
+    return taken && locked;
+}
+
+static bool cornerPlls(const Corner &c) {
+    return pllRate(kVccPll0, c.ctlL, c.ctlAlpha) && pllRate(kVccPll1, c.coreL, c.coreAlpha) && pllRate(kVccPll2, c.coreL, c.coreAlpha);
+}
+
+static volatile uint32_t gCornerPin = kCornerCount;   // video clk <0..4>; kCornerCount: by load. Boot argument opd-video-clk.
+static volatile uint32_t gCornerSwitches, gCornerFails;
+
+// The lock held, the core powered: the rail first on the way up, last on the way down.
+static void setCorner(uint32_t to) {
+    if (to >= kCornerCount || to == gV.corner) return;
+    const Corner &c = kCorners[to];
+    if (to > gV.corner && opd2515_rail_need(opd2515_rails::kVideo, c.level, c.level, 0u) != 0) { gCornerFails = gCornerFails + 1u; return; }
+    if (!cornerPlls(c)) {   // back to the top for good
+        gCornerFails = gCornerFails + 1u;
+        gCornerPin = kTopCorner;
+        (void)opd2515_rail_need(opd2515_rails::kVideo, kCorners[kTopCorner].level, kCorners[kTopCorner].level, 0u);
+        (void)cornerPlls(kCorners[kTopCorner]);
+        gV.corner = kTopCorner;
+        return;
+    }
+    if (to < gV.corner) (void)opd2515_rail_need(opd2515_rails::kVideo, c.level, c.level, 0u);
+    gV.corner = to;
+    gCornerSwitches = gCornerSwitches + 1u;
+}
+
+static void scaleTick(uint64_t now) {
+    const uint64_t cycles = workCycles(iris_media_work[0], iris_media_work[1], iris_media_work[2]);
+    const uint32_t want = scaleStep(gV.scale, static_cast<uint32_t>(now), cycles, iris_media_work[3] * 8u, gV.corner);
+    const uint32_t pin = gCornerPin;
+    setCorner(pin < kCornerCount ? pin : want);
+}
+
 static bool rcgConfig(uint32_t cmdOff, uint32_t srcCfg, uint32_t hidDiv, bool hwCtrl) {
     mmioWr32(gV.vcc.va, cmdOff + 4u, (srcCfg << 8) | (hidDiv & 0x1fu) | (hwCtrl ? (1u << 20) : 0u));
     mmioRmw32(gV.vcc.va, cmdOff, 1u, 1u);
@@ -384,19 +442,15 @@ static void gdscDisable(uint32_t gdscrOff) {
 
 __attribute__((noinline))
 static int opPowerOnController(void *) {
-    if (!gV.rpmhVoted) {
-        uint32_t a1 = 0, i1 = 0, a2 = 0, i2 = 0;
-        int r1 = opd2515_rpmh_arc_vote("mxc.lvl",  256u, &a1, &i1);
-        int r2 = opd2515_rpmh_arc_vote("mmcx.lvl", 256u, &a2, &i2);
-        int r3 = opd2515_rpmh_bcm_vote("MM1", (1u << 30) | (1u << 29) | 1u, 1);
-        if (r1 == 0) native_video_stats[14] |= 2;
-        if (r2 == 0) native_video_stats[14] |= 1;
-        if (r3 == 0) native_video_stats[14] |= 4;
-        if (r1 != 0 || r2 != 0 || r3 != 0) {
-            sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL r1=%d r2=%d r3=%d\r\n", r1, r2, r3);
-            return -EIO;
-        }
-        gV.rpmhVoted = true;
+    // Every start at the top level; scaleTick comes down when the work is known.
+    const Corner &top = kCorners[kTopCorner];
+    const int r1 = opd2515_rail_need(opd2515_rails::kVideo, top.level, top.level, 0u);
+    const int r3 = opd2515_rpmh_bcm_vote("MM1", (1u << 30) | (1u << 29) | 1u, 1);   // each time: the camera takes it back when it stops
+    if (r1 == 0) native_video_stats[14] |= 3;
+    if (r3 == 0) native_video_stats[14] |= 4;
+    if (r1 != 0 || r3 != 0) {
+        sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL rails=%d MM1=%d\r\n", r1, r3);
+        return -EIO;
     }
 
     mmioRmw32(gV.gcc.va, kGccVideoAhbCbcr, 1u, 1u);
@@ -414,12 +468,10 @@ static int opPowerOnController(void *) {
         mmioRmw32(gV.vcc.va, kVccTsXoCbcr,  1u, 1u);
         mmioRmw32(gV.vcc.va, kVccXoCbcr,    1u, 1u);
         // High performance nominal rates for 4K60/120 HEVC decode:
-        // PLL0 = 800 MHz (L=41, alpha=0xaaab -> mvs0c 800 MHz)
-        // PLL1 = 1066 MHz (L=55, alpha=0x8555 -> mvs0/vpp0 div2 = 533 MHz)
-        // PLL2 = 1066 MHz (L=55, alpha=0x8555 -> mvs0b div2 = 533 MHz)
-        if (!pllLock(kVccPll0, 41u, 0xaaabu) ||
-            !pllLock(kVccPll1, 55u, 0x8555u) ||
-            !pllLock(kVccPll2, 55u, 0x8555u)) {
+        // PLL0 = 800 MHz -> mvs0c, PLL1 = 1066 MHz -> mvs0/vpp0 div2 = 533 MHz, PLL2 = 1066 MHz -> mvs0b div2 = 533 MHz (kCorners)
+        if (!pllLock(kVccPll0, top.ctlL, top.ctlAlpha) ||
+            !pllLock(kVccPll1, top.coreL, top.coreAlpha) ||
+            !pllLock(kVccPll2, top.coreL, top.coreAlpha)) {
             native_video_stats[11] = 1;
             return -EIO;
         }
@@ -432,7 +484,16 @@ static int opPowerOnController(void *) {
             return -EIO;
         }
         gV.ccInited = true;
+    } else if (!pllLock(kVccPll0, top.ctlL, top.ctlAlpha) || !pllLock(kVccPll1, top.coreL, top.coreAlpha) ||
+               !pllLock(kVccPll2, top.coreL, top.coreAlpha)) {
+        native_video_stats[11] = 1;
+        return -EIO;
     }
+    gV.corner = kTopCorner;
+    scaleRestart(gV.scale);
+    gV.scaleAt = nowMs() + 1u;
+    __atomic_store_n(&gV.workPending, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(&gV.workPending);
 
     const uint32_t w226 = (2u << 20) | (2u << 16) | (6u << 12);
     if (!gdscEnable(kVccMvs0cGdscr, w226)) { native_video_stats[11] = 3; return -EIO; }
@@ -495,6 +556,12 @@ static void opPowerOffController(void *) {
     mmioRmw32(gV.gcc.va, kGccVideoAxi0Cbcr,    1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0cFreerunCbcr, 1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0FreerunCbcr,  1u << 2, 0u);
+    // Nothing runs from them now: the PLLs stop and the rails are given back (they stayed at NOM for good before).
+    gV.scaleAt = 0;
+    pllOff(kVccPll0);
+    pllOff(kVccPll1);
+    pllOff(kVccPll2);
+    (void)opd2515_rail_need(opd2515_rails::kVideo, 0u, 0u, 0u);
 }
 
 __attribute__((noinline))
@@ -731,7 +798,12 @@ static void workThread(void *, wait_result_t) {
             qcom_iris_core_autosuspend(&gV.core);
             if (!wasSusp && gV.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
         }
+        if (gV.scaleAt && gV.core.powered && now >= gV.scaleAt) {
+            scaleTick(now);
+            gV.scaleAt = now + kScaleTickMs;
+        }
         if (gV.recoveryAt) nextAt = gV.recoveryAt;
+        if (gV.scaleAt && gV.core.powered && (!nextAt || gV.scaleAt < nextAt)) nextAt = gV.scaleAt;
         if (gV.suspendAt && (!nextAt || gV.suspendAt < nextAt)) nextAt = gV.suspendAt;
         IOLockUnlock(gV.lock);
 
@@ -1057,6 +1129,19 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strncmp(line, "video clk", 9) == 0) {   // video clk [auto|0..4]
+        const char *a = line + 9;
+        while (*a == ' ') ++a;
+        if (*a >= '0' && *a < static_cast<char>('0' + kCornerCount)) gCornerPin = static_cast<uint32_t>(*a - '0');
+        else if (*a == 'a') gCornerPin = kCornerCount;
+        char rail[128];
+        opd2515_rail_line(rail, sizeof(rail));
+        const Corner &c = kCorners[gV.corner < kCornerCount ? gV.corner : kTopCorner];
+        sm8845_usbcon_printf("\r\n[video] clk: %s powered=%u level %u: core %u MHz ctl %u MHz, needed %u MHz, switches=%u fails=%u | %s\r\n",
+                             gCornerPin < kCornerCount ? "pinned" : "auto", gV.core.powered ? 1u : 0u, gV.corner, c.coreMhz, c.ctlMhz,
+                             gV.scale.needMhz, gCornerSwitches, gCornerFails, rail);
+        return 1;
+    }
     return 0;
 }
 
@@ -1191,6 +1276,7 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
 
 extern "C" void opd2515_video_init(void) {
     sm8845_usbcon_register_cmd(parseVideoCmd);
+    opd2515_cmd_note(parseVideoCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(videoBootInitThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

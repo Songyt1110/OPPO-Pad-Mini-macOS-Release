@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include "../board/opd2515/package/Opd2515DispIdle.h"
 using namespace opd2515_dispidle;
 constexpr uint32_t kNever = 0xffffffffu;
@@ -48,5 +49,36 @@ int main() {
     State v{}; uint32_t n = 0xffffff00u;
     for (uint32_t i = 0; i < 300u; ++i, n += 12u) w = step(v, n, 1u, kNever, false);
     assert(w.lowRate && w.slowRefresh);
+
+    // A film of 30 or 60 pictures a second: the full rate first, the low rate once it is steady, and it stays there.
+    assert(filmRate(15, 500) == 30u && filmRate(16, 520) == 30u && filmRate(30, 500) == 60u && filmRate(31, 512) == 60u);
+    assert(filmRate(12, 500) == 0u && filmRate(20, 500) == 0u && filmRate(45, 500) == 0u && filmRate(60, 500) == 0u && filmRate(5, 0) == 0u);
+    for (const uint32_t fps : {30u, 60u}) {
+        State z{}; uint32_t at = 5000u, low = 0u, changes = 0u; bool was = false;
+        for (uint32_t i = 0; i < 1000u; ++i, at += 12u) {
+            w = step(z, at, (at - 5000u) * fps / 1000u, kNever, false);
+            assert(!w.slowRefresh);
+            if (w.lowRate && !low) low = at - 5000u;
+            changes += w.lowRate != was; was = w.lowRate;
+        }
+        assert(low >= kLowRateAfterMs && low < 2600u && changes == 1u && w.lowRate);
+        // One late picture is no reason to leave.
+        uint32_t base = (at - 5000u) * fps / 1000u;
+        for (uint32_t i = 0; i < 100u; ++i, at += 12u) { w = step(z, at, (at - 5000u) * fps / 1000u - (i > 50u ? 1u : 0u), kNever, false); assert(w.lowRate); }
+        (void)base;
+        // A touch: the full rate at once, and for as long as there is input.
+        for (uint32_t i = 0; i < 200u; ++i, at += 12u) { w = step(z, at, (at - 5000u) * fps / 1000u, (i % 80u) * 12u, false); assert(!w.lowRate); }
+    }
+    {   // Something else moves on top of a film of 30: the full rate within a few ticks.
+        State z{}; uint32_t at = 5000u, n30 = 0u;
+        for (uint32_t i = 0; i < 400u; ++i, at += 12u) w = step(z, at, n30 = (at - 5000u) * 30u / 1000u, kNever, false);
+        assert(w.lowRate);
+        const uint32_t from = at;
+        for (uint32_t i = 0; i < 30u; ++i, at += 12u) { w = step(z, at, n30 + (at - from) * 60u / 1000u, kNever, false); if (at - from > 230u) assert(!w.lowRate); }
+    }
+    for (const uint32_t fps : {24u, 25u, 45u, 120u}) {   // films that do not come out even at 60 Hz, a game, a scroll: never
+        State z{}; uint32_t at = 5000u;
+        for (uint32_t i = 0; i < 1000u; ++i, at += 12u) { w = step(z, at, (at - 5000u) * fps / 1000u, kNever, false); assert(!w.lowRate); }
+    }
     std::puts("disp_idle_host_test: OK");
 }

@@ -67,6 +67,7 @@ DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 TOUCH_IDLE_HOST_TEST_CPP = ROOT / "tests/touch_idle_host_test.cpp"
 DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
+RAILS_VIDEO_HOST_TEST_CPP = ROOT / "tests/rails_video_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
@@ -619,6 +620,7 @@ def gate_c_host_unit_test(
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("touch_idle_host_test", TOUCH_IDLE_HOST_TEST_CPP),
         ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
+        ("rails_video_host_test", RAILS_VIDEO_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),

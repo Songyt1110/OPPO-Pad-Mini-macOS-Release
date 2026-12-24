@@ -29,6 +29,7 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
 #include "Opd2515DispIdle.h"
+#include "Opd2515Rails.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
@@ -44,6 +45,8 @@ extern "C" int opd2515_dispcold_restore(void);
 extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot);
 extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uint32_t *out_addr, uint32_t *out_idx);
 extern "C" int opd2515_rpmh_raw_vote(uint32_t addr, uint32_t val);
+extern "C" int opd2515_rail_need(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx);
+extern "C" void opd2515_rail_line(char *out, size_t cap);
 extern "C" int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
 static void powerCycle(uint32_t ms);
 static void translationTry(uint32_t how);
@@ -1103,10 +1106,25 @@ int opd2515DpuUsbconCmd(const char *line) {
         if (__atomic_load_n(&gIdleRefreshHz, __ATOMIC_ACQUIRE) == 0u) arefSet(false);
         if (__atomic_load_n(&gIdleRateHz, __ATOMIC_ACQUIRE) == 0u &&
             __atomic_exchange_n(&gIdleLow, 0u, __ATOMIC_ACQ_REL) != 0u) launchWorker(kMaskFpsIdle);
-        sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u | now panel=%u user=%u low=%u slow=%u autoref=0x%08x cnt(slow=%u low=%u high=%u)\r\n",
+        sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u | now panel=%u user=%u low=%u slow=%u autoref=0x%08x film=%u/%u cnt(slow=%u low=%u high=%u)\r\n",
                              gIdleRateHz, gIdleRefreshHz, gFpsCur, gFpsUser, gIdleLow, gArefSlow,
                              gDir.mdss && !gMdssGone ? mmioRd32(gDir.mdss, opd2515_disp::kIntf1TearAutoref) : 0u,
-                             gIdleSlowCnt, gIdleLowCnt, gIdleHighCnt);
+                             gIdleState.film, gIdleState.filmSeen, gIdleSlowCnt, gIdleLowCnt, gIdleHighCnt);
+        return 1;
+    }
+    if (strncmp(arg, "rail", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {   // dpu rail [128..256]: what the display asks of mmcx/mxc
+        uint32_t level = 0;
+        int rc = 0;
+        if (arg[4] == ' ') {
+            if (!parseU32DecOrHex(arg + 5, level) || level < opd2515_rails::kLowSvsD1 || level > opd2515_rails::kTurbo) {
+                sm8845_usbcon_printf("\r\n[dpu] usage: dpu rail [56|64|128|192|256]\r\n");
+                return 1;
+            }
+            rc = opd2515_rail_need(opd2515_rails::kDisplay, level, level, 0u);
+        }
+        char line[128];
+        opd2515_rail_line(line, sizeof(line));
+        sm8845_usbcon_printf("\r\n[dpu] rail: rc=%d %s\r\n", rc, line);
         return 1;
     }
     if (strcmp(arg, "ulps") == 0 || strcmp(arg, "ulps status") == 0) {

@@ -5,7 +5,9 @@
 // autorefresh = every TE, so a still picture is fetched from DRAM and sent 144 times a second, and
 // the panel itself keeps scanning at the selected rate. Two independent savings:
 //   slow refresh  autorefresh only every Nth TE while nothing is flipped (undone by the next flip)
-//   low rate      panel at 60 Hz while there is neither input nor animation
+//   low rate      panel at 60 Hz while there is neither input nor animation, and while the only thing that
+//                 moves is a film of 30 or 60 pictures a second (every picture still shown as long as any
+//                 other; 24 and 25 stay at 120 Hz, where 24 comes out even)
 #pragma once
 #include <stdint.h>
 
@@ -16,7 +18,16 @@ constexpr uint32_t kLowRateAfterMs = 1500u;  // no input and no animation for th
 constexpr uint32_t kInputActiveMs  = 200u;
 constexpr uint32_t kWindowMs       = 100u;   // animation = this many flips inside one window
 constexpr uint32_t kAnimFlips      = 3u;
+constexpr uint32_t kFilmWindowMs   = 500u;   // a film = this rate in each of kFilmWindows windows
+constexpr uint32_t kFilmWindows    = 3u;
+constexpr uint32_t kFilmOverFlips  = 6u;     // this many flips in kWindowMs are more than a film of 30 a second
 constexpr uint32_t kAutorefEnable  = 0x80000000u;
+
+// Flips in a window of a film's rate: 30 or 60, 0 = no film.
+inline uint32_t filmRate(uint32_t flips, uint32_t ms) {
+    const uint32_t perS = ms ? (flips * 1000u + ms / 2u) / ms : 0u;
+    return perS >= 28u && perS <= 32u ? 30u : perS >= 57u && perS <= 63u ? 60u : 0u;
+}
 
 // INTF_TEAR_AUTOREFRESH_CONFIG: bit 31 enable, bits 15:0 TEs per refresh.
 inline uint32_t slowAutoref(uint32_t panelHz, uint32_t refreshHz) {
@@ -33,6 +44,9 @@ struct State {
     uint32_t lastFlips;
     uint32_t lastFlipMs;
     uint32_t lastAnimMs;
+    uint32_t filmStartMs, filmFlips;
+    uint32_t film, filmSeen;   // the rate of the last window and how many windows in a row had it
+    bool     filmMissed;
     bool     init;
     bool     lowRate;
 };
@@ -47,7 +61,7 @@ inline Want step(State &s, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs, 
     if (!s.init) {
         s = {};
         s.init = true;
-        s.winStartMs = s.lastFlipMs = s.lastAnimMs = nowMs;
+        s.winStartMs = s.lastFlipMs = s.lastAnimMs = s.filmStartMs = nowMs;
         s.lastFlips = flips;
     }
     const uint32_t df = flips - s.lastFlips;
@@ -61,13 +75,26 @@ inline Want step(State &s, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs, 
         s.lastFlipMs = nowMs;
         if (s.winFlips >= kAnimFlips) s.lastAnimMs = nowMs;
     }
+    s.filmFlips += df;
+    if (nowMs - s.filmStartMs >= kFilmWindowMs) {
+        const uint32_t rate = filmRate(s.filmFlips, nowMs - s.filmStartMs);
+        if (rate != 0u && rate == s.film) { ++s.filmSeen; s.filmMissed = false; }
+        else if (s.filmSeen >= kFilmWindows && !s.filmMissed) s.filmMissed = true;   // one bad window (a late picture) is forgiven
+        else { s.film = rate; s.filmSeen = rate != 0u ? 1u : 0u; s.filmMissed = false; }
+        s.filmStartMs = nowMs;
+        s.filmFlips = 0u;
+    }
+    if (s.film == 30u && s.winFlips >= kFilmOverFlips) s.filmSeen = 0u;   // something else moves as well
     if (off) { // the panel sleep path owns the hardware
         s.lastAnimMs = nowMs;
+        s.filmSeen = 0u;
         s.lowRate = false;
         return { false, false };
     }
     const bool input = inputAgoMs < kInputActiveMs;
-    if (input || s.lastAnimMs == nowMs) s.lowRate = false;
+    if (input) s.filmSeen = 0u;
+    if (s.filmSeen >= kFilmWindows && inputAgoMs >= kLowRateAfterMs) s.lowRate = true;
+    else if (input || s.lastAnimMs == nowMs) s.lowRate = false;
     else if (inputAgoMs >= kLowRateAfterMs && nowMs - s.lastAnimMs >= kLowRateAfterMs) s.lowRate = true;
     return { !input && inputAgoMs >= kSlowAfterMs && nowMs - s.lastFlipMs >= kSlowAfterMs, s.lowRate };
 }

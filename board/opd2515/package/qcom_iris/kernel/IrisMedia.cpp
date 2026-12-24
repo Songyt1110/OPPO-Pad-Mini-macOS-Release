@@ -21,8 +21,10 @@ extern "C" {
  * firmware failed, [5] its last error, [6] notes dropped at a full ring, [7] the last stream's bit depth word, [8] its coded
  * width << 16 | height, [9] bitstream buffers queued, [10] picture buffers queued, [11] pictures returned with data, [12] buffers
  * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno). */
-extern "C" { extern volatile uint32_t iris_media_stats[14]; }
+/* What the device has done, for the choice of its clock level: 16x16 blocks decoded, encoded, pictures, bitstream bytes. */
+extern "C" { extern volatile uint32_t iris_media_stats[14]; extern volatile uint64_t iris_media_work[4]; }
 volatile uint32_t iris_media_stats[14];
+volatile uint64_t iris_media_work[4];
 
 namespace {
 enum : uint32_t {
@@ -192,7 +194,14 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
     if (f->error) flags |= BufFlagError;
     if (f->keyframe) flags |= BufFlagKeyframe;
     if (f->last) flags |= BufFlagLast;
-    if (f->data_size) iris_media_stats[11] = iris_media_stats[11] + 1;
+    if (f->data_size) {
+        iris_media_stats[11] = iris_media_stats[11] + 1;
+        const uint32_t w = m->encoder ? m->width : m->info.coded_width, h = m->encoder ? m->height : m->info.coded_height;
+        volatile uint64_t &blocks = iris_media_work[m->encoder ? 1 : 0];
+        blocks = blocks + uint64_t((w + 15) / 16) * ((h + 15) / 16);
+        iris_media_work[2] = iris_media_work[2] + 1;
+        if (m->encoder) iris_media_work[3] = iris_media_work[3] + f->data_size;
+    }
     if (f->error) iris_media_stats[12] = iris_media_stats[12] + 1;
     if (f->last && m->draining) {
         m->draining = false;
@@ -695,7 +704,11 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
                         if (!m->inputOn || b->plane.bytesused > need) r = Einval;
                         else if ((cacheSync(memory, b->plane.bytesused), false)) r = Einval;
                         else if (qcom_iris_session_queue_input(&m->iris, b->index, address, need, 0, b->plane.bytesused, uint64_t(b->sec), 0)) r = Eio;
-                        else { slot.queued = true; iris_media_stats[9] = iris_media_stats[9] + 1; }
+                        else {
+                            slot.queued = true;
+                            iris_media_stats[9] = iris_media_stats[9] + 1;
+                            if (!m->encoder) iris_media_work[3] = iris_media_work[3] + b->plane.bytesused;
+                        }
                     } else if (!m->outputOn || (m->iris.sub_state & QcomIrisSubOutputPause)) {
                         slot.queued = true;   /* held until the port streams or the decoder resumes */
                     } else if (qcom_iris_session_queue_output(&m->iris, b->index, address, need)) r = Eio;
