@@ -545,9 +545,13 @@ struct SvoocFsm {
     uint8_t  adjustFailCnt;    // retries exhausted / TX_FAIL count (chip+0x162, max 3)
     uint8_t  overCurrStreak;   // consecutive slow ticks where actual/sent > target
     uint8_t  lowTicks;         // slow ticks at clearly less than the level that is wanted, see kSvoocLowCurrTicks
-    uint8_t  lowAsks;          // times the level was asked for again because of that
     uint8_t  lastCmdHandled;   // previous adapter cmd (for TX_FAIL retry on cmd 0x03)
-    uint8_t  errCount;
+    bool     pumpsOn;          // told by the caller: the master pump runs
+    bool     modelDone;        // the battery curve has been told
+    bool     volAsked;         // the adapter has asked for the battery voltage at least once
+    bool     levelLost;        // the first answer about the current level was not heard
+    uint8_t  badData;          // frames in a row with a command that does not exist
+    uint8_t  badHead;          // frames in a row with a head that does not exist
     uint8_t  replyHead;        // [0x163]: starts 0x1 (SVOOC), falls back 0x6 (VOOC30) -> 0x5 (VOOC20)
     uint8_t  headRetry;        // [0xa1]: starts 3; keeps replyHead across 3 head=5 frames before fallback
     bool     triedVooc30;      // [0x208]: 0 -> try VOOC30 next, 1 -> fall back to VOOC20
@@ -563,6 +567,7 @@ struct SvoocStepOut {
     bool    apAllowFastchg;   // suspend buck, predata=0x2002, master/slave hw_setting(2)
     bool    enableMasterCp;   // cmd 0x02 OK: set master CHG_EN=1
     bool    abortSession;     // fatal error / usb bad / 7 non-0xa8 frames
+    bool    garbled;          // damaged on the wire: not answered
     uint8_t cmdHandled;
 };
 
@@ -583,10 +588,14 @@ static inline void svoocFsmInit(SvoocFsm &s, uint8_t targetLevel100mA) {
 constexpr uint8_t  kSvoocCurrChangeRetries = 5u;   // oplus_voocphy_set_fastchg_current @ 0x201e18
 constexpr uint8_t  kSvoocMaxAdjustFails    = 3u;   // oplus_voocphy_svooc_commu_with_voocphy chip+0x162
 constexpr uint32_t kSvoocOverCurrMarginMa  = 300u; // expect*100 + 300 mA watchdog @ 0x1ff7a8
-// Seen once, 2026-12-24: 1.5 A for the whole session although no limit was in force; a new session gave 3.6 A. The cause is not known. Two ways
-// lead there: raising the level gave up after kSvoocMaxAdjustFails, or the adapter gives less than it was told. Neither was noticed.
-// So the level is told again every 30 s while there is so little.
-constexpr uint8_t  kSvoocLowCurrTicks      = 75u;  // of 400 ms
+// Seen once, 2026-12-24: 1.5 A for the whole session although no limit was in force; a new session gave 3.6 A. The cause is not known. The
+// stock driver does nothing about that; here it is noted in the log, once.
+constexpr uint8_t  kSvoocLowCurrTicks      = 60u;  // of 500 ms
+// The stock driver lets one damaged frame pass, and only between two questions for the voltage while the pumps run (ADAPTER_CHECK_CMD_DATA_TIMES,
+// ADAPTER_CHECK_VOOC_HEAD_TIMES).
+constexpr uint8_t  kSvoocMaxGarbled        = 2u;
+// Frames come every 44..48 ms. After this long without one the stock driver stops the pumps (VOOC_COMMU_EVENT_TIME).
+constexpr uint32_t kSvoocSilenceMs         = 200u;
 
 static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) {
     const uint8_t c = (targetLevel100mA < 10u) ? 10u
@@ -602,42 +611,43 @@ static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) 
     }
 }
 
-// Called when SC8547D VOOC_FLAG reports TX_FAIL (0x08). Mirrors oplus_voocphy_interrupt_handler
-// (0x1fcae8..0x1fcb9c): re-arm 0x7f if the failed TX was our cmd 0x03 reply.
-static inline bool svoocFsmOnTxFail(SvoocFsm &s) {
+// Called when the VOOC flags report TX_FAIL (0x08): the answer came after the adapter's time for it was over. Then the chip has sent its
+// "predata", the battery voltage of the answer before, so nothing is lost. The stock driver (oplus_voocphy_interrupt_handler) only counts that,
+// with two exceptions: before the battery curve is told the handshake starts again, and a new current level that was not heard is told again.
+enum SvoocTxFail : uint8_t { kTxFailCounted = 0, kTxFailLevelAgain, kTxFailRestart };
+static inline SvoocTxFail svoocFsmOnTxFail(SvoocFsm &s, uint8_t flag) {
+    if (!s.modelDone && s.firstFrameOk && (flag == 0x0fu || ((flag == 0x08u || flag == 0x09u) && !s.volAsked))) return kTxFailRestart;
+    if (s.lastCmdHandled == 0x03u && s.adjustState == 0u && !s.volAsked) s.levelLost = true;   // starts again, see cmd 0x01
     if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
         s.adjustState = 0u;
         if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.adjustFailCnt++;
             if (s.adjustFailCnt <= kSvoocMaxAdjustFails) {
                 s.currChangeReq = kSvoocCurrChangeRetries;
-                return true;
+                return kTxFailLevelAgain;
             }
         }
     }
-    return false;
+    return kTxFailCounted;
 }
 
-// Closed-loop current-change watchdog (call on 400 ms slow tick while masterCpOn).
+// True once when far less current than wanted has been arriving for half a minute.
+static inline bool svoocFsmLowCurrent(SvoocFsm &s, uint32_t totalIbusMa) {
+    if (s.sentCurrLevel == 0u || s.targetCurrLevel < 15u || totalIbusMa >= static_cast<uint32_t>(s.targetCurrLevel) * 60u) {
+        s.lowTicks = 0u;
+        return false;
+    }
+    if (s.lowTicks > kSvoocLowCurrTicks) return false;
+    return ++s.lowTicks == kSvoocLowCurrTicks;
+}
+
+// Closed-loop current-change watchdog (call on the slow tick while masterCpOn).
 // Re-arms 0x7f if the adapter ignored previous retries or measured IBUS stays > target + 300 mA.
 // Returns true when 0x7f was re-armed; sets *outStuck=true if retries are exhausted while
 // trying to taper DOWN (caller should safely teardown to prevent overheating).
 static inline bool svoocFsmPollCurrWatchdog(SvoocFsm &s, uint32_t totalIbusMa, bool *outStuck = nullptr) {
     if (outStuck) *outStuck = false;
     if (s.sentCurrLevel == 0u) return false;
-    if (s.targetCurrLevel >= 15u && totalIbusMa < static_cast<uint32_t>(s.targetCurrLevel) * 60u) {
-        if (++s.lowTicks >= kSvoocLowCurrTicks) {
-            s.lowTicks = 0u;
-            if (s.lowAsks < 255u) s.lowAsks++;
-            s.adjustFailCnt = 0u;
-            s.adjustState = 0u;
-            s.overCurrStreak = 0u;
-            s.currChangeReq = kSvoocCurrChangeRetries;
-            return true;
-        }
-    } else {
-        s.lowTicks = 0u;
-    }
     if (s.currChangeReq > 0u) {
         s.overCurrStreak = 0u;
         return false;
@@ -665,6 +675,14 @@ static inline bool svoocFsmPollCurrWatchdog(SvoocFsm &s, uint32_t totalIbusMa, b
         *outStuck = true;
     }
     return false;
+}
+
+// A damaged frame. It gets no answer: the chip then sends the voltage of the answer before by itself. An invented answer is worse than none,
+// 0x00 for one would say "the battery is at 3.4 V", and the adapter, which knows its own voltage, concludes that the cable is bad.
+static inline void svoocFsmGarbled(SvoocFsm &s, uint8_t &count, SvoocStepOut &out) {
+    out.garbled = true;
+    if (count < 255u) count++;
+    if (!s.pumpsOn || s.lastCmdHandled != 0x01u || count >= kSvoocMaxGarbled || s.adjustState == 1u) out.abortSession = true;
 }
 
 static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16,
@@ -711,8 +729,10 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
             s.replyHead = 0x5u;
         }
     } else {
+        svoocFsmGarbled(s, s.badHead, out);
         return out;
     }
+    s.badHead = 0u;
     const uint8_t mesg = static_cast<uint8_t>((rx >> (moveHead ? 0u : 1u)) & 0x0fu);
     s.rxFrames++;
     if (s.lastCmdHandled == 0x03u && s.adjustState == 2u) {
@@ -727,8 +747,13 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     out.cmdHandled = s.askCmd;
 
     uint8_t payload7 = 0x00u;
-    bool doSend = true;
     const uint8_t cmd = s.askCmd;
+    if (cmd == 0x00u || cmd == 0x0eu || cmd == 0x0fu) {
+        svoocFsmGarbled(s, s.badData, out);
+        s.lastCmdHandled = cmd;
+        return out;
+    }
+    s.badData = 0u;
 
     if (cmd == 0x04u) { // ASK_FASTCHG_ORNOT (0x1ff0f4..0x200988, bidirect=0, parallel=0)
         s.cmd04Seen = true;
@@ -798,6 +823,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
             payload7 = kSvoocBattCurvePayload[s.curveStep - 1u];
             if (s.curveStep == 1u) {
                 s.fastchgAllow = (s.adapterModel != 0u && hostAllowFastchg);
+                s.modelDone = true;
                 s.needPredata = true;
                 s.askCmd = 0xffu;
             }
@@ -819,7 +845,8 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         if (s.adjustState == 1u) s.adjustState = 2u;
         payload7 = svoocEncodeCurrPayload(s.targetCurrLevel);
     } else if (cmd == 0x01u) { // GET_BATT_VOL (heartbeat)
-        s.errCount = 0u;       // a good frame: the garbled ones before it were single hits, as in the stock driver
+        if (!s.volAsked && s.levelLost) out.abortSession = true;
+        s.volAsked = true;
         if (s.currChangeReq > 0u && s.adjustFailCnt <= kSvoocMaxAdjustFails) {
             s.currChangeReq--;
             s.adjustState = 1u;
@@ -833,15 +860,7 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
         out.writePredataSame = true;
     } else if (cmd == 0x09u) { // TELL_USB_BAD
         out.abortSession = true;
-        payload7 = 0x00u;
-    } else if (cmd == 0x0au) { // NOP
-        s.errCount = 0u;
-        payload7 = 0x00u;
-    } else if (cmd == 0x00u || cmd == 0x0eu || cmd == 0x0fu) {
-        s.errCount++;
-        if (s.errCount >= 3u) out.abortSession = true;
-        payload7 = 0x00u;
-    }
+    }                          // everything else, 0x0a "nothing" among them: an empty answer
 
     // Mutually exclusive step decrement before sending (oplus_voocphy_send_mesg_to_adapter @ 0x200b18)
     if (s.identStep > 0u) s.identStep--;
@@ -849,12 +868,10 @@ static inline SvoocStepOut svoocFsmOnRx(SvoocFsm &s, uint8_t rx, uint16_t rand16
     else if (s.curveStep > 0u) s.curveStep--;
 
     s.lastCmdHandled = cmd;
-    if (doSend) {
-        out.sendTx = true;
-        // SC8547D + OPPO 67W (model=0x24) wire-verified: even when SC8547D RX is shifted
-        // right by 1 bit (e.g. 0x4c/0x41), the adapter samples our TX unshifted (moveHead=false).
-        encodeVoocTx(s.replyHead, payload7, false, &out.reg2c, &out.reg2d);
-    }
+    out.sendTx = true;
+    // SC8547D + OPPO 67W (model=0x24) wire-verified: even when SC8547D RX is shifted
+    // right by 1 bit (e.g. 0x4c/0x41), the adapter samples our TX unshifted (moveHead=false).
+    encodeVoocTx(s.replyHead, payload7, false, &out.reg2c, &out.reg2d);
     return out;
 }
 
@@ -893,35 +910,62 @@ constexpr int32_t  kSafeReenterMinTempCentiC = 700;   //  7.00 C (2.0 C hysteres
 constexpr int32_t  kSafeReenterMaxTempCentiC = 4000;  // 40.00 C (5.0 C hysteresis)
 constexpr uint32_t kSafeMinVbatMv            = 3200u;
 constexpr uint32_t kSafeMaxVbatMv            = 4560u;
+constexpr uint32_t kSafeMaxPumpVbatMv        = 4650u; // the pump's own reading, only a second opinion
+constexpr int32_t  kSvoocMaxIbatMa           = 13600; // the stock driver's limits for the battery current, for 7 s:
+constexpr int32_t  kSvoocMinIbatMa           = -3000; // too much, or empties while it should charge
+constexpr uint8_t  kSvoocOddCurrTicks        = 14u;   // of 500 ms
 constexpr uint32_t kSafeMaxSocPct            = 90u;
 constexpr uint8_t  kMaxNoHandshakeRetries    = 3u;
 
-// What the cable in use carries. The adapter withdraws (TELL_USB_BAD) or the serial link on D+/D- breaks down when the current is too much for
-// the cable. The stock driver then charges without fast charging until the next plug; here the current is lowered first, once or twice.
-constexpr uint8_t  kSvoocLinkMinLevel  = 15u;      // 1.5 A: below that ordinary charging is as good
-constexpr uint32_t kSvoocLinkGoodMs    = 60000u;   // a session that lasted: its end says nothing about the cable, the first time
-constexpr uint32_t kSvoocLinkUnplugMs  = 3500u;    // without VBUS for longer: another plug, not the adapter's own restart
-constexpr uint32_t kSvoocLinkHoldMs    = 6000u;    // the adapter restarts and shakes hands again: still plugged in
-constexpr uint32_t kSvoocLinkSettleMs  = 8000u;    // a young session, the gauge has not seen the current yet
+// When a fast session ends badly the adapter takes VBUS away for a moment and begins anew. The stock driver (state_keep.c and
+// vooc_disconnect_detection.c in OPPO's published source, both switched on in this tablet's device tree) looks at the plug's own contact then:
+// as long as it says "plugged in" and VBUS is back within 3 s the tablet stays "charging" for the user, and every such return counts. The more
+// of them, the less current is asked for, two tries each; at last fast charging is left alone until the plug is pulled. Six minutes without
+// one and the count begins at zero.
+constexpr uint32_t kSvoocKeepMaxMs    = 3000u;
+constexpr uint32_t kSvoocKeepForgetMs = 360000u;
+constexpr uint32_t kSvoocSettleMs     = 8000u;     // a session is beginning, the gauge has not seen the current yet
+constexpr uint8_t  kSvoocKeepOff      = 14u;
+static constexpr uint8_t kSvoocKeepLevel[kSvoocKeepOff] = { 0u, 0u, 70u, 70u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u };   // 100 mA, 0 = no limit
 
-struct SvoocLinkState {
-    uint8_t cap;        // highest level for this plug (100 mA), 0 = no limit found
-    bool    off;        // ordinary charging until the next plug
-    bool    forgiven;   // one end after a long good session has been let pass
+struct SvoocKeep {
+    uint8_t  returns;    // times VBUS came back with the plug still in
+    bool     kept;       // VBUS is away, the plug still in
+    uint64_t lostMs;     // since when VBUS is away, 0 = it is there
+    uint64_t backMs;     // the last such return
 };
 
-// The link failed at carriedMa (both pumps) while level was asked for.
-static inline void svoocLinkFailed(SvoocLinkState &l, uint32_t carriedMa, uint8_t level, uint64_t lastedMs) {
-    if (lastedMs >= kSvoocLinkGoodMs && !l.forgiven) { l.forgiven = true; return; }
-    const uint32_t half = carriedMa / 200u;                          // half of what it failed at ...
-    const uint32_t less = static_cast<uint32_t>(level) * 3u / 4u;    // ... and clearly less than what was asked for
-    const uint32_t next = (half < less) ? half : less;
-    if (next < kSvoocLinkMinLevel) { l.off = true; return; }
-    l.cap = static_cast<uint8_t>(next);
+enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged };
+
+// contact: 1 = plugged in, 0 = not, -1 = not known. fast: a fast session has begun since the plug was put in.
+static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now) {
+    if (online && k.lostMs == 0ULL) return kKeepNone;
+    if (!online && k.lostMs == 0ULL) {
+        k.lostMs = (now != 0ULL) ? now : 1ULL;
+        k.kept = fast && contact != 0;
+        if (k.kept) return kKeepLost;
+    } else if (!k.kept) {            // the unplugging has been told already
+        if (online) k.lostMs = 0ULL;
+        return kKeepNone;
+    } else if ((now - k.lostMs) <= kSvoocKeepMaxMs && (online || contact != 0)) {
+        if (!online) return kKeepNone;
+        k.lostMs = 0ULL;
+        k.kept = false;
+        if (k.backMs != 0ULL && (now - k.backMs) > kSvoocKeepForgetMs) k.returns = 0u;
+        k.backMs = now;
+        if (k.returns < 255u) k.returns++;
+        return kKeepBack;
+    }
+    k.kept = false;
+    k.returns = 0u;
+    k.backMs = 0ULL;
+    if (online) k.lostMs = 0ULL;
+    return kKeepUnplugged;
 }
 
-static inline uint8_t svoocLinkLimit(const SvoocLinkState &l, uint8_t level) {
-    return (l.cap != 0u && l.cap < level) ? l.cap : level;
+static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
+    const uint8_t cap = (returns < kSvoocKeepOff) ? kSvoocKeepLevel[returns] : kSvoocKeepLevel[kSvoocKeepOff - 1u];
+    return (cap != 0u && cap < level) ? cap : level;
 }
 
 // Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
@@ -1035,6 +1079,16 @@ static inline uint8_t evalSvoocCgcl(CgclState &st, int32_t shellDeciC) {
     return kSvoocCgclTable[st.idx].ibusLevel;
 }
 
+// Above 75 % and 85 % the stock driver lets the heat limit rise again only so far, so that the current does not swing up and down near the end
+// (oplus,cp_cooldown_limit_percent_75 = 3.0 A, _85 = 2.0 A).
+static inline uint8_t svoocHoldThermalCap(uint8_t &last, uint8_t cap, uint32_t socPct) {
+    const uint8_t floor = (socPct > 85u) ? 20u : (socPct > 75u) ? 30u : 0u;
+    if (floor == 0u) { last = cap; return cap; }
+    if (cap > last) cap = last;
+    last = (cap > floor) ? cap : floor;
+    return cap;
+}
+
 // Cap SuperVOOC current under elevated SoC/shell thermal pressure (0..3 from Opd2515ThermalPower).
 // Aligns with oplus_spec,cool_down_vooc_curr_ma (live.dts:38272: 1200..3000 mA).
 static inline uint8_t thermalPressureMaxLevel(uint8_t pressure) {
@@ -1044,116 +1098,118 @@ static inline uint8_t thermalPressureMaxLevel(uint8_t pressure) {
     return 61u;
 }
 
-// Stock OPD2515 svooc_charge_strategy 5-tuple table (capture/live.dts:24452-24453, normal_low/high).
-// Captures time-limited peak burst tiers (60/60/120/240s) and duplicate-voltage monotonic step-downs.
+// Stock charging curves, "svooc_charge_strategy" of this tablet's device tree. The stock driver chooses one when a session starts, by the
+// temperature and the state of charge at that moment, and from then on goes down row by row: when the gauge's voltage is above the row's (four
+// readings in a row, one every 500 ms) or the row's time is over. The state of charge is not looked at again: a battery that is plugged in
+// at 30 % still gets the row that its voltage allows at 60 %.
 struct SvoocCurveRow {
     uint16_t vbatMv;
     uint8_t  ibusLevel; // 100 mA/unit
-    uint8_t  exitFlag;
-    uint16_t timeSec;   // 0 = unlimited (step by voltage only)
+    uint8_t  ticks;     // of 500 ms, 0 = only the voltage counts
 };
 
-constexpr uint8_t kSvoocCurveRows = 14u;
-static constexpr SvoocCurveRow kSvoocNormalCurve[kSvoocCurveRows] = {
-    { 4150u, 61u, 0u,  60u }, // 0x1036, 0x3d, 60s
-    { 4150u, 60u, 0u,  60u }, // 0x1036, 0x3c, 60s
-    { 4230u, 56u, 0u, 120u }, // 0x1086, 0x38, 120s
-    { 4230u, 55u, 0u, 240u }, // 0x1086, 0x37, 240s
-    { 4230u, 50u, 0u,   0u }, // 0x1086, 0x32
-    { 4510u, 45u, 0u,   0u }, // 0x119e, 0x2d
-    { 4510u, 40u, 0u,   0u }, // 0x119e, 0x28
-    { 4510u, 35u, 0u,   0u }, // 0x119e, 0x23
-    { 4510u, 30u, 0u,   0u }, // 0x119e, 0x1e
-    { 4540u, 29u, 0u,   0u }, // 0x11bc, 0x1d
-    { 4540u, 25u, 0u,   0u }, // 0x11bc, 0x19
-    { 4540u, 20u, 0u,   0u }, // 0x11bc, 0x14
-    { 4540u, 15u, 0u,   0u }, // 0x11bc, 0x0f
-    { 4550u, 10u, 1u,   0u }, // 0x11c6, 0x0a (exit)
+enum SvoocTempBand : uint8_t { kBandCool = 0, kBandLittleCool, kBandLittleCoolHigh, kBandNormalLow, kBandNormalHigh, kBandWarm, kSvoocBands };
+
+static constexpr SvoocCurveRow kSvoocRows[] = {
+    { 4150u, 29u, 0u }, { 4150u, 25u, 0u }, { 4150u, 20u, 0u }, { 4500u, 17u, 0u }, { 4500u, 15u, 0u }, { 4510u, 10u, 0u },   // cool
+    { 4150u, 37u, 0u }, { 4150u, 35u, 0u }, { 4150u, 30u, 0u }, { 4230u, 29u, 0u }, { 4230u, 25u, 0u }, { 4230u, 20u, 0u },   // little cool
+    { 4540u, 17u, 0u }, { 4540u, 15u, 0u }, { 4550u, 10u, 0u },
+    { 4150u, 61u, 0u }, { 4150u, 60u, 0u }, { 4230u, 56u, 0u }, { 4230u, 55u, 0u }, { 4230u, 50u, 0u }, { 4510u, 45u, 0u },   // little cool, high
+    { 4510u, 40u, 0u }, { 4510u, 35u, 0u }, { 4510u, 30u, 0u }, { 4540u, 29u, 0u }, { 4540u, 25u, 0u }, { 4540u, 20u, 0u },
+    { 4540u, 15u, 0u }, { 4550u, 10u, 0u },
+    { 4150u, 61u, 60u }, { 4150u, 60u, 60u }, { 4230u, 56u, 120u }, { 4230u, 55u, 240u }, { 4230u, 50u, 0u }, { 4510u, 45u, 0u }, // normal
+    { 4510u, 40u, 0u }, { 4510u, 35u, 0u }, { 4510u, 30u, 0u }, { 4540u, 29u, 0u }, { 4540u, 25u, 0u }, { 4540u, 20u, 0u },
+    { 4540u, 15u, 0u }, { 4550u, 10u, 0u },
+    { 4120u, 20u, 0u }, { 4120u, 15u, 0u }, { 4130u, 10u, 0u },                                                                 // warm
 };
+
+struct SvoocCurveBand {
+    int16_t  fromCentiC;       // up to the next band's
+    uint8_t  first, last;      // rows of kSvoocRows
+    uint8_t  start[6];         // first row (from "first") by state of charge: <=20, <=35, <=55, <=75, <=85, <=90 %
+    uint16_t fullOnceMv;       // "oplus_spec,full_voltage": one reading above ends the session ...
+    uint16_t fullMv;           // ... or six above this one
+};
+
+// In the normal_high band the device tree ends one row earlier, at 1.5 A.
+static constexpr SvoocCurveBand kSvoocCurves[kSvoocBands] = {
+    {  500,  0u,  5u, { 0u, 0u, 1u, 4u,  4u,  5u }, 4520u, 4510u },
+    { 1200,  6u, 14u, { 0u, 0u, 0u, 4u,  5u,  7u }, 4560u, 4550u },
+    { 1600, 15u, 28u, { 0u, 0u, 6u, 8u, 10u, 11u }, 4560u, 4550u },
+    { 2100, 29u, 42u, { 0u, 0u, 0u, 8u,  8u, 11u }, 4560u, 4550u },
+    { 3500, 29u, 41u, { 0u, 0u, 0u, 7u,  8u, 10u }, 4560u, 4550u },
+    { 4400, 43u, 45u, { 0u, 0u, 0u, 2u,  2u,  2u }, 4140u, 4130u },
+};
+
+constexpr uint32_t kSvoocCurveTickMs    = 500u;
+constexpr uint32_t kSvoocCurveOverMa    = 1000u;   // TARGET_VOL_OFFSET_THR: with more current than told the voltage says nothing
+constexpr int32_t  kSvoocBandHystCentiC = 100;     // VOOC_TEMP_RANGE_THD
 
 struct SvoocCurveState {
-    uint8_t  idx;
-    uint8_t  trigStreak; // 4 consecutive triggers before stepping down (oplus_chg_v2 @ 0x202228)
-    uint32_t rowElapsedMs;
+    uint8_t  band;
+    uint8_t  row;        // in kSvoocRows
+    uint8_t  streak;     // readings in a row that say "next row"
+    uint8_t  fullStreak;
+    uint16_t ticks;      // spent in this row
+    uint32_t restMs;
 };
 
-static inline void svoocCurveInit(SvoocCurveState &st, uint8_t initMaxLevel) {
-    st = {};
-    while (st.idx + 1u < kSvoocCurveRows && kSvoocNormalCurve[st.idx].ibusLevel > initMaxLevel) {
-        st.idx++;
-    }
+static inline uint8_t svoocTempBand(int32_t batCentiC) {
+    uint8_t b = 0u;
+    while (b + 1u < kSvoocBands && batCentiC >= kSvoocCurves[b + 1u].fromCentiC) b++;
+    return b;
 }
 
-// Advance monotonic cell voltage/time curve. Returns current limit (100 mA/unit), or 0 on exit.
-static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv,
-                                     uint32_t dtMs, bool normalHigh) {
-    const uint8_t lastIdx = normalHigh ? (kSvoocCurveRows - 2u) : (kSvoocCurveRows - 1u);
-    if (st.idx > lastIdx) st.idx = lastIdx;
-    const SvoocCurveRow &r = kSvoocNormalCurve[st.idx];
-    if (r.timeSec > 0u) {
-        st.rowElapsedMs += dtMs;
+static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return kSvoocRows[st.row].ibusLevel; }
+
+// Highest level (100 mA) that a session may begin with, 0 = no fast charging now.
+static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv) {
+    st = {};
+    if (socPct > kSafeMaxSocPct || batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
+    st.band = svoocTempBand(batCentiC);
+    const SvoocCurveBand &b = kSvoocCurves[st.band];
+    if (vbatMv > b.fullMv) return 0u;
+    const uint8_t s = (socPct <= 20u) ? 0u : (socPct <= 35u) ? 1u : (socPct <= 55u) ? 2u : (socPct <= 75u) ? 3u : (socPct <= 85u) ? 4u : 5u;
+    st.row = static_cast<uint8_t>(b.first + b.start[s]);
+    while (st.row < b.last && vbatMv > kSvoocRows[st.row].vbatMv) st.row++;
+    return svoocCurveLevel(st);
+}
+
+// The temperature has left the band: choose again, as the stock driver does by starting the session anew. The two normal bands count as one.
+static inline bool svoocCurveBandLeft(const SvoocCurveState &st, int32_t batCentiC) {
+    const uint8_t now = svoocTempBand(batCentiC);
+    const uint8_t lo = (st.band == kBandNormalHigh) ? static_cast<uint8_t>(kBandNormalLow) : st.band;
+    const uint8_t hi = (st.band == kBandNormalLow) ? static_cast<uint8_t>(kBandNormalHigh) : st.band;
+    if (now > hi) return true;
+    return now < lo && batCentiC < kSvoocCurves[lo].fromCentiC - kSvoocBandHystCentiC;
+}
+
+// Level for now (100 mA), 0 = full. vbatMv is the gauge's.
+static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint32_t ibusMa, uint32_t dtMs) {
+    const SvoocCurveBand &b = kSvoocCurves[st.band];
+    st.restMs += dtMs;
+    if (st.restMs < kSvoocCurveTickMs) return svoocCurveLevel(st);
+    st.restMs = (st.restMs < 2u * kSvoocCurveTickMs) ? st.restMs - kSvoocCurveTickMs : 0u;
+    if (vbatMv > b.fullOnceMv) return 0u;
+    if (vbatMv > b.fullMv) {
+        if (++st.fullStreak > 5u) return 0u;
+    } else {
+        st.fullStreak = 0u;
     }
-    const uint16_t cutoffVbat = (st.idx == lastIdx) ? 4550u : r.vbatMv;
-    const bool voltHit = (vbatMv > cutoffVbat);
-    const bool timeHit = (r.timeSec > 0u && st.rowElapsedMs >= static_cast<uint32_t>(r.timeSec) * 1000u);
-    if (voltHit || timeHit) {
-        if (st.trigStreak < 255u) st.trigStreak++;
-        if (st.trigStreak >= 4u) {
-            st.trigStreak = 0u;
-            st.rowElapsedMs = 0u;
-            if (st.idx >= lastIdx) return 0u;
-            st.idx++;
+    if (st.row >= b.last) return svoocCurveLevel(st);
+    const SvoocCurveRow &r = kSvoocRows[st.row];
+    if (st.ticks < 0xffffu) st.ticks++;
+    const bool volt = vbatMv > r.vbatMv && ibusMa < static_cast<uint32_t>(r.ibusLevel) * 100u + kSvoocCurveOverMa;
+    if (volt || (r.ticks != 0u && st.ticks >= r.ticks)) {
+        if (++st.streak > 3u) {
+            st.streak = 0u;
+            st.ticks = 0u;
+            st.row++;
         }
     } else {
-        st.trigStreak = 0u;
+        st.streak = 0u;
     }
-    return kSvoocNormalCurve[st.idx].ibusLevel;
-}
-
-// Stock OPD2515 svooc_charge_strategy (capture/live.dts:24402-24506).
-// Returns max SuperVOOC input current level (100 mA/unit, 10..61), or 0 if out of envelope.
-// SOC bands: <35, 35..54, 55..74, 75..84, 85..89 (oplus_spec,soc_range = 0,20,35,55,75,85,90).
-// Temp bands (centi-C, exclusive upper bounds verified in oplus_voocphy_get_soc_and_temp @ 0x1fc768):
-//   [500,1200) cool, [1200,1600) little_cool, [1600,2100) little_cool_high,
-//   [2100,3500) normal_low, [3500,4400) normal_high, [4400,4500] warm (capped at kSafeMaxTempCentiC).
-static inline uint8_t svoocCurveMaxLevel(uint32_t socPct, int32_t batCentiC, uint32_t vbatMv) {
-    if (socPct >= kSafeMaxSocPct) return 0u;
-    if (batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
-    if (vbatMv >= kSafeMaxVbatMv) return 0u;
-
-    // 1. Base ceiling from SOC x temperature band (live.dts strategy_soc_*_to_*)
-    uint8_t lvl = 10u;
-    if (batCentiC < 1200) { // cool (5..12 C)
-        lvl = (socPct < 35u) ? 29u : (socPct < 55u) ? 25u : (socPct < 85u) ? 15u : 10u;
-    } else if (batCentiC < 1600) { // little_cool (12..16 C)
-        lvl = (socPct < 55u) ? 37u : (socPct < 75u) ? 25u : (socPct < 85u) ? 20u : 15u;
-    } else if (batCentiC < 2100) { // little_cool_high (16..21 C)
-        lvl = (socPct < 35u) ? 61u : (socPct < 55u) ? 40u : (socPct < 75u) ? 30u : (socPct < 85u) ? 25u : 20u;
-    } else if (batCentiC < 3500) { // normal_low (21..35 C)
-        lvl = (socPct < 55u) ? 61u : (socPct < 85u) ? 30u : 20u;
-    } else if (batCentiC < 4400) { // normal_high (35..44 C; thermal throttling handled by cgcl above 38 C shell)
-        lvl = (socPct < 55u) ? 61u : (socPct < 75u) ? 35u : (socPct < 85u) ? 30u : 25u;
-    } else { // warm (44..45 C)
-        lvl = (socPct < 55u) ? 20u : 10u;
-    }
-
-    // 2. Voltage taper thresholds (0x1036=4150, 0x1086=4230, 0x119e=4510, 0x11bc=4540, 0x11c6=4550 mV)
-    uint8_t vCap = 61u;
-    if (batCentiC >= 4400) {
-        if (vbatMv > 4130u) return 0u;       // 0x1022
-        if (vbatMv > 4120u) vCap = 10u;      // 0x1018
-    } else if (vbatMv > 4550u) {
-        return 0u;                           // 0x11c6 cutoff -> hand back to PMIC trickle
-    } else if (vbatMv > 4540u) {
-        vCap = (batCentiC >= 3500) ? 15u : 10u;
-    } else if (vbatMv > 4510u) {
-        vCap = 29u;                          // 0x119e..0x11bc
-    } else if (vbatMv > 4230u) {
-        vCap = 45u;                          // 0x1086..0x119e (0x2d = 4.5A)
-    } else if (vbatMv > 4150u) {
-        vCap = 56u;                          // 0x1036..0x1086 (0x38 = 5.6A)
-    }
-    return (lvl < vCap) ? lvl : vCap;
+    return svoocCurveLevel(st);
 }
 
 // Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
@@ -1204,7 +1260,7 @@ static inline SafetyReject checkFastChgSafety(bool usbOnline, uint32_t chgType,
     if (requiresDpdmSwitch && isUsbDataHostType(chgType)) return kSafeRejectUsbHost;
     if (batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return kSafeRejectTemp;
     if (vbatMv < kSafeMinVbatMv || vbatMv > kSafeMaxVbatMv) return kSafeRejectVbat;
-    if (socPct >= kSafeMaxSocPct) return kSafeRejectSoc;
+    if (socPct > kSafeMaxSocPct) return kSafeRejectSoc;
     if (cpFaultMask != 0u) return kSafeRejectCpFault;
     if (limitPaused) return kSafeRejectLimitPaused;
     return kSafeOk;

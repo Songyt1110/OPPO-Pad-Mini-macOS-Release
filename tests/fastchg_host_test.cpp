@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 
 #include "../board/opd2515/package/Opd2515FastChgProto.h"
 
@@ -262,7 +263,7 @@ static void testSuperVoocCodecAndIdent(void) {
     o = svoocFsmOnRx(fsm, mkSvooc(0x03u), 0, 8150, 4000, 4000, 0, true);
     assert(o.reg2c == 0x02u && o.reg2d == 35u && fsm.adjustState == 2u);
     // TX_FAIL on cmd 0x03 re-arms 0x7f with 5 retries and increments adjustFailCnt
-    assert(svoocFsmOnTxFail(fsm));
+    assert(svoocFsmOnTxFail(fsm, 0x0au) == kTxFailLevelAgain);
     assert(fsm.currChangeReq == 5u && fsm.adjustFailCnt == 1u && fsm.adjustState == 0u);
     o = svoocFsmOnRx(fsm, mkSvooc(0x01u), 0, 8150, 4000, 4000, 0, true);
     assert(o.reg2d == 0x7fu);
@@ -294,23 +295,16 @@ static void testSuperVoocCodecAndIdent(void) {
     }
     assert(stuck);
 
-    // Far less than wanted: told again every 30 s, also after raising the level was given up. Enough current: left alone.
-    for (int given_up = 0; given_up < 2; ++given_up) {
-        svoocFsmInit(fsm, 61u);
-        fsm.sentCurrLevel = given_up ? 15u : 61u;
-        fsm.adjustFailCnt = given_up ? static_cast<uint8_t>(kSvoocMaxAdjustFails + 1u) : 0u;
-        for (int round = 1; round <= 3; ++round) {
-            for (uint32_t t = 1; t < kSvoocLowCurrTicks; ++t) assert(!svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
-            assert(svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
-            assert(fsm.lowAsks == round && fsm.currChangeReq == kSvoocCurrChangeRetries && fsm.adjustFailCnt == 0u);
-            fsm.currChangeReq = 0u;
-            if (given_up) fsm.adjustFailCnt = static_cast<uint8_t>(kSvoocMaxAdjustFails + 1u);
-        }
+    // Far less than wanted for half a minute: noted once, the level is not told again.
+    svoocFsmInit(fsm, 61u);
+    fsm.sentCurrLevel = 61u;
+    uint32_t noted = 0u;
+    for (int t = 0; t < 400; ++t) {
+        if (svoocFsmLowCurrent(fsm, 1530u)) noted++;
+        assert(!svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
     }
-    svoocFsmInit(fsm, 35u);
-    fsm.sentCurrLevel = 35u;
-    for (int t = 0; t < 1000; ++t) assert(!svoocFsmPollCurrWatchdog(fsm, 3600u, &stuck));
-    assert(fsm.lowAsks == 0u);
+    assert(noted == 1u && fsm.currChangeReq == 0u);
+    assert(!svoocFsmLowCurrent(fsm, 5800u) && fsm.lowTicks == 0u);
 }
 
 static void testDualCpAndSafety(void) {
@@ -329,31 +323,31 @@ static void testDualCpAndSafety(void) {
     assert(checkFastChgSafety(true, 2u, 4600, 3950u, 50u, 0u, false, true) == kSafeRejectTemp);
     assert(checkFastChgSafety(true, 2u, 400,  3950u, 50u, 0u, false, true) == kSafeRejectTemp);
     assert(checkFastChgSafety(true, 2u, 3000, 4600u, 50u, 0u, false, true) == kSafeRejectVbat);
-    assert(checkFastChgSafety(true, 2u, 3000, 3950u, 90u, 0u, false, true) == kSafeRejectSoc);
+    assert(checkFastChgSafety(true, 2u, 3000, 3950u, 90u, 0u, false, true) == kSafeOk);
+    assert(checkFastChgSafety(true, 2u, 3000, 3950u, 91u, 0u, false, true) == kSafeRejectSoc);
     assert(checkFastChgSafety(true, 2u, 3000, 3950u, 80u, 0u, true, true) == kSafeRejectLimitPaused);
 
-    // Stock svooc_charge_strategy curve (live.dts:24445-24506)
-    assert(svoocCurveMaxLevel(20u, 2800, 3900u) == 61u); // 0-55%, 21-35C, <=4150mV -> 6.1A (67W)
-    assert(svoocCurveMaxLevel(40u, 3600, 4200u) == 56u); // 4151..4230mV taper -> 5.6A
-    assert(svoocCurveMaxLevel(40u, 3600, 4350u) == 45u); // 4231..4510mV taper -> 4.5A
-    assert(svoocCurveMaxLevel(40u, 3600, 4520u) == 29u); // 4511..4540mV taper -> 2.9A
-    assert(svoocCurveMaxLevel(40u, 3600, 4545u) == 15u); // 4541..4550mV normal_high -> 1.5A
-    assert(svoocCurveMaxLevel(40u, 3000, 4545u) == 10u); // 4541..4550mV normal_low -> 1.0A
-    assert(svoocCurveMaxLevel(40u, 3000, 4555u) == 0u);  // >4550mV cutoff
-    assert(svoocCurveMaxLevel(70u, 3000, 4050u) == 30u); // 55-75%, normal_low -> 3.0A
-    assert(svoocCurveMaxLevel(70u, 3600, 4050u) == 35u); // 55-75%, normal_high -> 3.5A
-    assert(svoocCurveMaxLevel(80u, 3000, 4100u) == 30u); // 75-85% -> 3.0A
-    assert(svoocCurveMaxLevel(88u, 3000, 4100u) == 20u); // 85-90%, normal_low -> 2.0A
-    assert(svoocCurveMaxLevel(88u, 3600, 4100u) == 25u); // 85-90%, normal_high -> 2.5A
-    assert(svoocCurveMaxLevel(30u, 4200, 4000u) == 61u); // normal_high (35-44C; cgcl caps above 38C shell)
-    assert(svoocCurveMaxLevel(30u, 4450, 4000u) == 20u); // warm (44-45C) -> 2.0A
-    assert(svoocCurveMaxLevel(60u, 4450, 4000u) == 10u); // warm 55-90% -> 1.0A
-    assert(svoocCurveMaxLevel(30u, 4450, 4135u) == 0u);  // warm >4130mV cutoff
-    assert(svoocCurveMaxLevel(30u, 800,  3900u) == 29u); // cool (5-12C) -> 2.9A
-    assert(svoocCurveMaxLevel(30u, 1400, 3900u) == 37u); // little_cool (12-16C) -> 3.7A
-    assert(svoocCurveMaxLevel(30u, 1800, 3900u) == 61u); // little_cool_high (16-21C, <35%) -> 6.1A
-    assert(svoocCurveMaxLevel(45u, 1800, 3900u) == 40u); // little_cool_high (16-21C, 35-55%) -> 4.0A
-    assert(svoocCurveMaxLevel(90u, 3000, 4000u) == 0u);  // >=90% SOC cutoff
+    // The row a session begins with (device tree, svooc_charge_strategy)
+    SvoocCurveState c;
+    struct { uint32_t soc; int32_t t; uint32_t mv; uint8_t level; } kStart[] = {
+        { 20u, 2800, 3900u, 61u }, { 40u, 3600, 4200u, 56u }, { 40u, 3600, 4350u, 45u }, { 40u, 3600, 4520u, 29u },
+        { 40u, 3600, 4545u, 15u }, { 40u, 3000, 4545u, 10u }, { 40u, 3000, 4555u, 0u },
+        { 55u, 3600, 4100u, 61u }, { 56u, 3600, 4100u, 35u }, { 70u, 3000, 4050u, 30u }, { 80u, 3000, 4100u, 30u }, { 80u, 3600, 4100u, 30u },
+        { 88u, 3000, 4100u, 20u }, { 88u, 3600, 4100u, 25u }, { 90u, 3000, 4000u, 20u }, { 91u, 3000, 4000u, 0u },
+        { 30u, 4200, 4000u, 61u }, { 30u, 4450, 4000u, 20u }, { 60u, 4450, 4000u, 10u }, { 30u, 4450, 4135u, 0u },
+        { 30u,  800, 3900u, 29u }, { 45u,  800, 3900u, 25u }, { 60u,  800, 3900u, 15u }, { 30u, 1400, 3900u, 37u }, { 70u, 1400, 3900u, 25u },
+        { 30u, 1800, 3900u, 61u }, { 45u, 1800, 3900u, 40u }, { 80u, 1800, 3900u, 25u }, { 30u, 400, 3900u, 0u }, { 30u, 4600, 3900u, 0u },
+    };
+    for (const auto &k : kStart) assert(svoocCurveSelect(c, k.soc, k.t, k.mv) == k.level);
+    for (uint8_t b = 0u; b < kSvoocBands; ++b) {
+        const SvoocCurveBand &d = kSvoocCurves[b];
+        assert(d.first <= d.last && d.last < sizeof(kSvoocRows) / sizeof(kSvoocRows[0]));
+        for (uint8_t i : d.start) assert(d.first + i <= d.last);
+        for (uint8_t r = d.first; r < d.last; ++r) {
+            assert(kSvoocRows[r].ibusLevel > kSvoocRows[r + 1u].ibusLevel && kSvoocRows[r].vbatMv <= kSvoocRows[r + 1u].vbatMv);
+        }
+        assert(b == 0u || d.fromCentiC > kSvoocCurves[b - 1u].fromCentiC);
+    }
     assert(checkFastChgSafety(true, 2u, 3000, 3950u, 50u, kScFaultWdt, false, true) == kSafeRejectCpFault);
     assert(checkFastChgSafety(true, 2u, 3000, 3950u, 50u, 0u, true, true) == kSafeRejectLimitPaused);
 }
@@ -379,21 +373,48 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(thermalPressureMaxLevel(2u) == 20u);
     assert(thermalPressureMaxLevel(3u) == 15u);
 
-    // Time-limited peak burst tiers (60s @ 61 -> 60s @ 60 -> 56) & duplicate-voltage 4-tick step-down
+    // The time rows (60 readings of 500 ms, then four that agree), whatever the state of charge does meanwhile
     SvoocCurveState cs;
-    svoocCurveInit(cs, 61u);
-    assert(cs.idx == 0u);
-    for (int i = 0; i < 60; ++i) assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 60s elapsed -> 1/4 streak
-    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 2/4
-    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 61u); // 3/4
-    assert(svoocCurveStep(cs, 3900u, 1000u, false) == 60u && cs.idx == 1u); // 4/4 -> stepped to 60
-    // Duplicate voltage 4510 mV steps 45 -> 40 -> 35 -> 30 (4 ticks each)
-    svoocCurveInit(cs, 45u);
-    assert(cs.idx == 5u);
-    for (int t = 0; t < 4; ++t) (void)svoocCurveStep(cs, 4515u, 400u, false);
-    assert(kSvoocNormalCurve[cs.idx].ibusLevel == 40u);
-    for (int t = 0; t < 4; ++t) (void)svoocCurveStep(cs, 4515u, 400u, false);
-    assert(kSvoocNormalCurve[cs.idx].ibusLevel == 35u);
+    assert(svoocCurveSelect(cs, 20u, 3600, 3900u) == 61u);
+    int n = 0;
+    while (svoocCurveStep(cs, 3900u, 6000u, 500u) == 61u) n++;
+    assert(n == 62 && svoocCurveLevel(cs) == 60u);
+    n = 0;
+    while (svoocCurveStep(cs, 3900u, 5900u, 500u) != 50u) n++;
+    assert(n > 400 && n < 440);
+    for (int i = 0; i < 5000; ++i) assert(svoocCurveStep(cs, 4200u, 5000u, 500u) == 50u);
+    // Above the voltage: one row further every four readings; shorter calls add up
+    int k = 0;
+    while (svoocCurveStep(cs, 4515u, 4900u, 250u) == 50u) k++;
+    assert(k >= 6 && k <= 7 && svoocCurveLevel(cs) == 45u);
+    for (uint8_t want : { 40u, 35u, 30u, 29u }) {
+        for (int i = 0; i < 4; ++i) (void)svoocCurveStep(cs, 4515u, 3000u, 500u);
+        assert(svoocCurveLevel(cs) == want);
+    }
+    for (int i = 0; i < 100; ++i) assert(svoocCurveStep(cs, 4515u, 2900u, 500u) == 29u);
+    // More current than told: the voltage says nothing yet
+    for (int i = 0; i < 100; ++i) assert(svoocCurveStep(cs, 4545u, 4000u, 500u) == 29u);
+    // Full: one reading above 4560 mV or six above 4550 mV
+    SvoocCurveState cf = cs;
+    assert(svoocCurveStep(cf, 4561u, 2900u, 500u) == 0u);
+    cf = cs;
+    for (int i = 0; i < 5; ++i) assert(svoocCurveStep(cf, 4555u, 4000u, 500u) != 0u);
+    assert(svoocCurveStep(cf, 4555u, 4000u, 500u) == 0u);
+    // The last row of normal_high is 1.5 A and stays
+    assert(svoocCurveSelect(cs, 88u, 3600, 4545u) == 15u);
+    for (int i = 0; i < 50; ++i) assert(svoocCurveStep(cs, 4545u, 1500u, 500u) == 15u);
+    // Leaving the band
+    assert(svoocCurveSelect(cs, 40u, 3000, 4000u) == 61u);
+    assert(!svoocCurveBandLeft(cs, 3700) && svoocCurveBandLeft(cs, 4400) && !svoocCurveBandLeft(cs, 2050) && svoocCurveBandLeft(cs, 1990));
+    assert(svoocCurveSelect(cs, 40u, 1800, 4000u) == 40u);
+    assert(svoocCurveBandLeft(cs, 2100) && !svoocCurveBandLeft(cs, 1550) && svoocCurveBandLeft(cs, 1499));
+
+    // Above 75 / 85 % the heat limit rises again only up to 3.0 / 2.0 A
+    uint8_t hold = 61u;
+    assert(svoocHoldThermalCap(hold, 35u, 60u) == 35u && svoocHoldThermalCap(hold, 61u, 60u) == 61u);
+    assert(svoocHoldThermalCap(hold, 35u, 78u) == 35u && svoocHoldThermalCap(hold, 61u, 78u) == 35u);
+    assert(svoocHoldThermalCap(hold, 25u, 78u) == 25u && svoocHoldThermalCap(hold, 61u, 78u) == 30u);
+    assert(svoocHoldThermalCap(hold, 15u, 88u) == 15u && svoocHoldThermalCap(hold, 61u, 88u) == 20u);
 
     // Re-entry hysteresis gate
     SvoocThermalGate g = {};
@@ -526,43 +547,90 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
 }
 
-static void testSvoocLink(void) {
-    // Seen on the tablet with a thin cable: serial link lost at 3.9 A (6.1 A asked for); 3.0 A: TELL_USB_BAD; 2.0 A holds.
-    SvoocLinkState l = {};
-    assert(svoocLinkLimit(l, 61u) == 61u);
-    svoocLinkFailed(l, 3950u, 61u, 5000u);
-    assert(!l.off && l.cap == 19u && svoocLinkLimit(l, 61u) == 19u && svoocLinkLimit(l, 15u) == 15u);
-    svoocLinkFailed(l, 1900u, 19u, 9000u);          // even that is too much: ordinary charging
-    assert(l.off);
-    l = {};
-    svoocLinkFailed(l, 5800u, 58u, 600000u);        // ten good minutes: the first end is let pass ...
-    assert(!l.off && l.cap == 0u && l.forgiven);
-    svoocLinkFailed(l, 5800u, 58u, 600000u);        // ... the second is not
-    assert(!l.off && l.cap == 29u);
-    l = {};
-    svoocLinkFailed(l, 0u, 61u, 100u);              // no current yet
-    assert(l.off);
-
-    // Garbled frames between good ones do not end the session, three in a row do.
-    SvoocFsm f = {};
-    svoocFsmInit(f, 61u);
-    f.firstFrameOk = true;
-    f.idOk = true;
-    f.fastchgAllow = true;
-    f.fastchgAllowedTx = true;
-    f.askCmd = 0xffu;
-    for (int i = 0; i < 20; ++i) {
-        assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
-        assert(!svoocFsmOnRx(f, 0x82u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+static void testSvoocKeep(void) {
+    // Unplugged by hand: the contact says so at once.
+    SvoocKeep k = {};
+    assert(svoocKeepStep(k, true, 1, true, 1000u) == kKeepNone);
+    assert(svoocKeepStep(k, false, 0, true, 2000u) == kKeepUnplugged && !k.kept);
+    assert(svoocKeepStep(k, false, 0, false, 2200u) == kKeepNone);
+    assert(svoocKeepStep(k, true, 1, false, 9000u) == kKeepNone && k.returns == 0u);
+    // Without a fast session it is told at once too, whatever the contact says.
+    assert(svoocKeepStep(k, false, 1, false, 10000u) == kKeepUnplugged);
+    assert(svoocKeepStep(k, true, 1, false, 11000u) == kKeepNone);
+    // The adapter begins anew: kept, counted; the table goes down two returns at a time.
+    uint64_t t = 20000u;
+    const uint8_t want[14] = { 61u, 61u, 61u, 60u, 60u, 50u, 50u, 40u, 40u, 30u, 30u, 20u, 20u, 20u };
+    assert(svoocKeepLimit(0u, 61u) == 61u);
+    for (uint32_t i = 0u; i < 14u; ++i, t += 10000u) {
+        assert(svoocKeepStep(k, false, 1, true, t) == kKeepLost && k.kept);
+        assert(svoocKeepStep(k, false, (i & 1u) ? -1 : 1, true, t + 200u) == kKeepNone && k.kept);
+        assert(svoocKeepStep(k, true, 1, true, t + 1800u) == kKeepBack && !k.kept && k.returns == i + 1u);
+        assert(svoocKeepLimit(k.returns, 61u) == want[i]);
+        assert(svoocKeepLimit(k.returns, 15u) == 15u);
     }
-    assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
-    assert(!svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
-    assert(svoocFsmOnRx(f, 0x80u, 0u, 8400u, 3970u, 3970, 4000u, true).abortSession);
+    assert(k.returns >= kSvoocKeepOff);
+    // Pulled while kept, or away for more than 3 s: everything begins again.
+    assert(svoocKeepStep(k, false, 1, true, t) == kKeepLost);
+    assert(svoocKeepStep(k, false, 0, true, t + 300u) == kKeepUnplugged && !k.kept && k.returns == 0u);
+    assert(svoocKeepStep(k, true, 1, true, t + 5000u) == kKeepNone);
+    assert(svoocKeepStep(k, false, 1, true, t + 6000u) == kKeepLost);
+    assert(svoocKeepStep(k, true, 1, true, t + 9500u) == kKeepUnplugged && k.lostMs == 0u);
+    assert(svoocKeepStep(k, true, 1, true, t + 9700u) == kKeepNone);
+    // Six quiet minutes: counted from the beginning.
+    k.returns = 5u;
+    k.backMs = t + 10000u;
+    assert(svoocKeepStep(k, false, 1, true, t + 380000u) == kKeepLost);
+    assert(svoocKeepStep(k, true, 1, true, t + 381000u) == kKeepBack && k.returns == 1u);
+}
+
+static void testSvoocDamagedFrames(void) {
+    const auto running = [](SvoocFsm &f) {
+        svoocFsmInit(f, 61u);
+        f.firstFrameOk = f.idOk = f.fastchgAllow = f.fastchgAllowedTx = f.modelDone = f.volAsked = f.pumpsOn = true;
+        f.lastCmdHandled = 0x01u;
+    };
+    const auto rx = [](SvoocFsm &f, uint8_t b) { return svoocFsmOnRx(f, b, 0u, 8400u, 3970u, 3970, 4000u, true); };
+    // One damaged frame between good ones is not answered and does no harm, two in a row end the session.
+    for (const uint8_t bad : { 0x80u, 0x9cu, 0x9eu, 0xe2u, 0x02u }) {
+        SvoocFsm f;
+        running(f);
+        for (int i = 0; i < 20; ++i) {
+            const SvoocStepOut o = rx(f, bad);
+            assert(o.garbled && !o.sendTx && !o.writePredataSame && !o.abortSession);
+            assert(rx(f, 0x82u).sendTx);
+        }
+        assert(!rx(f, bad).abortSession);
+        assert(rx(f, bad).abortSession);
+    }
+    // Not between two questions for the voltage, or the pumps off, or a level change on its way: at once.
+    SvoocFsm f;
+    running(f);
+    f.lastCmdHandled = 0x03u;
+    assert(rx(f, 0x80u).abortSession);
+    running(f);
+    f.pumpsOn = false;
+    assert(rx(f, 0x80u).abortSession);
+    running(f);
+    f.adjustState = 1u;
+    assert(rx(f, 0x80u).abortSession);
+    // Lost answers: counted; before the curve is told the handshake starts again; a lost first level, too.
+    running(f);
+    for (int i = 0; i < 50; ++i) assert(svoocFsmOnTxFail(f, 0x0fu) == kTxFailCounted && svoocFsmOnTxFail(f, 0x08u) == kTxFailCounted);
+    f.modelDone = false;
+    assert(svoocFsmOnTxFail(f, 0x0fu) == kTxFailRestart && svoocFsmOnTxFail(f, 0x08u) == kTxFailCounted);
+    f.volAsked = false;
+    assert(svoocFsmOnTxFail(f, 0x08u) == kTxFailRestart && svoocFsmOnTxFail(f, 0x0au) == kTxFailCounted);
+    running(f);
+    f.volAsked = false;
+    assert(!rx(f, 0x86u).abortSession);                        // cmd 0x03
+    assert(svoocFsmOnTxFail(f, 0x0au) == kTxFailCounted && f.levelLost);
+    assert(rx(f, 0x82u).abortSession);
 }
 
 int main(void) {
     testSoccpFramingAndPdo();
-    testSvoocLink();
+    testSvoocKeep();
+    testSvoocDamagedFrames();
     testWas4783AndSc8547();
     testSuperVoocCodecAndIdent();
     testDualCpAndSafety();
