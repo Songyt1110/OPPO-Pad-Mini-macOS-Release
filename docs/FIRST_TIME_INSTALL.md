@@ -413,7 +413,16 @@ bash tools/tablet/install-opd-colorspace.sh --deploy --host "$TABLET"
 rm -rf /tmp/opd-unlock && mkdir -p /tmp/opd-unlock
 zstd -dc releases/companion/OPDUnlock-kit.tar.zst | tar -xf - -C /tmp/opd-unlock
 scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
-# 按 /tmp/opd-unlock 内说明安装（支持 1 秒回滚脚本 restore_authdb.sh）
+# 平板上以 root 安装插件/守护/ctl（或直接用 tools/tablet/OPDUnlock/build_and_install.sh --deploy）：
+#   cp -R OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
+#   cp opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/"
+#   cp opd-unlock-ctl /usr/local/bin/ && cp org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/
+#   launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
+# 配置 PIN 并启用（enable-authdb 会自动把当前原厂 authdb 备份到
+# /Library/Application Support/org.unixnu.OPDUnlock/backup/，无需手工备份）：
+#   opd-unlock-ctl setup-pin macos <你的PIN> --password-stdin
+#   opd-unlock-ctl enable-authdb --keep-autologin
+# 回滚：sudo bash "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
 ```
 
 > 可选套件：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: UniXNU kernel, storage, VPU, and core subsystem regression
+@description UniXNU kernel & platform regression gate (Scenario B)
+@post-decode power
+unixnu_kernel_regression
+hwmon_m1
+ufs_qd32

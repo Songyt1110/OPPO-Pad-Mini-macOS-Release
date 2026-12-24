@@ -26,6 +26,7 @@ extern "C" {
 }
 
 #include "Opd2515HwMon.h"
+#include "Opd2515IdleDisplay.h"
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
@@ -141,6 +142,7 @@ static opd_awdl_status         gAwdlStBuf = {};
 static Opd2515CoreTelemetryV1  gHealthCore = {};
 static char                    gWifiDiagBuf[1024] = {};
 static char                    gUsbStatusBuf[512] = {};
+static char                    gBatteryDiagBuf[640] = {};
 static char                    gKlogChunk[OPD_KLOG_SLICE_BYTES] = {};
 static char                    gBuildInfoBuf[768] = {};
 static char                    gBootGuardBuf[256] = {};
@@ -166,6 +168,7 @@ static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
 static struct sysctl_oid       gOidUsbStatus = {};
+static struct sysctl_oid       gOidBatteryDiag = {};
 static struct sysctl_oid       gOidKlogHead = {};
 static struct sysctl_oid       gOidKlogSize = {};
 static struct sysctl_oid       gOidKlog = {};
@@ -184,6 +187,9 @@ static struct sysctl_oid       gOidTorchMa = {};
 static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
+static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
+static char                    gIdleStatusBuf[768];
+static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
     uint64_t abstime = mach_absolute_time();
@@ -762,6 +768,15 @@ static int sysctlUsbStatus(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlBatteryDiag(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (!gHwMonLock) return ENXIO;
+    IOLockLock(gHwMonLock);
+    opd2515_battery_format_diag(gBatteryDiagBuf, static_cast<uint32_t>(sizeof(gBatteryDiagBuf)));
+    int err = SYSCTL_OUT(req, gBatteryDiagBuf, strlen(gBatteryDiagBuf) + 1u);
+    IOLockUnlock(gHwMonLock);
+    return err;
+}
+
 static int sysctlKlogHead(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint64_t total = sm8845_usbcon_klog_info(nullptr);
     return SYSCTL_OUT(req, &total, sizeof(total));
@@ -1049,6 +1064,33 @@ static int sysctlDpStatus(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlIdleEnable(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(opd2515_idle_mode());
+    const int err = sysctl_handle_int(nullptr, &val, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    opd2515_idle_set_mode(static_cast<uint32_t>(val));
+    return 0;
+}
+
+static int sysctlIdleRequest(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    opd_idle::Request request{};
+    if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(request)) return EINVAL;
+    const int err = SYSCTL_IN(req, &request, sizeof(request));
+    return err ? err : opd2515_idle_enqueue(&request);
+}
+
+static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    // Serialize only these readers, including copyout. Camera sampling must
+    // stay independent of gHwMonLock.
+    if (!gIdleStatusLock) return ENXIO;
+    IOLockLock(gIdleStatusLock);
+    opd2515_idle_status(gIdleStatusBuf, sizeof(gIdleStatusBuf));
+    const int err = SYSCTL_OUT(req, gIdleStatusBuf, strlen(gIdleStatusBuf) + 1u);
+    IOLockUnlock(gIdleStatusLock);
+    return err;
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -1089,6 +1131,10 @@ static void registerSysctls() {
     const int kRwInt    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
     const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
 
+    const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
+    regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
+    regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
@@ -1105,6 +1151,7 @@ static void registerSysctls() {
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
     regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");
+    regChild(&gOidBatteryDiag, "battery_diag", kRoString, sysctlBatteryDiag, "A", "Battery poll progress and PMIC GLINK TX queue counters");
     regChild(&gOidKlogHead,    "klog_head",    kRoQuad,   sysctlKlogHead,    "Q", "Monotonic sm8845_usbcon kernel log byte offset");
     regChild(&gOidKlogSize,    "klog_size",    kRoInt,    sysctlKlogSize,    "I", "Active sm8845_usbcon kernel log ring capacity (bytes)");
     regChild(&gOidKlog,        "klog",         kRoString, sysctlKlog,        "A", "Newest tail of sm8845_usbcon kernel log ring");
@@ -1153,6 +1200,8 @@ extern "C" void opd2515_hwmon_init(void) {
     gHwMonInited = true;
     gHwMonLock = IOLockAlloc();
     if (!gHwMonLock) return;
+    // Allocate once before publishing the OIDs. Failure only disables idle status.
+    gIdleStatusLock = IOLockAlloc();
     IOLockLock(gHwMonLock);
     registerBuiltins();
     IOLockUnlock(gHwMonLock);

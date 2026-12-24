@@ -35,6 +35,9 @@ OpdGlinkHandle *opd2515_glink_register(OpdGlinkEdgeId edge, const char *name,
 // Queues a message to send on an open GLINK channel (0 on success, <0 on full/error).
 int opd2515_glink_send(OpdGlinkHandle *h, const void *data, uint32_t length);
 
+void opd2515_rproc_pmic_tx_stats(uint32_t *cur, uint32_t *maxQ, uint32_t *fullCnt);
+void opd2515_battery_format_diag(char *buf, uint32_t bufSize);
+
 // Entry points
 void opd2515_rproc_init(void);
 void opd2515_battery_init(void);

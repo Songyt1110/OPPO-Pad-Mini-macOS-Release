@@ -2,26 +2,35 @@ name: Issue Auto-Triage
 
 on:
   issues:
-    types: [opened]
+    types: [opened, edited, reopened]
 
 permissions:
+  contents: read
   issues: write
 
 jobs:
   triage:
     runs-on: ubuntu-latest
     steps:
-      - name: Parse opd2515-report metadata, apply area labels, and guide missing diagnostics
+      - name: Checkout trusted default branch for auto-assign router
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Parse opd2515-report metadata, apply area labels, auto-assign owners, and guide missing diagnostics
         uses: actions/github-script@v7
         with:
           script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
             const issue = context.payload.issue;
             if (!issue) return;
 
+            const eventAction = context.payload.action || 'opened';
             const title = issue.title || '';
             const body = issue.body || '';
-            const lowerTitle = title.toLowerCase();
-            const lowerBody = body.toLowerCase();
             const existingLabels = new Set((issue.labels || []).map((l) => l.name));
 
             const labelsToAdd = new Set();
@@ -131,8 +140,54 @@ jobs:
               });
             }
 
-            // 4. Gently guide bug reports that lack diagnostic logs (idempotent)
-            if (isBugLike && !hasDiagEvidence) {
+            // 4. Auto-assign domain owners (sleep/wake/CPU-GPU scheduling/GPU driver -> Songyt1110; Apple ecosystem -> GuangYiDing)
+            const allLabels = [...new Set([...existingLabels, ...finalLabels])];
+            fs.writeFileSync('/tmp/issue_meta.json', JSON.stringify({
+              number: issue.number,
+              title,
+              body,
+              labels: allLabels,
+              assignees: (issue.assignees || []).map((a) => a.login),
+            }), 'utf8');
+
+            try {
+              execFileSync(
+                'python3',
+                [
+                  'scripts/auto_assign.py',
+                  '--kind', 'issue',
+                  '--meta', '/tmp/issue_meta.json',
+                  '--event-action', eventAction,
+                  '--json-out', '/tmp/issue_assign.json',
+                ],
+                { stdio: 'inherit' }
+              );
+              const assignResult = JSON.parse(fs.readFileSync('/tmp/issue_assign.json', 'utf8'));
+              if (assignResult.should_assign && assignResult.assignees_to_add.length > 0) {
+                try {
+                  const { data: updated } = await github.rest.issues.addAssignees({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: issue.number,
+                    assignees: assignResult.assignees_to_add,
+                  });
+                  const assignedNow = new Set((updated.assignees || []).map((a) => a.login.toLowerCase()));
+                  for (const target of assignResult.assignees_to_add) {
+                    if (!assignedNow.has(target.toLowerCase())) {
+                      core.warning(`Auto-assign skipped for @${target} (ensure collaborator invitation is accepted).`);
+                    }
+                  }
+                } catch (err) {
+                  core.warning(`Auto-assign API call failed (non-fatal): ${err.message}`);
+                }
+              }
+              core.info(`Issue #${issue.number} auto-assign result: ${JSON.stringify(assignResult)}`);
+            } catch (err) {
+              core.warning(`Auto-assign evaluation failed (non-fatal): ${err.message}`);
+            }
+
+            // 5. Gently guide bug reports that lack diagnostic logs (idempotent, on opened only)
+            if (eventAction === 'opened' && isBugLike && !hasDiagEvidence) {
               const marker = '<!-- opd2515-triage-guide -->';
               const { data: comments } = await github.rest.issues.listComments({
                 owner: context.repo.owner,

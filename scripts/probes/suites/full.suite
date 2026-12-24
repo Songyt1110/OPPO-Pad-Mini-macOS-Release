@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: Full single-boot pre-release regression across non-conflicting probes
+# Note: stateful DP OTG mutation (dp_s1_ro) is kept isolated in peripherals.suite.
+@description Full pre-release single-boot regression suite (Scenario G)
+@post-decode auto
+unixnu_kernel_regression
+hwmon_m1
+ufs_qd32
+usb_a1_ro
+video_s1
+autorotate_s2
+fastchg_s1
+pen_s1
+wifi_s1

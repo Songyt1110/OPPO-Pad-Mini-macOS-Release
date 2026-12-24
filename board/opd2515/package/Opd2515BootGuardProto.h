@@ -39,6 +39,12 @@ constexpr uint32_t kBgMinTimeoutS      = 30u;
 constexpr uint32_t kBgMaxTimeoutS      = 600u;
 constexpr uint32_t kBgWsStableTicks    = 3u; // 3 consecutive 2s polls = 6s stable WindowServer
 
+// Opt-in HIL unattended auto-reset watchdog (`opd-autoreset=<sec>`, default 0 = OFF).
+// Only injected dynamically into temporary test boot images by `scripts/hil_queue.py`
+// or armed over serial via `bootguard autoreset <sec>`. Never enabled in board.toml.
+constexpr uint32_t kBgAutoResetMinS    = 60u;
+constexpr uint32_t kBgAutoResetMaxS    = 14400u; // 4 hours max for overnight HIL runs
+
 enum BgSlot : uint8_t {
     kBgSlotNone   = 0u,
     kBgSlotStable = 1u,
@@ -262,6 +268,65 @@ static inline BgWatchdogAction bgWatchdogStep(BgWatchdogState &st,
         return kBgWdogReboot;
     }
     return kBgWdogContinue;
+}
+
+// Opt-in HIL unattended auto-reset state machine (strictly default OFF at boot).
+enum BgAutoResetAction : uint8_t {
+    kBgAutoResetNone   = 0u,
+    kBgAutoResetReboot = 1u,
+};
+
+struct BgAutoResetState {
+    bool     armed;
+    bool     triggered;
+    uint32_t deadlineSec; // uptimeSec deadline when PSCI reset fires (0 = disabled)
+};
+
+static inline uint32_t bgClampAutoReset(uint32_t rawSec) {
+    if (rawSec == 0u) return 0u;
+    if (rawSec < kBgAutoResetMinS) return kBgAutoResetMinS;
+    if (rawSec > kBgAutoResetMaxS) return kBgAutoResetMaxS;
+    return rawSec;
+}
+
+static inline void bgAutoResetInit(BgAutoResetState &st, uint32_t rawSec) {
+    const uint32_t clamped = bgClampAutoReset(rawSec);
+    st.armed = (clamped > 0u);
+    st.triggered = false;
+    st.deadlineSec = clamped;
+}
+
+static inline void bgAutoResetArmFromNow(BgAutoResetState &st, uint32_t nowUptimeSec, uint32_t deltaSec) {
+    const uint32_t clamped = bgClampAutoReset(deltaSec);
+    if (clamped == 0u) {
+        st.armed = false;
+        st.triggered = false;
+        st.deadlineSec = 0u;
+        return;
+    }
+    // Saturate safely against uint32_t wrap.
+    const uint32_t deadline = (UINT32_MAX - nowUptimeSec < clamped)
+                            ? UINT32_MAX : (nowUptimeSec + clamped);
+    st.armed = true;
+    st.triggered = false;
+    st.deadlineSec = deadline;
+}
+
+static inline void bgAutoResetDisarm(BgAutoResetState &st) {
+    st.armed = false;
+    st.deadlineSec = 0u;
+}
+
+static inline BgAutoResetAction bgAutoResetStep(BgAutoResetState &st, uint32_t uptimeSec) {
+    if (!st.armed || st.triggered || st.deadlineSec == 0u) {
+        return kBgAutoResetNone;
+    }
+    if (uptimeSec >= st.deadlineSec) {
+        st.triggered = true;
+        st.armed = false;
+        return kBgAutoResetReboot;
+    }
+    return kBgAutoResetNone;
 }
 
 } // namespace opd2515_bootguard

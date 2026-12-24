@@ -22,6 +22,47 @@
 
 using namespace opd_unlock;
 
+// Golden vector: verbatim `security authorizationdb read system.login.console`
+// output from a stock macOS 27.3 (26C5035r) on OPD2515, captured 2026-12-23
+// BEFORE any OPDUnlock modification (the pristine backup that
+// enableAuthDb() must create on first install). The mechanism list is the
+// device-captured truth; the surrounding <dict>/<key>mechanisms</key> envelope
+// is the exact shape `security authorizationdb read` emits (verified on macOS
+// 27.x: top-level is a dict with class=evaluate-mechanisms + mechanisms array,
+// NOT a bare <array>).
+static const char *kStockConsolePlist =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\">\n"
+    "<dict>\n"
+    "\t<key>class</key>\n"
+    "\t<string>evaluate-mechanisms</string>\n"
+    "\t<key>mechanisms</key>\n"
+    "\t<array>\n"
+    "\t\t<string>builtin:prelogin</string>\n"
+    "\t\t<string>builtin:policy-banner</string>\n"
+    "\t\t<string>loginwindow:login</string>\n"
+    "\t\t<string>builtin:login-begin</string>\n"
+    "\t\t<string>builtin:reset-password,privileged</string>\n"
+    "\t\t<string>loginwindow:FDESupport,privileged</string>\n"
+    "\t\t<string>builtin:forward-login,privileged</string>\n"
+    "\t\t<string>builtin:auto-login,privileged</string>\n"
+    "\t\t<string>builtin:authenticate,privileged</string>\n"
+    "\t\t<string>builtin:login-success</string>\n"
+    "\t\t<string>loginwindow:success</string>\n"
+    "\t\t<string>HomeDirMechanism:login,privileged</string>\n"
+    "\t\t<string>HomeDirMechanism:status</string>\n"
+    "\t\t<string>MCXMechanism:login</string>\n"
+    "\t\t<string>CryptoTokenKit:login</string>\n"
+    "\t\t<string>loginwindow:done</string>\n"
+    "\t</array>\n"
+    "</dict>\n"
+    "</plist>\n";
+
+static const char *kStockMechanism = "loginwindow:login";
+static const char *kPluginMechanism = "OPDUnlockPlugin:pin";
+
 static int gPassed = 0;
 static int gFailed = 0;
 
@@ -889,6 +930,90 @@ static void testAudioSpinGuard() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 9: AuthorizationDB Pristine-Backup Planning (first-install gap)
+// -----------------------------------------------------------------------------
+// Regression for the 2026-12 OPD2515 on-device failure: enable-authdb aborted
+// with "Missing backup system.login.console.plist" because no shipped install
+// step created the backups. enableAuthDb() now snapshots the live stock authdb
+// when the backup is absent; these vectors lock the decision policy.
+static void testAuthDbBackupPlanning() {
+    const std::string stock = kStockConsolePlist;
+
+    // 1. Golden stock macOS authdb: the exact element matcher finds the stock
+    //    login mechanism and does NOT find the plugin.
+    CHECK(authDbPlistContainsMechanism(stock, kStockMechanism),
+          "golden stock plist contains loginwindow:login element");
+    CHECK(!authDbPlistContainsMechanism(stock, kPluginMechanism),
+          "golden stock plist must not contain OPDUnlockPlugin:pin");
+
+    // 2. Exact-element matching must not confuse the bare mechanism with
+    //    privileged/related tokens (prefix collision guard).
+    CHECK(!authDbPlistContainsMechanism("<string>loginwindow:login,privileged</string>",
+                                        kStockMechanism),
+          "loginwindow:login,privileged is a different mechanism");
+    CHECK(!authDbPlistContainsMechanism("<string>loginwindow:login-extra</string>",
+                                        kStockMechanism),
+          "loginwindow:login-extra must not match");
+    CHECK(authDbPlistContainsMechanism("<string>loginwindow:login</string>", kStockMechanism),
+          "exact element matches");
+    CHECK(!authDbPlistContainsMechanism(stock, ""), "empty mechanism rejected");
+
+    // 3. First install, no backup, live DB still stock -> snapshot is allowed.
+    AuthDbBackupPlan first = planConsoleBackup(false, stock, kStockMechanism, kPluginMechanism);
+    CHECK(first.action == AuthDbBackupAction::CreateFromCurrent,
+          "missing backup + stock current -> CreateFromCurrent");
+
+    // 4. Already-modified live DB (stock mechanism replaced by the plugin) with
+    //    no backup -> MUST refuse rather than freeze the modified DB as pristine.
+    std::string modified = stock;
+    const std::string stockElem = authDbMechanismElement(kStockMechanism);
+    const std::string pluginElem = authDbMechanismElement(kPluginMechanism);
+    CHECK(modified.find(stockElem) != std::string::npos, "test setup: stock element present");
+    modified.replace(modified.find(stockElem), stockElem.size(), pluginElem);
+    CHECK(authDbPlistContainsMechanism(modified, kPluginMechanism),
+          "test setup: plugin element present after replace");
+    CHECK(!authDbPlistContainsMechanism(modified, kStockMechanism),
+          "test setup: stock element gone after replace");
+    AuthDbBackupPlan modifiedPlan =
+        planConsoleBackup(false, modified, kStockMechanism, kPluginMechanism);
+    CHECK(modifiedPlan.action == AuthDbBackupAction::RefuseAlreadyModified,
+          "missing backup + plugin-modified current -> RefuseAlreadyModified");
+
+    // 4b. An anomalous DB carrying BOTH the stock token and the plugin token
+    //     (e.g. a manual merge) with no backup must still refuse: the plugin
+    //     check has precedence so the contaminated DB can never be frozen as
+    //     the pristine restore point. (Old stock-first ordering would have
+    //     returned CreateFromCurrent here.)
+    std::string both = stock;
+    both.insert(both.find("</array>"),
+                "\t\t<string>" + std::string(kPluginMechanism) + "</string>\n");
+    CHECK(authDbPlistContainsMechanism(both, kStockMechanism),
+          "test setup: stock element present in both-mechanism fixture");
+    CHECK(authDbPlistContainsMechanism(both, kPluginMechanism),
+          "test setup: plugin element present in both-mechanism fixture");
+    AuthDbBackupPlan bothPlan =
+        planConsoleBackup(false, both, kStockMechanism, kPluginMechanism);
+    CHECK(bothPlan.action == AuthDbBackupAction::RefuseAlreadyModified,
+          "both stock+plugin present without backup -> RefuseAlreadyModified (plugin precedence)");
+
+    // 5. Existing backup always wins: never overwrite the pristine restore point,
+    //    even if the current DB is empty/unreadable.
+    AuthDbBackupPlan existing = planConsoleBackup(true, "", kStockMechanism, kPluginMechanism);
+    CHECK(existing.action == AuthDbBackupAction::UseExistingBackup,
+          "existing backup must be reused, never overwritten");
+
+    // 6. Empty / garbage current DB with no backup -> invalid, not a snapshot.
+    CHECK(planConsoleBackup(false, "", kStockMechanism, kPluginMechanism).action ==
+              AuthDbBackupAction::InvalidCurrent,
+          "empty current plist -> InvalidCurrent");
+    CHECK(planConsoleBackup(false, "<plist><array/></plist>", kStockMechanism, kPluginMechanism)
+              .action == AuthDbBackupAction::InvalidCurrent,
+          "plist without stock mechanism -> InvalidCurrent");
+
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -899,12 +1024,13 @@ int main() {
     testColdBootDevAutoLogin();
     testDisplayOrientationAlignment();
     testAudioSpinGuard();
+    testAuthDbBackupPlanning();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/9 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/10 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

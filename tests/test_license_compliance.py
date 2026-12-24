@@ -5,10 +5,13 @@
 
 import hashlib
 import re
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_pr_hygiene as cph  # noqa: E402
 
 
 class LicenseComplianceTests(unittest.TestCase):
@@ -121,6 +124,24 @@ class LicenseComplianceTests(unittest.TestCase):
         # Required GPU shader/bridge toolchain dependencies (prevent regressions)
         for dep in ("shaderc", "spirv-tools", "1.98.0", "rust-src"):
             self.assertIn(dep, text, f"Missing required build dependency '{dep}' in private-personal-build.yml")
+
+    def test_non_gpl_trees_have_no_vendor_kernel_repos_or_gpl_contamination(self):
+        """Enforce docs/DEV_WORKFLOW.md §5.1 across the whole non-GPL source tree."""
+        for root_sub in ("board/opd2515/package", "scripts", "tools"):
+            base = ROOT / root_sub
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*")):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(ROOT).as_posix()
+                self.assertFalse(
+                    any(pat.search(rel) for pat in cph.FORBIDDEN_VENDOR_REPO_PATTERNS),
+                    f"Vendor OPPO kernel repository file committed inside {root_sub}: {rel}",
+                )
+                if cph._is_non_gpl_code_path(rel):
+                    err = cph._check_gpl_boundary(rel, p.read_bytes())
+                    self.assertIsNone(err, f"GPL boundary violation in {rel}: {err}")
 
 
 if __name__ == "__main__":

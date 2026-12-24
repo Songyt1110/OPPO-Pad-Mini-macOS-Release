@@ -413,6 +413,7 @@ inline bool aesKeyWrap(const uint8_t kek[16], const uint8_t *plain, size_t plain
 constexpr uint8_t kRsnCipherTkip  = 2u;
 constexpr uint8_t kRsnCipherCcmp  = 4u;
 constexpr uint8_t kRsnCipherBip   = 6u; // BIP-CMAC-128 (00:0f:ac:06)
+constexpr uint8_t kRsnAkmEap      = 1u; // WPA/WPA2 802.1X/EAP (00:0f:ac:01)
 constexpr uint8_t kRsnAkmPsk      = 2u; // WPA2-PSK (HMAC-SHA1)
 constexpr uint8_t kRsnAkmPskSha256= 6u; // WPA2-PSK-SHA256 (PMF)
 constexpr uint8_t kRsnAkmSae      = 8u; // WPA3-SAE (PMF mandatory)
@@ -420,6 +421,7 @@ constexpr uint8_t kRsnAkmSae      = 8u; // WPA3-SAE (PMF mandatory)
 struct ApSecurityInfo {
     uint8_t groupCipher;
     bool    hasRsn;
+    bool    hasAkmEap;
     bool    hasAkmPsk;
     bool    hasAkmPskSha256;
     bool    hasAkmSae;
@@ -464,6 +466,7 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
                 uint16_t ac = rdLe16(b + p); p += 2u;
                 for (uint16_t i = 0u; i < ac && p + 4u <= elen; ++i, p += 4u) {
                     if (b[p] == 0x00u && b[p + 1u] == 0x0fu && b[p + 2u] == 0xacu) {
+                        if (b[p + 3u] == kRsnAkmEap)       info.hasAkmEap = true;
                         if (b[p + 3u] == kRsnAkmPsk)       info.hasAkmPsk = true;
                         if (b[p + 3u] == kRsnAkmPskSha256) info.hasAkmPskSha256 = true;
                         if (b[p + 3u] == kRsnAkmSae)       info.hasAkmSae = true;
@@ -521,11 +524,47 @@ inline uint8_t parseRsnGroupCipher(const uint8_t *ies, uint32_t ieLen) {
     return parseApSecurity(ies, ieLen).groupCipher;
 }
 
+// EAPOL protocol versions/types are defined by IEEE 802.1X. The custom driver
+// owns only EAPOL-Key (type 3) for its software RSN handshake. In enterprise
+// mode, EAP-Packet/Start/Logoff frames must be delivered to macOS eapolclient
+// through the normal BSD/NDRV input path.
+constexpr uint8_t kEapolTypeEapPacket = 0u;
+constexpr uint8_t kEapolTypeStart     = 1u;
+constexpr uint8_t kEapolTypeLogoff    = 2u;
+constexpr uint8_t kEapolTypeKey       = 3u;
+
+inline bool isEapolFrame(const uint8_t *eth, uint32_t len) {
+    return eth && len >= 16u && eth[12] == 0x88u && eth[13] == 0x8eu;
+}
+
+inline uint8_t eapolType(const uint8_t *eth, uint32_t len) {
+    return isEapolFrame(eth, len) ? eth[15] : 0xffu;
+}
+
+inline bool isEapSupplicantFrame(const uint8_t *eth, uint32_t len) {
+    if (!isEapolFrame(eth, len)) return false;
+    const uint8_t type = eth[15];
+    return type == kEapolTypeEapPacket || type == kEapolTypeStart ||
+           type == kEapolTypeLogoff;
+}
+
+// Userspace EAPOL injection policy (review round 2): eapolclient may transmit
+// only the supplicant EAP exchange while an enterprise 802.1X join is in the
+// KEYS window. EAPOL-Key (type 3) is owned by this driver's RSN engine and is
+// sent through the forceEapol internal path; personal/disconnected sessions
+// must not accept injected EAPOL at all. The state argument is the kernel STA
+// state compared by the caller (OPD_STA_KEYS).
+inline bool enterpriseUserspaceEapolTxAllowed(bool connEnterprise, bool staKeys,
+                                              bool supplicantFrame) {
+    return connEnterprise && staKeys && supplicantFrame;
+}
+
 // Build RSN IE: returns 22 bytes (no PMF) or 28 bytes (PMF: RSN Cap MFPC/MFPR + PMKID cnt=0 + BIP-CMAC-128)
 inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
                           bool pmfCap, bool pmfReq, uint16_t rsnCapOverride = 0xffffu) {
     const uint8_t grp = (groupCipher == kRsnCipherTkip) ? kRsnCipherTkip : kRsnCipherCcmp;
-    const uint8_t akm = (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) ? akmSuite : kRsnAkmPsk;
+    const uint8_t akm = (akmSuite == kRsnAkmEap || akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256)
+        ? akmSuite : kRsnAkmPsk;
     const bool usePmf = pmfCap || pmfReq || (akm == kRsnAkmSae);
     const uint16_t cap = (rsnCapOverride != 0xffffu)
         ? rsnCapOverride
@@ -547,6 +586,14 @@ inline uint32_t fillRsnIe(uint8_t *out, uint8_t groupCipher, uint8_t akmSuite,
 
 inline void fillWpa2RsnIe(uint8_t out[22], uint8_t groupCipher = kRsnCipherCcmp) {
     (void)fillRsnIe(out, groupCipher, kRsnAkmPsk, false, false);
+}
+
+// Enterprise join RSN-capability selection.  The existing QCA trace/parser
+// convention in this tree labels 0x0080 as the MFP-capable bit and 0x0040 as
+// MFP-required.  Do not advertise that bit unless the BIP/PMF path is armed.
+inline uint16_t enterpriseRsnCapForPmf(bool pmfArmed, bool pmfRequired) {
+    if (!pmfArmed) return 0x000cu;
+    return pmfRequired ? 0x00ccu : 0x008cu;
 }
 
 inline const uint8_t *wpa2RsnIe() {
@@ -900,7 +947,7 @@ struct Wpa2Session {
     uint8_t gtkLen;
     uint8_t gtkKeyIdx;
     uint8_t groupCipher;  // kRsnCipherCcmp (4) or kRsnCipherTkip (2)
-    uint8_t akmSuite;     // kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
+    uint8_t akmSuite;     // kRsnAkmEap (1), kRsnAkmPsk (2), kRsnAkmPskSha256 (6), or kRsnAkmSae (8)
     bool    pmfEnabled;
     bool    h2eEnabled;
     bool    useSha256;    // PTK derivation only; the EAPOL MIC is selected by AKM
@@ -945,7 +992,8 @@ inline void wpa2InitSession(Wpa2Session *s, const uint8_t staMac[6], const uint8
     memcpy(s->pmk, pmk, 32u);
     memcpy(s->snonce, snonce, 32u);
     s->groupCipher = (groupCipher == kRsnCipherTkip) ? kRsnCipherTkip : kRsnCipherCcmp;
-    s->akmSuite    = (akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256) ? akmSuite : kRsnAkmPsk;
+    s->akmSuite    = (akmSuite == kRsnAkmEap || akmSuite == kRsnAkmSae || akmSuite == kRsnAkmPskSha256)
+                     ? akmSuite : kRsnAkmPsk;
     s->pmfEnabled  = pmfEnabled || (s->akmSuite == kRsnAkmSae);
     s->h2eEnabled  = h2eEnabled && (s->akmSuite == kRsnAkmSae);
     s->useSha256   = (s->akmSuite == kRsnAkmSae || s->akmSuite == kRsnAkmPskSha256);

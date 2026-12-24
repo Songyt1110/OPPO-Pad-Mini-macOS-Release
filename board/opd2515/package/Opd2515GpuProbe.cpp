@@ -1228,11 +1228,13 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
     uint64_t session = 0, f = fn, ai = arginfo, xa = a, xb = b, xc = c, xd = d;
     int waits = 0, busy = 0;
     int32_t ret = -1;
+    // TrustZone returns INTERRUPTED for every normal-world interrupt that arrives during the call, so the
+    // number of resumes follows the interrupt load, not the health of the call.
+    constexpr uint32_t kMaxResumes = 100000u;
+    uint32_t resumes = 0;
 
-    // Every interrupt of this core comes back as "interrupted, go on". Checking a firmware signature takes ~20 ms, and at boot that was more than the
-    // 100 rounds allowed here before: the GPU then stayed off and WindowServer aborted in a loop. Linux has no limit at all.
-    for (int i = 0; i < 1000000; ++i) {
-        register uint64_t x0 __asm__("x0") = (i == 0 || f != fn) ? f : 1ULL;
+    for (;;) {
+        register uint64_t x0 __asm__("x0") = f;
         register uint64_t x1 __asm__("x1") = ai;
         register uint64_t x2 __asm__("x2") = xa;
         register uint64_t x3 __asm__("x3") = xb;
@@ -1247,7 +1249,8 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
                          : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
         session = x6;
         if (x0 == 1ULL) {
-            f = fn;
+            if (++resumes > kMaxResumes) break;
+            f = 1ULL;
             continue;
         }
         if (x0 == 2ULL && waits < 300) {
@@ -1261,7 +1264,6 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             xa = x2;
             xb = xc = xd = 0;
             session = 0;
-            i = 0;
             continue;
         }
         if (x0 == 3ULL && waits < 300) {
@@ -1274,7 +1276,6 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             xa = x2 & 0xffffffffULL;
             xb = xc = xd = 0;
             session = 0;
-            i = 0;
             continue;
         }
         if (static_cast<int64_t>(x0) == -12 && busy < 40) {   // the secure world works for somebody else (the remote processors have their own lock)
@@ -1287,7 +1288,6 @@ int32_t scmCall(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t 
             xc = c;
             xd = d;
             session = 0;
-            i = -1;
             continue;
         }
         if (answer) *answer = x1;

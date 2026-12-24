@@ -33,7 +33,7 @@ Whenever a hardware/firmware issue has **2 or more independent hypotheses** or a
 2. **Dual-Subagent Producer vs Consumer Template (Host↔FW Protocol Mismatch)**:
    Split into **2 parallel read-only investigators** converging on the shared wire/register contract:
    - **Consumer (Closed-Source FW ELF)**: uses `python3 scripts/fw_cache.py` (`show`, `callers`, `grep`, `msc`, `decode`) on your locally extracted firmware ELF + `Data.msc` to inspect how firmware parses, validates, and asserts on host inputs.
-   - **Producer (Stock Vendor `.ko`)**: uses `python3 scripts/ko_decompile_cache.py` (primary Ghidra C pseudo-code) and `scripts/ko_disasm_cache.py` (exact ARM64 cross-check) on your locally extracted `.ko` modules to inspect exact caller+callee packing, TLV fields, register writes, and sequencing.
+   - **Producer (Stock Vendor Source & `.ko`)**: check OPPO's official SM8845P Pad Mini open-source kernel repos first (branch `oppo/sm8845_b_16.0_pad_mini`, cloned locally under gitignored `capture/oppo-kernel/`, see `docs/DEV_WORKFLOW.md` §5.1: `android_kernel_common_oppo_sm8845`, `android_kernel_oppo_sm8845`, `android_kernel_modules_and_devicetree_oppo_sm8845`), and cross-check locally extracted `.ko` modules with `python3 scripts/ko_decompile_cache.py` (primary Ghidra C pseudo-code) and `scripts/ko_disasm_cache.py` (exact ARM64) for exact caller+callee packing, TLV fields, register writes, and sequencing.
 3. For broader multi-factor issues, fan out 2–4 narrow read-only slices:
    - Slice A: Firmware consumer (`fw_cache.py`)
    - Slice B: Stock `.ko` producer (`ko_decompile_cache.py` / `ko_disasm_cache.py`)

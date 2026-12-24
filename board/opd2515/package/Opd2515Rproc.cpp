@@ -198,6 +198,7 @@ struct OpdGlinkHandle {
     Msg *queue;
     uint32_t head;
     uint32_t count;
+    uint32_t txQMax, txFullCount;
 };
 
 namespace {
@@ -365,7 +366,7 @@ void wakeWorker(uint32_t bits) {
 
 uint32_t waitEvents(uint32_t ms) {
     uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
-    if (bits) return bits;
+    if (bits || !ms) return bits;
     assert_wait_timeout((event_t)&gPending, THREAD_UNINT, ms, kMillisecondScale);
     bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
     if (bits) {
@@ -3518,6 +3519,12 @@ void runTzLogReadOnly() {
     w.close();
 }
 
+// Keep the deadline and event pump out of the main command loop's stack frame.
+__attribute__((noinline))
+void serviceStartupDelay(uint32_t ms) {
+    waitUntil(ms, [] { return false; });
+}
+
 void rprocThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-rproc");
     unsigned bootMode = 0;
@@ -3539,13 +3546,13 @@ void rprocThread(void *, wait_result_t) {
                     opd2515_fw_close(h);
                     break;
                 }
-                IOSleep(1000);
+                serviceStartupDelay(1000);
             }
             runAdspBringup();
             waitUntil(4000, [] { return gGprUp; });
             if (gGprUp) {
                 // Allow ADSP PRM / AudioReach services ~1.2s to finish binding after adsp_apps opens
-                IOSleep(1200);
+                serviceStartupDelay(1200);
                 if (runAudioStart()) {
                     runTfaInit();
                     runTfaPower(true);
@@ -3853,11 +3860,31 @@ extern "C" OpdGlinkHandle *opd2515_glink_register(OpdGlinkEdgeId edge, const cha
     return h;
 }
 
+extern "C" void opd2515_rproc_pmic_tx_stats(uint32_t *cur, uint32_t *maxQ, uint32_t *fullCnt) {
+    uint32_t depth = 0, peak = 0, full = 0;
+    if (gClientLock) {
+        IOLockLock(gClientLock);
+        for (unsigned i = 0; i < gClientCount; ++i) {
+            const OpdGlinkHandle &c = gClients[i];
+            if (c.edge != OPD_EDGE_SOCCP || strcmp(c.name, "PMIC_RTR_SOCCP_APPS") != 0) continue;
+            depth = c.count;
+            peak = c.txQMax;
+            full = c.txFullCount;
+            break;
+        }
+        IOLockUnlock(gClientLock);
+    }
+    if (cur) *cur = depth;
+    if (maxQ) *maxQ = peak;
+    if (fullCnt) *fullCnt = full;
+}
+
 extern "C" int opd2515_glink_send(OpdGlinkHandle *h, const void *data, uint32_t length) {
     if (!h || !data || !length) return -2;
     if (length > OPD2515_GLINK_MAX_MSG) return -1;
     IOLockLock(gClientLock);
     if (h->count == kQueueDepth) {
+        h->txFullCount++;
         IOLockUnlock(gClientLock);
         return -1;
     }
@@ -3865,6 +3892,7 @@ extern "C" int opd2515_glink_send(OpdGlinkHandle *h, const void *data, uint32_t 
     memcpy(m.data, data, length);
     m.length = length;
     h->count++;
+    if (h->count > h->txQMax) h->txQMax = h->count;
     IOLockUnlock(gClientLock);
     wakeWorker(kEvSend);
     return 0;

@@ -7,6 +7,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Darwin notification is a wakeup only. Pull an expiring intent from the root daemon.
+FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
+FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
+
 @interface OPDTouchBridge : NSObject
 
 @property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 4=trackpad

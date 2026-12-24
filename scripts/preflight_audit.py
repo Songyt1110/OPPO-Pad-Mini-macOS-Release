@@ -77,6 +77,8 @@ CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
+FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
+POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -631,6 +633,7 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -674,6 +677,41 @@ def gate_c_host_unit_test(
         inc_dirs = [iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_linux]
         # Upstream vendored iris_vpu_buffer.{h,c} has unused parameters; enforce -Werror on everything else.
         flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2", "-fsanitize=address,undefined"]
+        cc = _host_cc(cxx=False)
+        deps = _collect_local_includes(srcs, inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            cmd = [cc, *flags]
+            for d in inc_dirs:
+                cmd.extend(["-I", str(d)])
+            cmd.extend(str(s) for s in srcs)
+            cmd.extend(["-o", str(exe)])
+            c = subprocess.run(cmd, capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_fw_replay():
+        label = "fw_loader_replay_host_test"
+        srcs = [
+            FW_LOADER_REPLAY_HOST_TEST_C,
+            PKG_DIR / "Opd2515Firmware.c",
+            PKG_DIR / "qcom/FatVolume.c",
+            PKG_DIR / "qcom/QcomMdt.c",
+        ]
+        inc_dirs = [ROOT / "tests/host_shims", PKG_DIR]
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-fsanitize=address,undefined", "-DOPD_HOST_TEST=1"]
         cc = _host_cc(cxx=False)
         deps = _collect_local_includes(srcs, inc_dirs)
         key = _compute_cache_key(label, deps, [cc, *flags])
@@ -825,6 +863,8 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
+        if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
+            jobs.append(_run_fw_replay)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
@@ -886,6 +926,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    ota_manifest_test = ROOT / "tests/test_build_ota_manifest.py"
+    if run_portable and ota_manifest_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_build_ota_manifest",
+                ota_manifest_test,
+                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
+                 ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+            )
+        )
+
     ota_local_test = ROOT / "tests/test_ota_local_build.py"
     if run_portable and ota_local_test.is_file():
         jobs.append(
@@ -938,6 +989,40 @@ def gate_c_host_unit_test(
 
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
+
+    unlock_mock_mm = ROOT / "tests/unlock_mock_hid_host_test.mm"
+    if run_macos and unlock_mock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
+        def _run_unlock_mock():
+            label = "unlock_mock_hid_host_test"
+            srcs = [unlock_mock_mm]
+            inc_dirs = [PKG_DIR, UNLOCK_DIR]
+            flags = [
+                "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-ObjC++", "-fobjc-arc",
+                "-framework", "Foundation", "-framework", "OpenDirectory",
+                "-framework", "IOKit", "-framework", "Security",
+            ]
+            cc = _host_cc(cxx=True)
+            deps = _collect_local_includes(srcs, inc_dirs)
+            key = _compute_cache_key(label, deps, [cc, *flags])
+            if use_cache:
+                cached = _read_gate_c_cache(label, key)
+                if cached is not None:
+                    return label, "PASS", cached, True
+            with tempfile.TemporaryDirectory() as td:
+                exe = Path(td) / label
+                cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(unlock_mock_mm), "-o", str(exe)]
+                c = subprocess.run(cmd, capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+                r = subprocess.run([str(exe)], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+                out = r.stdout.strip()
+                if use_cache:
+                    _write_gate_c_cache(label, key, out)
+                return label, "PASS", out, False
+        jobs.append(_run_unlock_mock)
 
     if run_portable and (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
@@ -994,6 +1079,7 @@ def gate_c_host_unit_test(
             ROOT / "releases/THIRD_PARTY_NOTICES.md",
             ROOT / "releases/efi/LICENSE",
             ROOT / "board/opd2515/package/qcom_iris/LICENSE",
+            ROOT / "scripts/check_pr_hygiene.py",
             ROOT / ".github/workflows/private-personal-build.yml",
             *sorted((ROOT / "LICENSES").glob("*.txt")),
         ]
@@ -1037,6 +1123,40 @@ def gate_c_host_unit_test(
             )
         )
 
+    all_probe_steps = sorted((ROOT / "scripts/probes").glob("*.steps"))
+    all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
+
+    for py_label, test_rel, watched_rels in (
+        ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
+        ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
+        ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
+        ("test_sweep_power_matrix", "tests/test_sweep_power_matrix.py", ["scripts/sweep_power_matrix.py"]),
+        ("test_vm_sandbox", "tests/test_vm_sandbox.py", ["scripts/vm_sandbox.py"]),
+        ("test_xnu_hvf", "tests/test_xnu_hvf.py", ["scripts/test_xnu_hvf.py"]),
+        (
+            "test_nightly_thermal_battery",
+            "tests/test_nightly_thermal_battery.py",
+            ["scripts/nightly_thermal_battery.py", "scripts/calibrate_thermal_model.py", "scripts/sweep_power_matrix.py"],
+        ),
+        ("test_verify_scenario", "tests/test_verify_scenario.py", ["scripts/verify_scenario.py", "scripts/probe_suite.py"]),
+        (
+            "test_audit_oppo_dts_specs",
+            "tests/test_audit_oppo_dts_specs.py",
+            [
+                "scripts/audit_oppo_dts_specs.py",
+                "board/opd2515/package/Opd2515GpuProbe.cpp",
+                "tests/power_thermal_sim_host_test.cpp",
+            ],
+        ),
+    ):
+        tpath = ROOT / test_rel
+        if run_portable and tpath.is_file():
+            wpaths = [ROOT / w for w in watched_rels]
+            if py_label in ("test_probe_suite", "test_verify_scenario"):
+                wpaths.extend(all_probe_steps)
+                wpaths.extend(all_probe_suites)
+            jobs.append(lambda l=py_label, tp=tpath, wp=wpaths: _run_workspace_unittest(l, tp, wp))
+
     hygiene_test = ROOT / "tests/test_check_pr_hygiene.py"
     if run_portable and hygiene_test.is_file():
         jobs.append(
@@ -1046,7 +1166,8 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "scripts/check_pr_hygiene.py",
                     ROOT / "board/opd2515/board.toml",
-                    *sorted((ROOT / "scripts/probes").glob("*.steps")),
+                    *all_probe_steps,
+                    *all_probe_suites,
                 ],
             )
         )
@@ -1061,6 +1182,21 @@ def gate_c_host_unit_test(
                     ROOT / "scripts/check_pr_policy.py",
                     ROOT / ".github/workflows/pr-policy.yml",
                     ROOT / ".github/PULL_REQUEST_TEMPLATE.md",
+                ],
+            )
+        )
+
+    auto_assign_test = ROOT / "tests/test_auto_assign.py"
+    if run_portable and auto_assign_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_auto_assign",
+                auto_assign_test,
+                [
+                    ROOT / "scripts/auto_assign.py",
+                    ROOT / ".github/workflows/issue-triage.yml",
+                    ROOT / ".github/workflows/pr-policy.yml",
+                    ROOT / ".github/CODEOWNERS",
                 ],
             )
         )
@@ -1117,6 +1253,14 @@ def gate_c_host_unit_test(
                     ROOT / "scripts/daily_workload_report.py",
                     *sorted((ROOT / "scripts/scenarios").glob("*.json")),
                 ],
+            )
+        )
+
+    package_test = ROOT / "tests/test_package_companions.py"
+    if run_portable and package_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_package_companions", package_test, [ROOT / "scripts/package_companions.sh"],
             )
         )
 

@@ -24,6 +24,11 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
+#include <sys/systm.h>
+#include "Opd2515IdleDisplay.h"
+#include "Opd2515Dp.h"
+#include "Opd2515Sensors.h"
+#include "Opd2515Camera.h"
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
@@ -35,19 +40,17 @@ void opd2515_kbd_send_wake(void);
 void opd2515_kbd_set_keepalive(uint32_t sec);
 uint32_t opd2515_kbd_get_keepalive(void);
 void opd2515_dpu_step_backlight(int deltaPct);
-void opd2515_dpu_set_panel_sleep(int sleep);
 void opd2515_touch_set_sleep(int sleep);
 void opd2515_touch_post_lock_action(void);
 int  opd2515_touch_ctrl_active(void);
+int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *alsOn,
+                                   int32_t *lux, uint8_t *hallOn, uint8_t *hallClosed);
 }
 
-extern "C" volatile uint64_t opd2515_ui_touch_abs;
-extern "C" void opd2515_sensors_set_sleep(int sleeping);
 extern "C" void opd2515_penchg_set_screen_on(int on);
 extern "C" void opd2515_flash_set_screen_off(int off);
-extern "C" void opd2515_camera_set_screen_off(int off);
-extern "C" void opd2515_dp_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
+extern "C" volatile uint64_t opd2515_ui_touch_abs;
 extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void));
 extern "C" int opd2515_pmic_keys_armed(void);
 extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
@@ -101,6 +104,24 @@ void screenChanged() {
     IOLockUnlock(gScreenEventLock);
 }
 volatile uint32_t gSavedKeepalive = 45u;
+
+// Low two bits are the mode. Off -> on invalidates old work, including
+// a lock intent in flight when the mode changes twice between polls.
+uint64_t gModeToken = opd_idle::kDefaultMode;
+uint64_t gScreenEpoch = 0, gLastWakeAbs = 0, gLastButtonAbs = 0;
+uint32_t gInputBusy = 0, gIdleBusy = 0, gManualTransitions = 0;
+uint32_t gEnqueued = 0, gApplied = 0, gFailed = 0, gRejected = 0, gLastReject = 0;
+opd_idle::Request gIdleRequest = {}; // one owner from reservation through worker exit
+
+uint64_t idleMs(uint64_t abs) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / NSEC_PER_MSEC;
+}
+
+void recordInput() {
+    __atomic_store_n(&gLastButtonAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+}
 
 // Gunyah EL2 ISV=1 compliant non-writeback 32-bit MMIO primitives.
 __attribute__((noinline))
@@ -270,13 +291,13 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" int  opd2515_buttons_is_sleep_paced(void);
 
-void applyScreenOffState(bool wantOff, const char *reason) {
-    // Hall and power events come from different threads. Complete one DSI
-    // transition before starting another, including the post-lock delay.
-    if (!gScreenLock) return;
-    IOLockLock(gScreenLock);
+// Caller owns gScreenLock for the entire transition. Only the idle worker
+// has already confirmed a locked session in the daemon.
+bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLock) {
     const bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-    if (wantOff == wasOff) { IOLockUnlock(gScreenLock); return; }
+    if (wantOff == wasOff) return false;
+    const uint64_t epoch = __atomic_add_fetch(&gScreenEpoch, 1ull, __ATOMIC_RELEASE);
+    bool panelOk;
     const char *src = reason ? reason : "btn";
     if (wantOff) {
         uint32_t ka = opd2515_kbd_get_keepalive();
@@ -284,17 +305,17 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         __atomic_store_n(&gScreenOffSinceAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 1u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(0u);
-        bool usedUnlockAction = (opd2515_touch_ctrl_active() != 0);
+        bool usedUnlockAction = !skipLock && (opd2515_touch_ctrl_active() != 0);
         if (usedUnlockAction) {
             // Path 2B: let OPDTouchControl invoke SACSwitchToLoginWindow() (when OPDUnlock ON)
             // or SACLockScreenImmediate() (when OFF) — avoids Ctrl+Cmd+Q double-lock!
             opd2515_touch_post_lock_action();
             IOSleep(150);
-        } else {
+        } else if (!skipLock) {
             opd2515_hid_key_tap(0x09u, 0x14u); // Fallback Ctrl+Cmd+Q lock screen
         }
         opd2515_touch_set_sleep(1);
-        opd2515_dpu_set_panel_sleep(1);
+        panelOk = opd2515_dpu_panel_transition(true, epoch);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
         opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
@@ -303,11 +324,12 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         screenChanged();
         if (gBtn.logEdges) {
             sm8845_usbcon_printf("\r\n[%s] SCREEN OFF (%s + panel sleep requested + touch/IMU paused)\r\n",
-                                 src, usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
+                                 src, skipLock ? "lock confirmed" : usedUnlockAction ? "OPDUnlock Path2B" : "Ctrl+Cmd+Q");
         }
     } else {
         uint32_t ka = __atomic_load_n(&gSavedKeepalive, __ATOMIC_ACQUIRE);
-        opd2515_dpu_set_panel_sleep(0);
+        panelOk = opd2515_dpu_panel_transition(false, epoch);
+        __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
@@ -318,10 +340,83 @@ void applyScreenOffState(bool wantOff, const char *reason) {
         opd2515_kbd_send_wake();           // Full macOS display wake
         screenChanged();
         if (gBtn.logEdges) {
-            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (OLED restored + IMU resumed + full wake)\r\n", src);
+            sm8845_usbcon_printf("\r\n[%s] SCREEN ON (panelOk=%u + IMU resumed + full wake)\r\n", src, panelOk);
         }
     }
+    return panelOk;
+}
+
+void applyScreenOffState(bool wantOff, const char *reason) {
+    if (!gScreenLock) return;
+    __atomic_fetch_add(&gManualTransitions, 1u, __ATOMIC_ACQ_REL);
+    recordInput(); // invalidate any stale request, including a redundant Hall wake
+    IOLockLock(gScreenLock);
+    applyScreenOffHardwareLocked(wantOff, reason, false);
     IOLockUnlock(gScreenLock);
+    __atomic_fetch_sub(&gManualTransitions, 1u, __ATOMIC_RELEASE);
+}
+
+// Poll without allocating the capture ring (get_caps would allocate it).
+// A zero frame timeout still takes the camera mutex, so sample before
+// acquiring the screen lock and check TTL and input after sampling.
+bool cameraActive() {
+    if (opd2515_buttons_is_screen_off()) return false;
+    uint64_t frame[4]{};
+    return opd_idle::cameraBusy(opd2515_camera_uc_wait_frame(0, 0, frame));
+}
+
+opd_idle::Hardware idleHardware(bool camera) {
+    // The debounced Hall state is published before its worker is dispatched.
+    // Catch an edge even if the worker hasn't reached applyScreenOffState yet.
+    uint8_t enabled = 0, closed = 0;
+    opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &enabled, &closed);
+    const uint64_t wake = __atomic_load_n(&gLastWakeAbs, __ATOMIC_ACQUIRE);
+    const uint64_t button = __atomic_load_n(&gLastButtonAbs, __ATOMIC_ACQUIRE);
+    const uint64_t touch = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t input = button > touch ? button : touch;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t wakeMs = now > wake ? idleMs(now - wake) : 0;
+    const uint64_t inputMs = now > input ? idleMs(now - input) : 0;
+    const bool busy = !gScreenLock || !__atomic_load_n(&gBtn.running, __ATOMIC_ACQUIRE) ||
+                      __atomic_load_n(&gInputBusy, __ATOMIC_ACQUIRE) ||
+                      (input && inputMs < 2000) || __atomic_load_n(&gManualTransitions, __ATOMIC_ACQUIRE);
+    return {__atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE),
+            opd_idle::activityToken(input, enabled != 0, closed != 0),
+            __atomic_load_n(&gModeToken, __ATOMIC_ACQUIRE), wakeMs / 1000,
+            opd2515_buttons_is_screen_off() != 0, opd2515_dp_has_active_display() != 0,
+            camera, opd2515_lpm_is_sleeping() != 0, busy,
+            inputMs / 1000};
+}
+
+int rejectIdle(opd_idle::Reject why) {
+    __atomic_store_n(&gLastReject, static_cast<uint32_t>(why), __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gRejected, 1u, __ATOMIC_RELAXED);
+    // Use EBUSY because XNU's userland_sysctl() retries EAGAIN indefinitely without checking signals.
+    return why == opd_idle::Reject::Invalid ? EINVAL : EBUSY;
+}
+
+opd_idle::Reject checkIdle(const opd_idle::Request &r, bool camera) {
+    const auto h = idleHardware(camera);
+    return opd_idle::validate(h, r, idleMs(mach_absolute_time()));
+}
+
+void idleWorker(void *, wait_result_t) {
+    const bool camera = cameraActive();
+    // Defer to a racing physical transition instead of waiting with a stale sample.
+    if (!IOLockTryLock(gScreenLock)) {
+        rejectIdle(opd_idle::Reject::Busy);
+    } else {
+        const auto why = checkIdle(gIdleRequest, camera);
+        if (why == opd_idle::Reject::None) {
+            const bool ok = applyScreenOffHardwareLocked(true, "idle", true);
+            __atomic_fetch_add(ok ? &gApplied : &gFailed, 1u, __ATOMIC_RELAXED);
+        } else {
+            rejectIdle(why);
+        }
+        IOLockUnlock(gScreenLock);
+    }
+    __atomic_store_n(&gIdleBusy, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
 }
 
 // Platform sleep (Opd2515Sleep.cpp). sleep_begin and sleep_poll run on the boot core with interrupts masked while every other core is off:
@@ -331,6 +426,7 @@ bool gSleepSeenReleased = false;
 uint32_t gSleepReadErrs = 0;
 
 void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
+    recordInput();
     const uint32_t pressed  = now & ~prev;
     const uint32_t released = prev & ~now;
     const bool pwrHeld = (now & 1u) != 0u;
@@ -456,6 +552,8 @@ void buttonPollThread(void *, wait_result_t) {
                 break;
             }
         }
+        __atomic_store_n(&gInputBusy, (raw || stableMask || rcP || rcG) ? 1u : 0u, __ATOMIC_RELEASE);
+        if (raw != candMask) recordInput();
         if (raw == candMask) {
             if (candCnt < 2u) candCnt++;
         } else {
@@ -499,6 +597,7 @@ enum BtnCmdMode : uint32_t {
     kCmdScan   = 4,
     kCmdTapPwr = 5,
     kCmdRtcRo  = 6,
+    kCmdIdleStatus = 7,
 };
 
 volatile uint32_t gCmdBusy = 0;
@@ -508,7 +607,11 @@ void btnCmdWorker(void *, wait_result_t) {
     uint32_t mode = __atomic_load_n(&gCmdMode, __ATOMIC_ACQUIRE);
     discoverButtonsReadOnly();
 
-    if (mode == kCmdStatus) {
+    if (mode == kCmdIdleStatus) {
+        static char status[768]; // serialized by gCmdBusy
+        opd2515_idle_status(status, sizeof(status));
+        sm8845_usbcon_printf("\r\n[btn] idle %s\r\n", status);
+    } else if (mode == kCmdStatus) {
         static const char *const kPmNames[] = { "toggle", "wake", "lock", "power", "bl" };
         uint32_t pm = gBtn.pwrMode < 5u ? gBtn.pwrMode : 0u;
         sm8845_usbcon_printf(
@@ -664,9 +767,21 @@ int opd2515BtnUsbconCmd(const char *line) {
     while (*arg == ' ') ++arg;
 
     if (*arg == '\0' || strcmp(arg, "status") == 0) { launchCmd(kCmdStatus); return 1; }
+    if (strncmp(arg, "idle ", 5) == 0) {
+        if (strcmp(arg + 5, "off") == 0) opd2515_idle_set_mode(0);
+        else if (strcmp(arg + 5, "observe") == 0) opd2515_idle_set_mode(1);
+        else if (strcmp(arg + 5, "on") == 0) opd2515_idle_set_mode(2);
+        else if (strcmp(arg + 5, "status") != 0) {
+            sm8845_usbcon_printf("\r\n[btn] usage: btn idle off|observe|on|status\r\n");
+            return 1;
+        }
+        launchCmd(kCmdIdleStatus);
+        return 1;
+    }
     if (strcmp(arg, "help") == 0) {
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI v8.0 physical button commands (Power / Vol+ / Vol-):\r\n"
+            "  btn idle off|observe|on|status - idle display policy (default off)\r\n"
             "  btn status       - show discovered APIDs & press counters (0 writes)\r\n"
             "  btn scan         - list SID0/SID1 PON & GPIO APIDs in chnl_map (0 writes)\r\n"
             "  btn probe        - read TYPE/SUBTYPE/RT_STS via SPMI v8 Observer\r\n"
@@ -819,10 +934,72 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
 extern "C" void opd2515_buttons_init(void) {
     if (!gScreenLock) gScreenLock = IOLockAlloc();
     if (!gScreenEventLock) gScreenEventLock = IOLockAlloc();
+    __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     sm8845_usbcon_register_cmd(opd2515BtnUsbconCmd);
     opd2515_cmd_note(opd2515BtnUsbconCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(btnAutoInitThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     }
+}
+
+extern "C" uint32_t opd2515_idle_mode(void) {
+    return __atomic_load_n(&gModeToken, __ATOMIC_ACQUIRE) & 3u;
+}
+
+extern "C" void opd2515_idle_set_mode(uint32_t mode) {
+    if (mode > 2) return;
+    uint64_t prev = __atomic_load_n(&gModeToken, __ATOMIC_ACQUIRE);
+    while ((prev & 3u) != mode) {
+        const uint64_t next = opd_idle::nextModeToken(prev, mode);
+        if (__atomic_compare_exchange_n(&gModeToken, &prev, next, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+}
+
+extern "C" int opd2515_idle_enqueue(const opd_idle::Request *request) {
+    using opd_idle::Reject;
+    if (__atomic_exchange_n(&gIdleBusy, 1u, __ATOMIC_ACQ_REL)) return rejectIdle(Reject::Busy);
+    Reject why = checkIdle(*request, cameraActive());
+    if (why == Reject::None && request->seq <= gIdleRequest.seq) why = Reject::Replay;
+    if (why == Reject::None) {
+        gIdleRequest = *request;
+        thread_t th = nullptr;
+        if (kernel_thread_start(idleWorker, nullptr, &th) == KERN_SUCCESS) {
+            __atomic_fetch_add(&gEnqueued, 1u, __ATOMIC_RELAXED);
+            thread_deallocate(th);
+            return 0;
+        }
+        why = Reject::Worker;
+    }
+    __atomic_store_n(&gIdleBusy, 0u, __ATOMIC_RELEASE);
+    return rejectIdle(why);
+}
+
+extern "C" void opd2515_idle_status(char *buf, uint32_t size) {
+    static const char *const reasons[] = {"none", "invalid", "disabled", "off", "epoch",
+        "expired", "input", "dp", "camera", "lpm", "replay", "busy", "worker"};
+    const auto h = idleHardware(cameraActive());
+    const int n = snprintf(buf, size,
+        "enable=%u screenOff=%u epoch=%llu lastWakeAge=%llu dpActive=%u camActive=%u "
+        "lpm=%u inputBusy=%u activity=%llu modeToken=%llu inputAge=%llu ",
+        h.mode(), h.screenOff, h.epoch, h.wakeAge, h.dp, h.camera, h.lpm, h.inputBusy,
+        h.activity, h.modeToken, h.inputAge);
+    if (n < 0 || static_cast<uint32_t>(n) >= size) return;
+    const uint32_t offset = static_cast<uint32_t>(n);
+    OpdPanelResult p{};
+    opd2515_dpu_panel_result(&p);
+    const bool dcsOk = p.valid && p.dcsMask == 7u;
+    const bool ulpsOk = p.valid && p.sleepIn && h.screenOff && h.epoch == p.epoch &&
+                        opd_idle::panelSleepComplete(p.dcsMask, p.enterMask, p.activeMask);
+    const uint32_t last = __atomic_load_n(&gLastReject, __ATOMIC_ACQUIRE);
+    const char *reason = last < sizeof(reasons) / sizeof(reasons[0]) ? reasons[last] : "unknown";
+    snprintf(buf + offset, size - offset,
+        "dcsOk=%u dcsMask=0x%x sleepIn=%u ulpsMask=0x%x enterMask=0x%x ulpsOk=%u "
+        "ulpsEnters=%u ulpsExits=%u lastFailure=%s panelEpoch=%llu "
+        "idleEnqueued=%u idleApplied=%u idleFailed=%u idleRejected=%u lastReject=%s",
+        dcsOk, p.dcsMask, p.sleepIn, p.activeMask, p.enterMask, ulpsOk,
+        p.enterCount, p.exitCount, p.lastFailure, p.epoch, __atomic_load_n(&gEnqueued, __ATOMIC_RELAXED),
+        __atomic_load_n(&gApplied, __ATOMIC_RELAXED), __atomic_load_n(&gFailed, __ATOMIC_RELAXED),
+        __atomic_load_n(&gRejected, __ATOMIC_RELAXED), reason);
 }

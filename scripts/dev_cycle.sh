@@ -7,7 +7,7 @@
 #   3. Memory-only `fastboot boot` + event-driven serial probe + automatic post-decode summary.
 #
 # Usage:
-#   bash scripts/dev_cycle.sh [--probe <name|path>] [--post-decode <wifi|bt|power|fastchg|touch|video|general|auto|none>] \
+#   bash scripts/dev_cycle.sh [--probe <name|path> | --suite <name|path|csv>] [--autoreset <sec>] [--post-decode <wifi|bt|power|fastchg|touch|video|general|auto|none>] \
 #     [--log <path>] [--output <img_path>] [--summary-out <path>] \
 #     [--no-reboot] [--no-overlap] [--no-fast-gate-c] [--wait-fastboot SEC] [--dry-run] \
 #     [-- <extra boot_and_probe/usb_console args>]
@@ -21,6 +21,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 PROBE_NAME=""
+SUITE_NAME=""
+AUTORESET_SEC=0
 POST_DECODE=""
 LOG_PATH=""
 OUTPUT_IMG="out/opd2515-stage6b.img"
@@ -40,6 +42,12 @@ while [[ $# -gt 0 ]]; do
     --probe)
       [[ $# -ge 2 ]] || { echo "ERROR: --probe requires an argument" >&2; exit 2; }
       PROBE_NAME="$2"; shift 2 ;;
+    --suite)
+      [[ $# -ge 2 ]] || { echo "ERROR: --suite requires an argument" >&2; exit 2; }
+      SUITE_NAME="$2"; shift 2 ;;
+    --autoreset)
+      [[ $# -ge 2 ]] || { echo "ERROR: --autoreset requires seconds (0=off, or 60..14400)" >&2; exit 2; }
+      AUTORESET_SEC="$2"; shift 2 ;;
     --post-decode)
       [[ $# -ge 2 ]] || { echo "ERROR: --post-decode requires an argument" >&2; exit 2; }
       POST_DECODE="$2"; shift 2 ;;
@@ -86,6 +94,16 @@ if ! [[ "$WAIT_FB" =~ ^[0-9]+$ ]] || [[ "$WAIT_FB" -lt 4 ]]; then
   exit 2
 fi
 
+if ! [[ "$AUTORESET_SEC" =~ ^[0-9]+$ ]] || ( [[ "$AUTORESET_SEC" -ne 0 ]] && ( [[ "$AUTORESET_SEC" -lt 60 ]] || [[ "$AUTORESET_SEC" -gt 14400 ]] ) ); then
+  echo "ERROR: --autoreset must be 0 (off) or between 60 and 14400 seconds (got '$AUTORESET_SEC')" >&2
+  exit 2
+fi
+
+if [[ -n "$PROBE_NAME" && -n "$SUITE_NAME" ]]; then
+  echo "ERROR: --probe and --suite are mutually exclusive" >&2
+  exit 2
+fi
+
 RESOLVED_PROBE=""
 if [[ -n "$PROBE_NAME" ]]; then
   if [[ -f "$PROBE_NAME" ]]; then
@@ -100,18 +118,42 @@ if [[ -n "$PROBE_NAME" ]]; then
   fi
 fi
 
+if [[ -n "$SUITE_NAME" ]]; then
+  # Validate suite name/probes early before compiling or rebooting.
+  python3 - "$ROOT/scripts/probe_suite.py" "$SUITE_NAME" <<'PY' >/dev/null
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("probe_suite", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["probe_suite"] = mod
+spec.loader.exec_module(mod)
+mod.resolve_suite_spec(sys.argv[2])
+PY
+fi
+
 if [[ -z "$POST_DECODE" ]]; then
-  _PROBE_BASE="$(basename "${PROBE_NAME%.steps}")"
-  case "$_PROBE_BASE" in
-    wifi*|*airdrop*) POST_DECODE="wifi" ;;
-    bt*)   POST_DECODE="bt" ;;
-    *fastchg*|*chg*) POST_DECODE="fastchg" ;;
-    *power*|*stage7*|*hwmon*|*perf*|*coldboot*|*low_fps*|*ufs*) POST_DECODE="power" ;;
-    *touch*|*kbd*|*pen*|*autorotate*) POST_DECODE="touch" ;;
-    *video*) POST_DECODE="video" ;;
-    *)     POST_DECODE="auto" ;;
-  esac
-  unset _PROBE_BASE
+  if [[ -n "$SUITE_NAME" ]]; then
+    POST_DECODE="$(python3 - "$ROOT/scripts/probe_suite.py" "$SUITE_NAME" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("probe_suite", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["probe_suite"] = mod
+spec.loader.exec_module(mod)
+print(mod.resolve_suite_spec(sys.argv[2]).post_decode)
+PY
+)"
+  else
+    _PROBE_BASE="$(basename "${PROBE_NAME%.steps}")"
+    case "$_PROBE_BASE" in
+      wifi*|*airdrop*) POST_DECODE="wifi" ;;
+      bt*)   POST_DECODE="bt" ;;
+      *fastchg*|*chg*) POST_DECODE="fastchg" ;;
+      *power*|*stage7*|*hwmon*|*perf*|*coldboot*|*low_fps*|*ufs*) POST_DECODE="power" ;;
+      *touch*|*kbd*|*pen*|*autorotate*) POST_DECODE="touch" ;;
+      *video*) POST_DECODE="video" ;;
+      *)     POST_DECODE="auto" ;;
+    esac
+    unset _PROBE_BASE
+  fi
 fi
 
 case "$POST_DECODE" in
@@ -154,6 +196,13 @@ if [[ "$NO_FAST_GATE_C" -eq 0 ]]; then
   PACK_AUDIT_CMD+=(--skip-gate-c)
 fi
 
+BOOT_IMG_FOR_RUN="$OUTPUT_IMG"
+AUTORESET_TMP_IMG=""
+if [[ "$AUTORESET_SEC" -gt 0 ]]; then
+  AUTORESET_TMP_IMG="${OUTPUT_IMG%.img}.autoreset-${AUTORESET_SEC}.img"
+  BOOT_IMG_FOR_RUN="$AUTORESET_TMP_IMG"
+fi
+
 BOOT_CMD=(bash "$ROOT/scripts/boot_and_probe.sh")
 if [[ "$NO_REBOOT" -eq 0 ]]; then
   BOOT_CMD+=(--reboot-from-serial --reboot-from-adb --wait-fastboot "$WAIT_FB")
@@ -161,13 +210,19 @@ fi
 if [[ -n "$RESOLVED_PROBE" ]]; then
   BOOT_CMD+=(--probe "$RESOLVED_PROBE")
 fi
+if [[ -n "$SUITE_NAME" ]]; then
+  BOOT_CMD+=(--suite "$SUITE_NAME")
+fi
+if [[ "$AUTORESET_SEC" -gt 0 ]]; then
+  BOOT_CMD+=(--disarm-autoreset)
+fi
 if [[ "$POST_DECODE" != "none" ]]; then
   BOOT_CMD+=(--post-decode "$POST_DECODE")
 fi
 if [[ -n "$SUMMARY_OUT" ]]; then
   BOOT_CMD+=(--summary-out "$SUMMARY_OUT")
 fi
-BOOT_CMD+=("$OUTPUT_IMG" "$LOG_PATH")
+BOOT_CMD+=("$BOOT_IMG_FOR_RUN" "$LOG_PATH")
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   BOOT_CMD+=("${EXTRA_ARGS[@]}")
 fi
@@ -175,8 +230,11 @@ fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "=== dev_cycle.sh DRY-RUN ==="
   echo "  Output image : $OUTPUT_IMG"
+  [[ -n "$AUTORESET_TMP_IMG" ]] && echo "  Boot image   : $AUTORESET_TMP_IMG (patched with opd-autoreset=${AUTORESET_SEC})"
   echo "  Log path     : $LOG_PATH"
   echo "  Probe script : ${RESOLVED_PROBE:-(none)}"
+  echo "  Probe suite  : ${SUITE_NAME:-(none)}"
+  echo "  Auto-reset   : $( [[ "$AUTORESET_SEC" -gt 0 ]] && echo "${AUTORESET_SEC}s (opt-in temporary bootimg copy)" || echo "OFF (default)" )"
   echo "  Post-decode  : $POST_DECODE"
   [[ -n "$SUMMARY_OUT" ]] && echo "  Summary out  : $SUMMARY_OUT"
   echo "  Reboot mode  : $( [[ "$NO_REBOOT" -eq 1 ]] && echo "disabled (--no-reboot)" || ( [[ "$NO_OVERLAP" -eq 1 ]] && echo "sequential (no overlap)" || echo "0-button overlapped with pack+audit (auto-defers if tablet lease is busy)" ) )"
@@ -186,6 +244,10 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '  %q' "${BUILD_ONLY_CMD[@]}"; echo ""
   echo "Stage 2 (Pack + 4-gate audit"$( [[ "$NO_REBOOT" -eq 0 && "$NO_OVERLAP" -eq 0 ]] && echo " // overlapped async 0-button reboot gbl if serial/SSH/en1/ADB online" )"):"
   printf '  %q' "${PACK_AUDIT_CMD[@]}"; echo ""
+  if [[ "$AUTORESET_SEC" -gt 0 ]]; then
+    echo "Stage 2.5 (Inject opt-in opd-autoreset=${AUTORESET_SEC} into temporary bootimg copy):"
+    printf '  python3 %q %q %q --add-arg %q\n' "$ROOT/scripts/patch_bootimg_args.py" "$OUTPUT_IMG" "$AUTORESET_TMP_IMG" "opd-autoreset=${AUTORESET_SEC}"
+  fi
   echo "Stage 3 (Memory-only fastboot boot + probe + post-decode):"
   printf '  %q' "${BOOT_CMD[@]}"; echo ""
   exit 0
@@ -306,6 +368,9 @@ cleanup_dev_lease() {
     python3 "$ROOT/scripts/device_lease.py" release "$OWNED_LEASE_TOKEN" >/dev/null 2>&1 || true
     OWNED_LEASE_TOKEN=""
   fi
+  if [[ -n "$AUTORESET_TMP_IMG" ]]; then
+    rm -f "$AUTORESET_TMP_IMG" "${AUTORESET_TMP_IMG}.meta.json" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup_dev_lease EXIT
 
@@ -419,6 +484,17 @@ fi
 if [[ "$PACK_AUDIT_RC" -ne 0 ]]; then
   echo "ERROR: pack or 4-gate pre-flight audit FAILED (rc=$PACK_AUDIT_RC); refusing to boot unaudited image!" >&2
   exit "$PACK_AUDIT_RC"
+fi
+
+if [[ "$AUTORESET_SEC" -gt 0 ]]; then
+  echo "=== [dev_cycle 2.5/3] Injecting opt-in opd-autoreset=${AUTORESET_SEC} into temporary bootimg copy ==="
+  python3 "$ROOT/scripts/patch_bootimg_args.py" \
+    "$OUTPUT_IMG" \
+    "$AUTORESET_TMP_IMG" \
+    --add-arg "opd-autoreset=${AUTORESET_SEC}"
+  if [[ -f "${OUTPUT_IMG}.meta.json" ]]; then
+    cp -f "${OUTPUT_IMG}.meta.json" "${AUTORESET_TMP_IMG}.meta.json"
+  fi
 fi
 
 # If we overlapped reboot gbl with pack+audit, wait for GBL Fastboot enumeration to finish

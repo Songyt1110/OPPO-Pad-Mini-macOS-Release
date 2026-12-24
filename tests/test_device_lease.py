@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -257,9 +258,44 @@ class DeviceLeaseTest(unittest.TestCase):
                 ):
                     pass
 
+    def test_renew_does_not_revive_expired_or_dead_owner(self) -> None:
+        for expired in (True, False):
+            with self.subTest(expired=expired):
+                with dl._coord_lock("device") as state_path:
+                    state_path.unlink(missing_ok=True)
+                with patch.object(dl, "_now", return_value=100.0):
+                    token, _ = dl.acquire_lease("exclusive-boot", ttl_sec=10, try_only=True, verbose=False)
+                with (patch.object(dl, "_now", return_value=111.0 if expired else 101.0),
+                      patch.object(dl, "_pid_alive", return_value=expired)):
+                    self.assertFalse(dl.renew_lease(token, ttl_sec=30))
+                with dl._coord_lock("device") as state_path:
+                    self.assertNotIn(token, dl._read_json(state_path, {})["leases"])
+
+    def test_renew_samples_expiration_after_acquiring_lock(self) -> None:
+        from contextlib import contextmanager
+
+        with patch.object(dl, "_now", return_value=100.0):
+            token, _ = dl.acquire_lease("exclusive-boot", ttl_sec=10, verbose=False)
+        lock = dl._coord_lock
+        with patch.object(dl, "_now", return_value=109.0) as current_time:
+            @contextmanager
+            def delayed_lock(key):
+                current_time.return_value = 111.0
+                with lock(key) as path:
+                    yield path
+
+            with patch.object(dl, "_coord_lock", side_effect=delayed_lock):
+                self.assertFalse(dl.renew_lease(token, ttl_sec=30))
+
+    def test_heartbeat_renews_before_sub_two_second_ttl(self) -> None:
+        with dl.DeviceLease(mode="exclusive-ui", ttl_sec=1.2, verbose=False) as lease:
+            time.sleep(1.4)
+            tokens = [entry["token"] for entry in dl.get_status()["device"]["leases"]]
+            self.assertIn(lease.token, tokens)
+
     def test_heartbeat_renews_short_ttl(self) -> None:
         with dl.DeviceLease(mode="exclusive-ui", owner="hb-holder", ttl_sec=3.0, verbose=False):
-            # Sleep longer than initial 3s TTL; heartbeat (every 2s) must keep it alive
+            # Sleep longer than initial 3s TTL; the heartbeat must keep it alive
             time.sleep(3.5)
             r = subprocess.run(
                 [

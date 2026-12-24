@@ -2,6 +2,7 @@
 // Directly #includes production header board/opd2515/package/Opd2515PowerProto.h.
 
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 
@@ -1000,7 +1001,185 @@ static void testPowerModes() {
     assert(f.dieSoftDeciC > n.dieSoftDeciC && f.dieHotDeciC <= 960 && f.dieTripDeciC[2] < kThermalShutdownDie && f.shellOffsetDeciC == -60);
 }
 
+#include "../board/opd2515/package/Opd2515Rproc.h"
+
+// Exercise the driver's workloop methods with only transport, timer and
+// publication side effects replaced. No duplicate model of the transitions.
+namespace battery_test {
+struct BatteryPollFixture {
+    struct Inbox {
+        unsigned signals = 0;
+        void interruptOccurred(void *, void *, int) { ++signals; }
+    } source;
+    Inbox *inbox = &source;
+    struct Timer {
+        uint32_t ms = 0;
+        void cancelTimeout() { ms = 0; }
+        void setTimeoutMS(uint32_t n) { ms = n; }
+    } req, refresh;
+    Timer *reqTimer = &req, *refreshTimer = &refresh;
+    OpdGlinkHandle *chan = nullptr;
+    uint64_t clockMs = 10;
+    int rc = -1;
+    unsigned sent = 0, finished = 0;
+    uint64_t nowMs() const { return clockMs; }
+    int opd2515_glink_send(OpdGlinkHandle *, const void *, uint32_t) { ++sent; return rc; }
+    void finishCycle() { ++finished; }
+    void notifyGlinkOwnersState(int) {}
+    void sm8845_usbcon_printf(const char *, ...) {}
+};
+#define OPD2515_BATTERY_POLL_HOST_TEST
+#include "../board/opd2515/package/Opd2515Battery.cpp"
+#undef OPD2515_BATTERY_POLL_HOST_TEST
+
+static void testPoll() {
+    // Without a charger a cycle leaves out the plug's contact.
+    constexpr unsigned kRead = kPollCount - 1u;
+    constexpr uint32_t kSample = kPollAll & ~(1u << kIdxContact);
+    Opd2515Battery b{};
+    b.validMask = kSample;
+    b.vals[2] = 8100;
+    b.setChannelUp(true);
+    auto fire = [&] {
+        assert(b.req.ms && b.inFlight != b.retryPending);
+        b.clockMs += b.req.ms;
+        b.req.cancelTimeout();
+        b.handleTimeout();
+    };
+    for (unsigned delay : {50u, 100u, 200u, 400u, 400u, 400u, 400u}) {
+        assert(b.retryPending && b.cursor == 0 && b.req.ms == delay);
+        unsigned sent = b.sent;
+        b.beginCycle();
+        assert(b.sent == sent); // notifications cannot bypass backoff
+        fire();
+    }
+    assert(b.sendErr == 8 && b.sendDrop == 1 && b.cursor == 1 && b.req.ms == 200);
+    assert(b.lastSendRc == -1 && b.lastSendOp == 0x30 && b.lastSendProp == 0);
+    while (b.retryPending && b.sendErr <= kRead * 8) fire();
+    assert(b.cursor == kPollCount && !b.inFlight && !b.retryPending && !b.finished);
+    assert(b.sendDrop == kRead && b.validMask == kSample && b.vals[2] == 8100);
+    b.beginCycle();
+    b.rc = 0;
+    fire();
+    assert(!b.retryPending && !b.retryCount && b.inFlight && b.req.ms == 1500);
+    assert(b.cursor == 0 && b.reqArm == 1 && b.reqStartMs == b.clockMs);
+    b.clockMs += 4499;
+    b.beginCycle();
+    assert(!b.recoverStall && !b.timeouts);
+    ++b.clockMs;
+    b.beginCycle();
+    assert(b.recoverStall == 1 && b.timeouts == 1 && b.cursor == 1 && b.inFlight);
+    assert(b.validMask == (kSample & ~1u));
+    b.inFlight = false;
+    b.req.cancelTimeout();
+    b.beginCycle();
+    assert(b.recoverStall == 2 && b.cursor == 1 && b.inFlight && b.req.ms == 1500);
+    b.rc = -1;
+    fire();
+    assert(b.retryPending && b.cursor == 2);
+    b.clockMs += 5000;
+    b.beginCycle(); // lost retry timer must not invalidate the cached SOC
+    assert(b.recoverStall == 3 && b.retryCount == 2 && b.req.ms == 100);
+    assert(b.cursor == 2 && (b.validMask & 4u) && b.vals[2] == 8100);
+    b.setChannelUp(false);
+    assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == kPollCount);
+    b.rc = 0;
+    b.setChannelUp(true);
+    assert(b.chanDownCnt == 1 && b.chanUpCnt == 2 && b.cursor == 0 && b.inFlight);
+    b.rc = -1;
+    b.startScan();
+    assert(b.scanning && b.retryPending && !b.inFlight && b.cursor == kPollCount);
+    b.clockMs += 5000;
+    b.recoverOverdueRequest();
+    assert(b.recoverStall == 4 && b.retryPending && b.req.ms == 100);
+    for (unsigned i = 0; i < 7; ++i) fire();
+    assert(b.scanProp == 1 && b.retryPending && b.req.ms == 50);
+    b.rc = 0;
+    for (unsigned i = 0; i < 37 && b.scanning; ++i) fire();
+    assert(!b.scanning && b.cursor == 0 && b.inFlight && b.req.ms == 1500 && !b.finished);
+    b.scanReq = 1;
+    assert(!b.scanning && b.inFlight);
+    b.processPollRequests();
+    assert(b.scanning && !b.scanReq && b.inFlight);
+    // DOWN and UP between two workloop callbacks must cancel the old scan.
+    Opd2515Battery::onState(&b, 0);
+    Opd2515Battery::onState(&b, 1);
+    assert(b.scanning && b.source.signals == 2 && b.chanChanged == 3);
+    b.processPollRequests();
+    assert(!b.chanChanged && b.chanDownCnt == 2 && b.chanUpCnt == 3);
+    assert(!b.scanning && b.wasUp && b.inFlight && b.cursor == 0);
+    Opd2515Battery::onState(&b, 0);
+    b.processPollRequests();
+    assert(!b.scanning && !b.req.ms && b.cursor == kPollCount);
+}
+
+static void testPlug() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    // Stands for the answers of the charger side.
+    int32_t online = 0, vbus = 0, status = 2;
+    auto run = [&](unsigned *reads) {
+        unsigned n = 0;
+        while (b.inFlight) {
+            assert(++n < 100u && b.cursor < kPollCount);
+            const unsigned i = b.cursor;
+            b.vals[i] = i == kIdxOnline ? online : i == kIdxUsbIn ? vbus : i == kIdxStatus ? status : 1;
+            b.validMask |= 1u << i;
+            b.req.cancelTimeout();
+            b.inFlight = false;
+            b.cursor++;
+            b.pumpNext();
+        }
+        if (reads) *reads = n;
+    };
+    unsigned n = 0;
+    run(&n);
+    assert(n == kPollCount - 1u && b.finished == 1u && !(b.validMask & (1u << kIdxContact)));
+    assert(b.refreshPeriod() == kRestRefreshMs && b.refreshMask() == kPollAll);
+    b.wasStatus = 2;   // finishCycle keeps these two; it is a stand-in here
+    // A notification: only the plug is read, five times a second, and macOS hears of it once something changed.
+    b.onPlugNews(0x55u);
+    run(&n);
+    assert(n == 4u && b.finished == 1u && b.refresh.ms == kKeptRefreshMs && b.refreshMask() == kPollPlug);
+    // One that comes during a cycle has another cycle follow, and does not disturb the request on its way.
+    b.beginCycle(kPollPlug);
+    const unsigned sent = b.sent;
+    b.onPlugNews(0x57u);
+    assert(b.sent == sent && b.cycleAgain && b.inFlight);
+    run(&n);
+    assert(n == 4u + kPollCount - 1u && b.finished == 2u && !b.cycleAgain);
+    vbus = 1;
+    b.beginCycle(kPollPlug);
+    while (b.finished == 2u) {
+        b.vals[b.cursor] = b.cursor == kIdxUsbIn ? 1 : b.cursor == kIdxStatus ? 2 : 0;
+        b.validMask |= 1u << b.cursor++;
+        b.inFlight = false;
+        b.pumpNext();
+    }
+    b.wasOnline = true;
+    assert(b.vbusThere() && b.inFlight && b.cycleMask == (kPollAll & ~(1u << kIdxContact)));   // told at once, the rest follows
+    run(nullptr);
+    b.clockMs += kPlugWatchMs;
+    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
+    b.fcActive = 1u;
+    assert(b.refreshPeriod() == kFastRefreshMs);
+    unsigned full = 0;
+    for (unsigned i = 0; i < 2u * kFastFullEvery; ++i) full += b.refreshMask() == kPollAll;
+    assert(full == 2u);
+    // A full queue in the middle of a short cycle ends it without a word to macOS.
+    b.fcActive = 0u;
+    b.rc = -1;
+    const unsigned told = b.finished;
+    b.beginCycle(kPollFast);
+    while (b.retryPending) { b.req.cancelTimeout(); b.handleTimeout(); }
+    assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
+}
+} // namespace battery_test
+
 int main() {
+    battery_test::testPoll();
+    battery_test::testPlug();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);

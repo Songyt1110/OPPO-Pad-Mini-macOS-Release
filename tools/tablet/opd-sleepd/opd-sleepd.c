@@ -9,6 +9,7 @@
 //
 // It also turns the screen off when nobody touched the tablet for as long as System Settings > Lock Screen says ("Turn display off when
 // inactive", pmset displaysleep; 0 = never), after 8 s at a fifth of the brightness. A program that keeps the display on (a film) is respected.
+// While opd-unlockd's own idle display policy is on (kern.opd2515.idle_display_enable = 2) that part is left to it.
 //
 //   opd-sleepd [-g seconds] [-r seconds] [-a] [-n]
 //     -g  grace after the screen went off or after a wake with the screen still off (10)     -r  look again this often while something is busy (30)
@@ -90,6 +91,14 @@ static double displayLimit(void) {
     return minutes > 0 ? minutes * 60.0 : 0;
 }
 
+// opd-unlockd's idle display policy (opt-in, OPDIdleDisplayMonitor.mm) does the same with a lock first. "btn tap" toggles, so only one of
+// the two may turn the screen off.
+static int othersPolicy(void) {
+    int mode = 0;
+    size_t len = sizeof(mode);
+    return sysctlbyname("kern.opd2515.idle_display_enable", &mode, &len, NULL, 0) == 0 && mode == 2;
+}
+
 // The first process that needs the system (display = 0) or the display (1) awake, as text; 0 = nobody. powerd's own assertion for the
 // "lit" display does not count.
 static int busy(int display, char *who, size_t size) {
@@ -129,7 +138,7 @@ static int busy(int display, char *who, size_t size) {
 // Returns when the screen's state changed, by whoever, or after a minute or so.
 static int lit(uint32_t *state, double since, int dry) {
     const uint32_t was = *state;
-    const double limit = displayLimit();
+    const double limit = othersPolicy() ? 0 : displayLimit();
     double idle = idleSeconds(), on = upSeconds() - since;
     if (idle > on) idle = on;   // lit without a touch: count from there
     if (limit <= 0 || idle < 0 || idle < limit - 8) {
@@ -147,7 +156,7 @@ static int lit(uint32_t *state, double since, int dry) {
         const double now = idleSeconds();
         if (now >= 0 && now < upSeconds() - start) { console("dpu dim 0"); return 0; }   // somebody is there
     }
-    if (*state != was) { console("dpu dim 0"); return 0; }
+    if (*state != was || othersPolicy()) { console("dpu dim 0"); return 0; }
     say("screen off", "nobody there");
     console("btn tap");
     return screenWait(was, 5000, state);

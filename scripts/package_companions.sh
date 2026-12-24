@@ -15,9 +15,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMP_DIR="$REPO_ROOT/releases/companion"
-STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/opd-companions.XXXXXX")"
-trap 'rm -rf "$STAGE_ROOT"' EXIT
+RELEASE_DIR="$REPO_ROOT/releases"
+COMP_DIR="$RELEASE_DIR/companion"
 
 export COPYFILE_DISABLE=1
 
@@ -66,7 +65,13 @@ resolve_sign_id() {
   printf '%s' "$sid"
 }
 
-mkdir -p "$COMP_DIR"
+# Keep the staged release on the output filesystem so publishing each verified
+# file is a rename. A later build or checksum failure leaves the old set intact.
+STAGE_ROOT="$(mktemp -d "$RELEASE_DIR/.opd-companions.XXXXXX")"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+STAGED_RELEASE="$STAGE_ROOT/release"
+STAGED_COMP_DIR="$STAGED_RELEASE/companion"
+mkdir -p "$STAGED_COMP_DIR" "$STAGED_RELEASE/efi"
 
 # 1. OPDTouchControl.app (bundles ControlWidget.appex + opd-updater CLI/daemon + OTA helpers)
 if want_kit "touchcontrol"; then
@@ -74,7 +79,7 @@ if want_kit "touchcontrol"; then
   TC_OUT="$STAGE_ROOT/OPDTouchControl"
   mkdir -p "$TC_OUT"
   bash "$REPO_ROOT/tools/tablet/OPDTouchControl/build_and_install.sh" "$TC_OUT"
-  tar -C "$TC_OUT" -cf - OPDTouchControl.app | zstd -19 -T0 -f -o "$COMP_DIR/OPDTouchControl.app.tar.zst"
+  tar -C "$TC_OUT" -cf - OPDTouchControl.app | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDTouchControl.app.tar.zst"
 fi
 
 # 2. OPDCamera-kit (OPDCamera.systemextension + LaunchAgent plist + install.sh)
@@ -102,7 +107,7 @@ echo "Installed OPDCamera to $HOME/Library/OPDCamera (reboot or reopen camera ap
 CAM_INSTALL
   chmod 0755 "$CAM_STAGE/install.sh"
   tar -C "$CAM_STAGE" -cf - OPDCamera.systemextension org.unixnu.opd-camera.user.plist install.sh \
-    | zstd -19 -T0 -f -o "$COMP_DIR/OPDCamera-kit.tar.zst"
+    | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDCamera-kit.tar.zst"
 fi
 
 # 3. OPDUnlock-kit (OPDUnlockPlugin.bundle + opd-unlockd + opd-unlock-ctl + plist + restore_authdb.sh)
@@ -117,7 +122,7 @@ if want_kit "unlock"; then
   chmod 0755 "$UL_OUT/restore_authdb.sh"
   tar -C "$UL_OUT" -cf - \
     OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh \
-    | zstd -19 -T0 -f -o "$COMP_DIR/OPDUnlock-kit.tar.zst"
+    | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDUnlock-kit.tar.zst"
 fi
 
 # 4. opd-hw-check CLI
@@ -137,7 +142,7 @@ if want_kit "hwcheck"; then
     -o "$HW_OUT/opd-hw-check"
   SIGN_ID="$(resolve_sign_id)"
   codesign --force --sign "$SIGN_ID" "$HW_OUT/opd-hw-check"
-  tar -C "$HW_OUT" -cf - opd-hw-check | zstd -19 -T0 -f -o "$COMP_DIR/opd-hw-check.tar.zst"
+  tar -C "$HW_OUT" -cf - opd-hw-check | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/opd-hw-check.tar.zst"
 fi
 
 # 5. OPDPenBridge-kit (OPDPenBridge.app + LaunchAgent plist)
@@ -149,34 +154,50 @@ if want_kit "penbridge"; then
   cp -a "$REPO_ROOT/out/OPDPenBridge.app" "$PB_STAGE/"
   cp -a "$REPO_ROOT/tools/tablet/OPDPenBridge/org.unixnu.opd-pen-bridge.plist" "$PB_STAGE/"
   tar -C "$PB_STAGE" -cf - OPDPenBridge.app org.unixnu.opd-pen-bridge.plist \
-    | zstd -19 -T0 -f -o "$COMP_DIR/OPDPenBridge-kit.tar.zst"
+    | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDPenBridge-kit.tar.zst"
 fi
 
-echo "==> Refreshing releases/SHA256SUMS.txt..."
+echo "==> Verifying staged release checksums..."
+new_archives=("$STAGED_COMP_DIR"/*.tar.zst)
+release_files=(
+  LICENSE
+  THIRD_PARTY_NOTICES.md
+  efi/LICENSE
+  efi/UniXNU.efi
+  efi/DarwinBoot.efi
+  efi/unixnu.toml.template
+  companion/OPDTouchControl.app.tar.zst
+  companion/OPDCamera-kit.tar.zst
+  companion/OPDUnlock-kit.tar.zst
+  companion/opd-hw-check.tar.zst
+  companion/OPDPenBridge-kit.tar.zst
+)
+for file in "${release_files[@]}"; do
+  if [[ ! -f "$STAGED_RELEASE/$file" ]]; then
+    cp -p "$RELEASE_DIR/$file" "$STAGED_RELEASE/$file"
+  fi
+done
 (
-  cd "$REPO_ROOT/releases"
+  cd "$STAGED_RELEASE"
   {
     echo "# OPPO Pad Mini (OPD2515) macOS 27.3 — Open-Source Release Artifacts SHA-256"
     echo "# Prebuilt kernel / boot.img / trustcache / Data seed binaries are NOT distributed here."
     echo "# Build your own local boot.img from source via docs/BUILD_FROM_SOURCE.md."
-    shasum -a 256 \
-      LICENSE \
-      THIRD_PARTY_NOTICES.md \
-      efi/LICENSE \
-      efi/UniXNU.efi \
-      efi/DarwinBoot.efi \
-      efi/unixnu.toml.template \
-      companion/OPDTouchControl.app.tar.zst \
-      companion/OPDCamera-kit.tar.zst \
-      companion/OPDUnlock-kit.tar.zst \
-      companion/opd-hw-check.tar.zst \
-      companion/OPDPenBridge-kit.tar.zst
+    shasum -a 256 "${release_files[@]}"
   } > SHA256SUMS.txt
   shasum -a 256 -c SHA256SUMS.txt
 )
 
+mkdir -p "$COMP_DIR"
+for archive in "${new_archives[@]}"; do
+  if [[ -f "$archive" ]]; then
+    mv -f "$archive" "$COMP_DIR/"
+  fi
+done
+mv -f "$STAGED_RELEASE/SHA256SUMS.txt" "$RELEASE_DIR/SHA256SUMS.txt"
+
 if want_kit "camera" && [[ -x /tmp/opd_camera_build/OPDCamera.systemextension/Contents/MacOS/OPDCamera ]]; then
-  CAM_CDHASH="$(codesign -dvvv /tmp/opd_camera_build/OPDCamera.systemextension 2>&1 | awk -F= '/^CDHash=/ { print $2; exit }')"
+  CAM_CDHASH="$(codesign -dvvv /tmp/opd_camera_build/OPDCamera.systemextension 2>&1 | awk -F= '/^CDHash=/ && !seen { print $2; seen = 1 }')"
   echo "==> NOTE: OPDCamera.systemextension CDHash=${CAM_CDHASH:-unknown}"
   echo "    Re-run 'python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust' before building a release boot.img so TrustCache matches."
 fi

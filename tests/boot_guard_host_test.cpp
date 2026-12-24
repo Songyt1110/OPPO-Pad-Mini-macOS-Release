@@ -144,12 +144,62 @@ void testWatchdogStateMachine() {
     assert(bgWatchdogStep(wdNoReboot, true, 1005u) == kBgWdogConfirm);
 }
 
+void testHilAutoResetWatchdog() {
+    // Clamping bounds: 0 stays OFF, <60 clamps up to 60, >14400 clamps down to 14400.
+    assert(bgClampAutoReset(0u) == 0u);
+    assert(bgClampAutoReset(10u) == kBgAutoResetMinS);
+    assert(bgClampAutoReset(300u) == 300u);
+    assert(bgClampAutoReset(99999u) == kBgAutoResetMaxS);
+
+    // Default OFF (0) never fires regardless of uptime.
+    BgAutoResetState off = {};
+    bgAutoResetInit(off, 0u);
+    assert(!off.armed && !off.triggered && off.deadlineSec == 0u);
+    assert(bgAutoResetStep(off, 100000u) == kBgAutoResetNone);
+
+    // Armed via boot-arg (`opd-autoreset=300`): fires once at uptime >= 300.
+    BgAutoResetState st = {};
+    bgAutoResetInit(st, 300u);
+    assert(st.armed && !st.triggered && st.deadlineSec == 300u);
+    assert(bgAutoResetStep(st, 299u) == kBgAutoResetNone);
+    assert(bgAutoResetStep(st, 300u) == kBgAutoResetReboot);
+    assert(!st.armed && st.triggered);
+    // Subsequent polls never double-fire.
+    assert(bgAutoResetStep(st, 305u) == kBgAutoResetNone);
+
+    // Runtime arm from current uptime + disarm cleanly prevents reset.
+    BgAutoResetState dyn = {};
+    bgAutoResetArmFromNow(dyn, 120u, 180u);
+    assert(dyn.armed && dyn.deadlineSec == 300u);
+    assert(bgAutoResetStep(dyn, 250u) == kBgAutoResetNone);
+    bgAutoResetDisarm(dyn);
+    assert(!dyn.armed && dyn.deadlineSec == 0u);
+    assert(bgAutoResetStep(dyn, 400u) == kBgAutoResetNone);
+
+    // Runtime arm with deltaSec < kBgAutoResetMinS clamps up to 60s; deltaSec == 0 disarms.
+    bgAutoResetArmFromNow(dyn, 100u, 10u);
+    assert(dyn.armed && dyn.deadlineSec == 100u + kBgAutoResetMinS);
+    bgAutoResetArmFromNow(dyn, 100u, 0u);
+    assert(!dyn.armed && !dyn.triggered && dyn.deadlineSec == 0u);
+
+    // Re-arming after a previous trigger resets triggered=false and fires again at new deadline.
+    bgAutoResetArmFromNow(st, 500u, 120u);
+    assert(st.armed && !st.triggered && st.deadlineSec == 620u);
+    assert(bgAutoResetStep(st, 619u) == kBgAutoResetNone);
+    assert(bgAutoResetStep(st, 620u) == kBgAutoResetReboot);
+
+    // Overflow saturation near UINT32_MAX.
+    bgAutoResetArmFromNow(dyn, UINT32_MAX - 10u, 300u);
+    assert(dyn.armed && dyn.deadlineSec == UINT32_MAX);
+}
+
 } // namespace
 
 int main() {
     testPackClassifyAndForeignGuard();
     testMultiBootCrashLoopAndFallback();
     testWatchdogStateMachine();
-    std::printf("PASS: boot_guard_host_test (3/3 suites: cell-guard, crash-loop fallback, WS watchdog + ASan/UBSan)\n");
+    testHilAutoResetWatchdog();
+    std::printf("PASS: boot_guard_host_test (4/4 suites: cell-guard, crash-loop fallback, WS watchdog, HIL autoreset + ASan/UBSan)\n");
     return 0;
 }

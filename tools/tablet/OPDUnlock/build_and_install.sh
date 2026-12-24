@@ -49,8 +49,9 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
 clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$REPO_ROOT/board/opd2515/package" -I"$SCRIPT_DIR" \
-  "$SCRIPT_DIR/opd-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
+  "$SCRIPT_DIR/opd-unlockd.mm" "$SCRIPT_DIR/OPDIdleDisplayMonitor.mm" \
+  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
+  -framework CoreFoundation -framework ApplicationServices -framework SystemConfiguration -framework ServiceManagement -lbsm \
   -o "$OUT_DIR/opd-unlockd"
 
 echo "==> [2/4] Compiling OPDUnlockPlugin (ObjC++ mechanism + Liquid Glass PIN/Pattern SwiftUI)..."
@@ -148,6 +149,49 @@ echo macos | sudo -S sh -c '
   mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
   chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
   chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
+
+  # Pristine AuthorizationDB backups required by `enable-authdb` and
+  # restore_authdb.sh. Snapshot the live stock rights only when absent so an
+  # existing restore point is never overwritten. (enableAuthDb also self-heals
+  # missing backups for kit/manual installs.)
+  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  for right in system.login.console system.login.screensaver; do
+    bak="/Library/Application Support/org.unixnu.OPDUnlock/backup/$right.plist"
+    if [ ! -f "$bak" ]; then
+      tmp="$bak.tmp.$$"
+      /usr/bin/security authorizationdb read "$right" > "$tmp"
+      # Validate the snapshot is a parseable plist before it becomes the
+      # immutable restore point.
+      if ! /usr/bin/plutil -lint "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        echo "WARN: $right current authdb is not a valid plist; skipped pristine backup" >&2
+        continue
+      fi
+      # Never freeze an already-plugin-modified console DB as the "pristine"
+      # restore point. Match the exact XML <string> element (the bare token
+      # would also match loginwindow:login-extra / loginwindow:login,privileged)
+      # and reject any DB already carrying OPDUnlockPlugin:pin -- including the
+      # anomalous config where both mechanisms coexist (plugin check first).
+      if [ "$right" = "system.login.console" ]; then
+        if grep -q "<string>OPDUnlockPlugin:pin</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already carries OPDUnlockPlugin:pin; skipped pristine backup" >&2
+          continue
+        fi
+        if ! grep -q "<string>loginwindow:login</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
+          continue
+        fi
+      fi
+      # Lock down the temp file before the atomic rename into the backup dir.
+      chmod 0600 "$tmp"
+      chown root:wheel "$tmp"
+      mv "$tmp" "$bak"
+    fi
+  done
 
   rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
   cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/

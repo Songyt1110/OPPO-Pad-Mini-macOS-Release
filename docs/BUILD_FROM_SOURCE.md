@@ -220,7 +220,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 
 初始化会自动：
 1. 在 `/var/db/opd-ota-builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
-2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` `KernelCache`（SHA-256 锁定 `d1003b51…`）；
+2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
 3. 核验你本机提取并存放在 `--fw-dir` 中的 5 个构建期固件（`.pins` 校验）。
 
 之后每次项目发布新版源码，只需打开平板上的 **「OPPO Pad 控制中心 → 系统更新」** 点击一键更新，平板会自动下载几 MB 的已验签纯开源源码包，用 8 核 Oryon 在本机增量编译 + 纯 Python `XnuPrelink` 并经 `BootGuard` 自动写入 `p17` `macos-next` 槽位试飞！
@@ -249,7 +249,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --sign-key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
-  `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。
+  `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
 ---
 

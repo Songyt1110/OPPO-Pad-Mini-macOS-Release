@@ -122,7 +122,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 mkdir -p /tmp/opdunlock && zstd -d releases/companion/OPDUnlock-kit.tar.zst -c | tar -xf - -C /tmp/opdunlock
 ```
 
-安装完成后，可在 `OPDTouchControl` → **触控解锁** 面板中设置 4 位 PIN 码、3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐私隐藏连线模式。如遇任何锁屏异常，可随时通过 SSH 运行包内附带的 `sudo bash restore_authdb.sh` 在 1 秒内无损恢复系统原生登录界面。
+安装完成后，可在 `OPDTouchControl` → **触控解锁** 面板中设置 4 位 PIN 码、3×3 九宫格手势、单手偏置（偏左/居中/偏右）及隐私隐藏连线模式。首次启用时（App 内开启或 `sudo opd-unlock-ctl enable-authdb`）会**自动把当前原厂 `system.login.console` / `system.login.screensaver` 备份到 `/Library/Application Support/org.unixnu.OPDUnlock/backup/`（0600 root）**，无需手工备份；已有备份永不覆盖，若检测到当前 authdb 已被插件改过但备份缺失会明确拒绝。如遇任何锁屏异常，可随时通过 SSH 运行包内附带的 `sudo bash restore_authdb.sh`（或备份目录内同名脚本）在 1 秒内无损恢复系统原生登录界面。
 
 ### 3. 安装 `opd-hw-check`（零依赖硬件体检 CLI）
 

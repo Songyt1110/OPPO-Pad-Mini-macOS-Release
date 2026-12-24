@@ -53,6 +53,7 @@ sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默�
 
 | 类别 | 建议本地路径（gitignored） | 说明 |
 |---|---|---|
+| OPPO 官方开源内核参考源码（`oppo/sm8845_b_16.0_pad_mini`） | `capture/oppo-kernel/` | 浅克隆 OPPO 官方 `SM8845P` 三仓：`android_kernel_common_oppo_sm8845`（GKI 主干）、`android_kernel_oppo_sm8845`（构建入口/顶层工程）、`android_kernel_modules_and_devicetree_oppo_sm8845`（外设驱动 + DTS，查屏幕/触控/电池充电/音视频/传感器最有用），详见 [docs/DEV_WORKFLOW.md §5.1](DEV_WORKFLOW.md#51-oppo-官方开源内核仓库专对-oppo-pad-mini--sm8845p) |
 | 实机设备树与内存映射 | `capture/live.dts`、`capture/iomem.txt`、`capture/gpt-tables.txt` | 物理地址、中断号、SMMU SID 与分区边界真值 |
 | 原厂内核模块（`.ko`） | `capture/groundtruth/ko/vendor_dlkm/lib/modules/` | 供 `scripts/ko_decompile_cache.py` / `ko_disasm_cache.py` 本地建缓存 |
 | 闭源固件分段（ELF / `Data.msc`） | `capture/groundtruth/wpss-fw/` | 供 `scripts/fw_cache.py` 本地建索引与解码日志 |

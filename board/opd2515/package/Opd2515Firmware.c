@@ -3,8 +3,12 @@
 // (ADSP, SOCCP, WPSS/WCN7750, BT). Reads directly from UFS LUN4 GPT partitions following the
 // active Qualcomm A/B boot slot (`boot_a`/`boot_b` GPT attributes, with `fw_slot=a|b` override).
 // Zero firmware blobs are ever bundled into boot.img or committed to Git.
+#ifdef OPD_HOST_TEST
+#include "OpdHostKernelShim.h"
+#else
 #include <IOKit/IOLib.h>
 #include <sys/errno.h>
+#endif
 #include <string.h>
 #include "Opd2515FwSlot.h"
 #include "qcom/FatVolume.h"
@@ -44,6 +48,24 @@ static volatile uint32_t gModemState; /* 0 = unmounted, 1 = publishing, 2 = moun
 
 static volatile uint32_t gSlotState; /* 0 = unresolved, 1 = publishing, 2 = resolved */
 static OpdFwSlotInfo gSlotInfo;
+
+#ifdef OPD_HOST_TEST
+void opd2515_fw_host_reset_state(void)
+{
+    if (gModemPart) {
+        IOFreeType(gModemPart, struct opd_partition);
+        gModemPart = NULL;
+    }
+    if (gModemVol) {
+        IOFreeType(gModemVol, FatVolume);
+        gModemVol = NULL;
+    }
+    bzero(gModemPartName, sizeof(gModemPartName));
+    __atomic_store_n(&gModemState, 0u, __ATOMIC_RELEASE);
+    bzero(&gSlotInfo, sizeof(gSlotInfo));
+    __atomic_store_n(&gSlotState, 0u, __ATOMIC_RELEASE);
+}
+#endif
 
 static void publishActiveSlot(const OpdFwSlotInfo *info, uint32_t lun, bool haveLun)
 {

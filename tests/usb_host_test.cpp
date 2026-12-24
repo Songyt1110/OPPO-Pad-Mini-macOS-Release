@@ -4,6 +4,7 @@
 // Compiled on macOS with: -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined
 #include "Opd2515UsbProto.h"
 
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -104,7 +105,96 @@ static uint32_t makeReadResp(uint8_t out[kPmicGlinkMaxMsg], uint32_t cci,
     return kUcsiV2MsgBytes;
 }
 
-static void testUcsiStateMachine() {
+static void testTruncatedUnplug(const UcsiSm &connected, const uint8_t *unplug) {
+    uint8_t tx[kPmicGlinkMaxMsg];
+    auto open = [](const UcsiSm &s) {
+        return hostGateOpen(s.statusValid, s.conn.connected, s.conn.partnerType, s.conn.powerSource, true);
+    };
+    CHECK(connected.state == kUcsiAskStatus && !connected.polling && open(connected));
+    // Even the first write/read can go unanswered. Do not depend on a
+    // malformed response to start the deadline, or let one restart it.
+    CHECK(ucsiNeedsTick(connected));
+    UcsiSm silent = connected;
+    uint32_t elapsed = 0, reads = 0;
+    for (const uint32_t delay : {20u, 40u, 80u, 160u, 250u, 250u, 250u, 250u}) {
+        CHECK(ucsiPollDelayMs(silent) == delay);
+        elapsed += delay;
+        CHECK(ucsiTick(&silent, tx) == 12u && ucsiNeedsTick(silent));
+        if (elapsed <= 1200u) ++reads;
+    }
+    CHECK(reads == 7u && reads < 24u && elapsed == 1300u);
+    while (ucsiNeedsTick(silent)) {
+        elapsed += ucsiPollDelayMs(silent);
+        CHECK(elapsed <= 5250u);
+        ucsiTick(&silent, tx);
+    }
+    CHECK(elapsed == 5050u && silent.polls == 23u && silent.state == kUcsiFailed && !open(silent));
+    CHECK(!silent.statusValid && silent.generation == connected.generation + 1);
+    // A full queue can reject the GET_CONNECTOR_STATUS command itself.
+    // An old complete sample cannot stand in for an unsent command.
+    UcsiSm refused = connected;
+    const uint32_t n = ucsiIssue(&refused, kUcsiAskStatus, tx, kUcsiCmdGetConnStat);
+    CHECK(n == 544u);
+    ucsiSendRejected(refused, n);
+    CHECK(ucsiPollDelayMs(refused) == 250u && refused.retryWrite);
+    CHECK(ucsiReceive(&refused, unplug, 544u, tx) == 0u && open(refused));
+    CHECK(ucsiTick(&refused, tx) == n && getLe32(tx + 8) == kUcsiOpWrite);
+    CHECK(getLe32(tx + 0x14) == kUcsiCmdGetConnStat && refused.polls == 1u);
+    CHECK(ucsiTick(&refused, tx) == 12u && getLe32(tx + 8) == kUcsiOpRead);
+    ucsiSendRejected(refused, 12u);
+    CHECK(ucsiPollDelayMs(refused) == 250u && !refused.retryWrite);
+    CHECK(ucsiTick(&refused, tx) == 12u && refused.polls == 3u);
+    CHECK(ucsiReceive(&refused, unplug, 544u, tx) == 544u && !open(refused));
+    UcsiSm pending = connected;
+    CHECK(ucsiReceive(&pending, unplug, 543u, tx) == 0u); // final byte of V2 ret_code missing
+    CHECK(pending.state == kUcsiAskStatus && pending.polling);
+    CHECK(pending.errors == connected.errors + 1);
+
+    UcsiSm recovered = pending;
+    CHECK(ucsiTick(&recovered, tx) == 12u && getLe32(tx + 8) == kUcsiOpRead);
+    CHECK(ucsiReceive(&recovered, unplug, 544u, tx) == 544u);
+    CHECK(recovered.state == kUcsiAckStatus && !recovered.polling);
+    CHECK(recovered.statusValid && !recovered.conn.connected && !open(recovered));
+    CHECK(ucsiTick(&recovered, tx) == 0u); // previously armed timer is harmless
+
+    uint8_t bad[kPmicGlinkMaxMsg];
+    for (uint32_t length = 0; length < 18u; ++length) {
+        UcsiSm s = connected;
+        makeReadResp(bad, kCciCmdComp | (length << 8));
+        UcsiReadReply r{};
+        CHECK(parseUcsiReadReply(bad, kUcsiV2MsgBytes, &r));
+        CHECK(!completeConnectorSample(s.version, r));
+        CHECK(ucsiReceive(&s, bad, 544u, tx) == 0u && s.polling);
+        CHECK(s.state == kUcsiAskStatus && s.generation == connected.generation);
+    }
+    UcsiSm failed = connected;
+    makeReadResp(bad, kCciError);
+    CHECK(ucsiReceive(&failed, bad, 544u, tx) == 544u && failed.state == kUcsiAckStatus);
+    CHECK(!open(failed) && !failed.statusValid && !failed.conn.connected);
+
+    for (bool silence : {false, true}) {
+        UcsiSm s = pending;
+        for (uint32_t i = 0; i < kUcsiStatusMaxPolls; ++i) {
+            CHECK(ucsiTick(&s, tx) == 12u && getLe32(tx + 8) == kUcsiOpRead);
+            if (!silence) CHECK(ucsiReceive(&s, unplug, 543u, tx) == 0u);
+            CHECK(s.polling && s.state == kUcsiAskStatus);
+        }
+        CHECK(ucsiTick(&s, tx) == 0u && s.state == kUcsiFailed && !s.polling);
+        CHECK(!s.statusValid && !s.conn.connected && !s.conn.powerSource);
+        CHECK(s.conn.partnerType == kPartnerNone && !s.conn.rawStatus && !s.conn.rdo);
+        CHECK(s.generation == connected.generation + 1 && !open(s));
+        CHECK(!autoPoweredDockHostOpen(true, s.statusValid, s.conn.connected, s.conn.partnerType,
+                                        s.conn.powerSource, false, true));
+        HostGate gate{};
+        CHECK(hostGateStep(&gate, open(s), s.conn.connected, s.generation, true, 1000, 1000) == -1);
+        CHECK(ucsiTick(&s, tx) == 0u);
+    }
+}
+
+constexpr uint32_t kSm8845pStatusCci = 0x80001200u; // SOCCP GET_CONNECTOR_STATUS, 18 B
+constexpr uint32_t kFullStatusCci = kCciCmdComp | (19u << 8);
+
+static void testUcsiStateMachine(uint32_t statusCci) {
     UcsiSm sm = {};
     uint8_t rx[kPmicGlinkMaxMsg];
     uint8_t tx[kPmicGlinkMaxMsg];
@@ -147,7 +237,7 @@ static void testUcsiStateMachine() {
     // Report UFP + connected + PD sink (PD passthrough dock!).
     const uint32_t dockStatus = (static_cast<uint32_t>(kPartnerUfp) << 29) | (1u << 21) | (1u << 19) |
                                 (static_cast<uint32_t>(kOpModePd) << 16);
-    makeReadResp(rx, kCciCmdComp, dockStatus, 0x1304b12cu);
+    makeReadResp(rx, statusCci, dockStatus, 0x1304b12cu);
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 544u && sm.state == kUcsiAckStatus);
     CHECK(sm.statusValid && sm.conn.connected && sm.conn.partnerType == kPartnerUfp && !sm.conn.powerSource);
     CHECK(sm.conn.opMode == kOpModePd && sm.generation == 1u);
@@ -162,18 +252,24 @@ static void testUcsiStateMachine() {
     CHECK(ucsiReceive(&sm, notif, 24u, tx) == 12u);
     makeReadResp(rx, (1u << 1));
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 544u && sm.state == kUcsiAskStatus);
-    makeReadResp(rx, kCciCmdComp, 0u, 0u); // unplugged
+    makeReadResp(rx, statusCci, 0u, 0u); // unplugged
+    testTruncatedUnplug(sm, rx);
+    UcsiReadReply r{};
+    CHECK(parseUcsiReadReply(rx, kUcsiV2MsgBytes, &r));
+    CHECK(completeConnectorSample(sm.version, r));
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 544u && sm.state == kUcsiAckStatus);
     CHECK(!sm.conn.connected && sm.generation == 2u);
     makeReadResp(rx, kCciAckComp);
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 544u && sm.state == kUcsiAckChange);
     makeReadResp(rx, kCciAckComp);
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 0u && sm.state == kUcsiReady && sm.changes == 1u);
+    CHECK(sm.errors == 0u);
 
     // Timeout guard.
     CHECK(ucsiStart(&sm, tx) == 12u);
     sm.polling = true;
     for (uint32_t i = 0; i < kUcsiMaxPolls; ++i) {
+        CHECK(ucsiPollDelayMs(sm) == 20u);
         CHECK(ucsiTick(&sm, tx) == 12u);
         sm.polling = true;
     }
@@ -415,15 +511,50 @@ static void testPoweredPdDockCableLiveAndInterlock() {
     CHECK(ev.mux == 3u && ev.pin == 4u && ev.mode == kModeUsbDp && ev.hpdHigh && ev.hpdIrq);
 }
 
+static void testConnectorStatusReplies() {
+    uint8_t rx[kPmicGlinkMaxMsg], tx[kPmicGlinkMaxMsg];
+    auto accepted = [&](uint32_t cci, uint32_t bytes = kUcsiV2MsgBytes) {
+        UcsiSm s{};
+        s.state = kUcsiAskStatus;
+        s.version = 0x0210u;
+        s.bufBytes = kUcsiV2BufBytes;
+        makeReadResp(rx, cci);
+        const auto n = ucsiReceive(&s, rx, bytes, tx);
+        return n == kUcsiV2MsgBytes && s.state == kUcsiAckStatus && s.statusValid;
+    };
+    CHECK(accepted(kSm8845pStatusCci));
+    CHECK(accepted(kFullStatusCci));
+    for (uint32_t length = 0; length < 18u; ++length)
+        CHECK(!accepted(kCciCmdComp | (length << 8)));
+    for (uint32_t bit : {kCciNotSupported, kCciCancelComp, kCciBusy, kCciError, kCciResetComp, kCciAckComp})
+        CHECK(!accepted(kSm8845pStatusCci | bit));
+    CHECK(!accepted(kSm8845pStatusCci, kUcsiV2MsgBytes - 1));
+    CHECK(!accepted(kSm8845pStatusCci, kUcsiV1MsgBytes));
+    CHECK(!accepted(kSm8845pStatusCci, kUcsiV1MsgBytes - 1));
+
+    UcsiReadReply r{};
+    r.valid = true;
+    for (uint16_t version : {0x0110u, 0x0120u, 0x0200u}) {
+        r.version = version;
+        r.bufBytes = ucsiBufBytesForVersion(version);
+        r.cci = kCciCmdComp | ((version == 0x0110u ? 9u : 11u) << 8);
+        CHECK(completeConnectorSample(version, r));
+        r.cci -= 1u << 8;
+        CHECK(!completeConnectorSample(version, r));
+    }
+}
+
 int main() {
+    testConnectorStatusReplies();
     testRepeaterTables();
     testUcsiWireAndStockVectors();
-    testUcsiStateMachine();
+    testUcsiStateMachine(kSm8845pStatusCci);
+    testUcsiStateMachine(kFullStatusCci);
     testAltmode();
     testHostGateAndInterlocks();
     testSmmuPlanAndTable();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (8/8 suites)\n");
+    std::printf("usb_host_test: ALL PASS (9/9 suites)\n");
     return 0;
 }
