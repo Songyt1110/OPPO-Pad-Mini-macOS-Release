@@ -87,7 +87,7 @@ struct Media {
     struct qcom_iris_session iris;
     struct qcom_iris_session_ops ops;
     enum qcom_iris_codec codec;
-    bool codecSet;
+    bool codecSet, encTenBit;
     uint32_t width, height, inSize, outSize, encStride, encScanline;
     bool inputOn, outputOn, haveInfo, draining, sourceChange, eos;
     struct qcom_iris_stream_info info;
@@ -308,6 +308,16 @@ uint32_t codecToFourcc(enum qcom_iris_codec c) {
     default:                return FourccH264;
     }
 }
+/* What an encoder's client has to give for a raw frame and a coded picture, and the frame's line (P010: two bytes a sample). */
+void encoderSizes(Media *m) {
+    const struct qcom_iris_buffer_query q = {.encoder = true, .codec = m->codec, .src_width = m->encStride, .src_height = m->encScanline,
+                                             .dst_width = m->width, .dst_height = m->height, .num_vpp_pipe = m->iris.num_vpp_pipe,
+                                             .ten_bit = m->encTenBit, .bitrate_mode = 0, .frame_rc = 1};
+    m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
+    m->outSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufOutput), 4096);
+    if (m->outSize < 262144u) m->outSize = 262144u;
+}
+uint32_t encoderLine(const Media *m) { return m->encTenBit ? m->encStride * 2 : m->encStride; }
 int setFormat(Media *m, V4l2Format *f) {
     if (m->encoder) {
         if (m->inputOn || m->outputOn) return Ebusy;
@@ -325,31 +335,27 @@ int setFormat(Media *m, V4l2Format *f) {
             int r = openIris(m);
             if (!r && qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 0)) r = Einval;
             if (r) { closeIris(m); m->codecSet = false; return r; }
-            const struct qcom_iris_buffer_query q = {.encoder = true, .codec = m->codec, .src_width = m->encStride, .src_height = m->encScanline,
-                                                     .dst_width = m->width, .dst_height = m->height, .num_vpp_pipe = m->iris.num_vpp_pipe,
-                                                     .bitrate_mode = 0, .frame_rc = 1};
-            m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
-            m->outSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufOutput), 4096);
-            if (m->outSize < 262144u) m->outSize = 262144u;
+            m->encTenBit = false;
+            encoderSizes(m);
             f->num_planes = 1;
             f->planes[0].sizeimage = m->outSize;
             f->planes[0].bytesperline = 0;
             return 0;
         }
         if (f->type == TypeOutputMplane) {
-            if (!m->opened || f->pixelformat != FourccNv12) return Einval;
+            const bool ten = f->pixelformat == FourccP010;
+            if (!m->opened || (f->pixelformat != FourccNv12 && !(ten && m->codec == QcomIrisCodecHevc))) return Einval;
             if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
             m->width = f->width;
             m->height = f->height;
             m->encStride = alignUp(m->width, 128);
             m->encScanline = alignUp(m->height, 32);
             if (qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 0)) return Einval;
-            const struct qcom_iris_buffer_query q = {.encoder = true, .codec = m->codec, .src_width = m->encStride, .src_height = m->encScanline,
-                                                     .dst_width = m->width, .dst_height = m->height, .num_vpp_pipe = m->iris.num_vpp_pipe,
-                                                     .bitrate_mode = 0, .frame_rc = 1};
-            m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
+            if (qcom_iris_encoder_set_ten_bit(&m->iris, ten)) return Einval;
+            m->encTenBit = ten;
+            encoderSizes(m);   /* the coded buffers too: ask for the CAPTURE format after this one */
             f->num_planes = 1;
-            f->planes[0].bytesperline = m->encStride;
+            f->planes[0].bytesperline = encoderLine(m);
             f->planes[0].sizeimage = m->inSize;
             return 0;
         }
@@ -386,8 +392,8 @@ int getFormat(Media *m, V4l2Format *f) {
     if (m->encoder) {
         if (!m->codecSet) return Einval;
         if (type == TypeOutputMplane) {
-            f->width = m->width; f->height = m->height; f->pixelformat = FourccNv12;
-            f->planes[0].bytesperline = m->encStride;
+            f->width = m->width; f->height = m->height; f->pixelformat = m->encTenBit ? FourccP010 : FourccNv12;
+            f->planes[0].bytesperline = encoderLine(m);
             f->planes[0].sizeimage = m->inSize;
             return 0;
         }

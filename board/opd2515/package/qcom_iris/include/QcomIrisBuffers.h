@@ -26,7 +26,7 @@ struct qcom_iris_buffer_query {
     uint32_t fw_min_count;        /* the firmware's minimum output count from its settings change, 0 before one */
     uint32_t output_min_count;    /* buffers[BUF_OUTPUT].min_count */
     uint32_t num_vpp_pipe;        /* 4 on SM8550 */
-    bool ten_bit;                 /* decoder: a 10-bit stream, output P010 and reference pictures QC10C */
+    bool ten_bit;                 /* decoder: a 10-bit stream, output P010 and reference pictures QC10C; encoder: P010 in, HEVC Main 10 */
     uint32_t max_mbpf;            /* platform_inst_cap_sm8550 max_mbpf */
     uint32_t stage;               /* fw_caps[STAGE] */
     uint32_t b_frames, ltr_count; /* encoder fw_caps[B_FRAME], fw_caps[LTR_COUNT] */

@@ -285,6 +285,69 @@ static void test_encoder_colors(void) {
     assert(qcom_iris_apple_color_code("ITU_R_2020", QcomColorTransfer) == 14);
 }
 
+/* HEVC Main 10: the internal buffers against what OPPO's published driver asks for (its macros in hfi_buffer_iris4.h, HFI_BUFFER_*_H265E*,
+ * compiled apart and printed: profile Main 10, is_ten_bit 1, one pipe, stage 2, VBR), and the packets that say P010 and Main 10. */
+static void test_encoder_ten_bit(void) {
+    static const struct {uint32_t w, h, bin, comv, non_comv, line, picture, output;} oppo[] = {
+        {96, 96, 181760, 4096, 172800, 183808, 49152, 36864},
+        {640, 384, 1229312, 54784, 179456, 385536, 606208, 921600},
+        {864, 480, 2071808, 94720, 185088, 463104, 958464, 1556480},
+        {1280, 736, 4695296, 207872, 203520, 626944, 2031616, 884736},
+        {1920, 1088, 10400000, 458752, 240640, 869376, 4218880, 1961984},
+        {1088, 1920, 10400000, 469504, 244224, 965376, 4489216, 1961984},
+        {3840, 2176, 41556224, 1828864, 428800, 1602560, 16850944, 7835648},
+        {8192, 4352, 91991552, 7799808, 1243136, 3184896, 72278016, 16711680},
+    };
+    for (unsigned i = 0; i < sizeof oppo / sizeof oppo[0]; ++i) {
+        const uint32_t w = oppo[i].w, h = oppo[i].h;
+        struct qcom_iris_buffer_query q = {
+            .encoder = true, .codec = QcomIrisCodecHevc, .src_width = (w + 127) & ~127u, .src_height = h, .dst_width = w, .dst_height = h,
+            .crop_width = w, .crop_height = h, .num_vpp_pipe = 1, .ten_bit = true, .max_mbpf = (8192u * 4352u) / 256u, .stage = 2, .frame_rc = 1,
+        };
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufBin) >= oppo[i].bin);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufComv) == oppo[i].comv);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufNonComv) == oppo[i].non_comv);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufLine) == oppo[i].line);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufArp) == 204800);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufOutput) >= oppo[i].output);
+        /* OPPO gives the reference pictures one by one, mainline (and this driver) all in one buffer: one reference and three more */
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufScratch2) == 4 * oppo[i].picture + 4096);
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufVpss) == (q.src_width == w ? 0 : oppo[i].picture));
+        /* P010: two bytes a sample, lines aligned to 256 bytes, 32 and 16 rows */
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufInput) == ((((2 * w + 255) & ~255u) * (((h + 31) & ~31u) + ((h / 2 + 15) & ~15u)) + 4095) & ~4095u));
+        q.ten_bit = false;
+        assert(qcom_iris_buffer_size(&q, QcomIrisBufLine) < oppo[i].line && qcom_iris_buffer_size(&q, QcomIrisBufNonComv) < oppo[i].non_comv);
+    }
+
+    struct mock_ctx mc = { .next_iova = 0x30000000ULL };
+    struct qcom_iris_session_ops ops = {
+        .context = &mc, .send = mock_send, .allocate = mock_alloc, .release = mock_release, .wait = mock_wait,
+    };
+    uint32_t hid = 1, pid = 1;
+    struct qcom_iris_session s;
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 50, true, QcomIrisCodecH264, 1);
+    assert(qcom_iris_encoder_set_ten_bit(&s, true) != 0);   /* H.264 is 8 bits here (OPPO: HIGH_10 is not in alor's profiles) */
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 51, true, QcomIrisCodecHevc, 1);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 30) == 0);
+    assert(qcom_iris_encoder_set_ten_bit(&s, true) == 0);
+    assert(qcom_iris_session_set_cap(&s, QcomIrisCapProfileHevc, 2) == 0);
+    assert(qcom_iris_encoder_start_input(&s) == 0);
+    assert(qcom_iris_encoder_start_output(&s) == 0);
+    const uint32_t *p = mock_last(&mc, HFI_PROP_COLOR_FORMAT, 0);
+    assert(p && p[1] == HFI_PORT_RAW && p[3] == 3);              /* HFI_COLOR_FMT_P010 */
+    p = mock_last(&mc, HFI_PROP_PROFILE, 0);
+    assert(p && p[1] == HFI_PORT_BITSTREAM && p[3] == 2);        /* HFI_H265_PROFILE_MAIN_10 */
+    p = mock_last(&mc, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0);      /* in samples, not bytes (msm_venc_set_stride_scanline) */
+    assert(p && p[3] == (1920u << 16 | 1088) && p[4] == (1920u << 16 | 544));
+    assert(qcom_iris_encoder_set_ten_bit(&s, false) != 0);       /* not while it streams */
+    uint32_t line = 0;
+    for (unsigned i = 0; i < QcomIrisInternalMax; ++i) if (s.internal[i].type == QcomIrisBufLine) line = s.internal[i].size;
+    assert(line == 869376);
+    assert(qcom_iris_session_close(&s) == 0);
+    assert(mc.alloc_cnt == mc.release_cnt);
+}
+
 static void test_av1_noshow_handling(void) {
     /* Verify AV1 hidden reference frames (HFI_GEN2_PICTURE_NOSHOW, data_size=0) do NOT set f.error,
      * while real DATA_CORRUPT errors on AV1 and empty output buffers on H.264 STILL set f.error. */
@@ -381,6 +444,7 @@ int main(void) {
     test_encoder_sessions();
     test_encoder_frame_rate();
     test_encoder_colors();
+    test_encoder_ten_bit();
     test_av1_noshow_handling();
     test_hdr_color_metadata();
     printf("PASS: iris_session_host_test (Iris4 VPU4x AV1/VP9 dec + NOSHOW + HDR color metadata + H264/HEVC enc + ASan/UBSan)\n");
