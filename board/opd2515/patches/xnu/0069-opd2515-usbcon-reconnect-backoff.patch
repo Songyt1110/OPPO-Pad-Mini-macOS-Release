@@ -1,0 +1,32 @@
+usbcon: on a wall charger the console reconnected every 8.7 s for ever and filled the console log; the pause now doubles after every fourth attempt nobody answered, up to 64 s.
+
+diff -urN a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c	2026-12-24 08:43:16.533461700 +0100
++++ b/bsd/dev/sm8845_usbcon.c	2026-12-24 08:43:16.569461700 +0100
+@@ -2142,6 +2142,7 @@
+ 	uint64_t uncfg_since = 0;
+ 	uint64_t susp_since = 0;
+ 	uint64_t last_reconn_us = 0;
++	uint32_t reconn_vain = 0, reconn_setups = 0;
+ 	uint64_t still_since = 0;
+ 	uint32_t last_soffn = 0;
+ 
+@@ -2229,7 +2230,17 @@
+ 				if (uncfg_since == 0) {
+ 					uncfg_since = now;
+ 				} else if (now - uncfg_since >= 6000000ULL &&
+-				    (last_reconn_us == 0 || now - last_reconn_us >= 8000000ULL)) {
++				    (last_reconn_us == 0 || now - last_reconn_us >= (8000000ULL << (reconn_vain / 4u)))) {
++					/*
++					 * On a wall charger no host ever answers: after every fourth attempt in vain wait
++					 * twice as long, 64 s at the most. A new host starts the enumeration by itself.
++					 */
++					if (u.setups != reconn_setups) {
++						reconn_setups = u.setups;
++						reconn_vain = 0;
++					} else if (reconn_vain < 12u) {
++						reconn_vain++;
++					}
+ 					uncfg_since = now;
+ 					last_reconn_us = now;
+ 					usbcon_soft_reconnect("unconfigured-timeout");

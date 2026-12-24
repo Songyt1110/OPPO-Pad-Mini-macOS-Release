@@ -63,3 +63,4 @@
 0066-opd2515-ufs-host-reset.patch
 0067-opd2515-options-is-nvram.patch
 0068-opd2515-boot-picture.patch
+0069-opd2515-usbcon-reconnect-backoff.patch
