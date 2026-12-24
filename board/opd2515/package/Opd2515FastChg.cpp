@@ -2279,8 +2279,8 @@ void svoocWorker() {
     }
     if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u || __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
         for (int i = 0; i < 3 && !dropPdVoltage("the thread ends"); ++i) IOSleep(200);
-        opd2515_battery_set_icl(-1, 0u);
     }
+    opd2515_battery_set_icl(-1, 0u);   // also what was agreed at 5 V: nobody is there any more to change it
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
     opd2515_battery_watch(0u, 0u);

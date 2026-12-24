@@ -581,7 +581,7 @@ static void testCharges() {
     ma = 0u;
     at(60000u, [&] { ma = pumpedMa(); });
     run(90);
-    assert(W.sessions == 1u && ma >= 2000u && W.watchdogs == 0u && W.mv == 5000u && W.fw[kPropIclOrSusp] != 0);
+    assert(W.sessions == 1u && ma >= 2000u && W.watchdogs == 0u && W.mv == 5000u && W.fw[kPropIclOrSusp] == -1);
 
     begin(kPdFixed);
     uint32_t mv = 0u;
