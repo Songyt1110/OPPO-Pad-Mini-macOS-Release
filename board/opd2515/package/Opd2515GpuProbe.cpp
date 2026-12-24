@@ -665,6 +665,12 @@ constexpr GpuOpp kAlorGpuOpps[] = {
     {1225, 448, 18671875, 0x88295ffdu },
 };
 
+// The control centre's limits. gCapMhz: no step above it (0 = none). gOverMhz: one step more than the stock table, at the voltage of the
+// stock table's highest step, which is also the highest the rail has (cmd-db: gfx.lvl ends at 448). So it is only what this chip can do
+// without more voltage; too much shows as wrong pictures or a stuck GPU, which restarts by itself. Never kept by the driver.
+volatile uint32_t gCapMhz = 0u, gOverMhz = 0u, gOverAsk = 0u;
+constexpr uint32_t kOverMaxMhz = 1400u;
+
 struct GmuOpp { uint32_t mhz, level; };
 constexpr GmuOpp kAlorGmuOpps[] = {
     {475,  56},
@@ -740,6 +746,12 @@ bool buildHfiTables() {
         gGpuMhz[gNumGpu] = kAlorGpuOpps[i].mhz;
         gGpuLevel[gNumGpu] = kAlorGpuOpps[i].level;
         gGpuKbps[gNumGpu] = kAlorGpuOpps[i].kbps;
+        ++gNumGpu;
+    }
+    if (const uint32_t over = gOverMhz; over > gGpuMhz[gNumGpu - 1u] && over <= kOverMaxMhz && gNumGpu < kGxMax) {
+        gGpuMhz[gNumGpu] = over;
+        gGpuLevel[gNumGpu] = gGpuLevel[gNumGpu - 1u];
+        gGpuKbps[gNumGpu] = gGpuKbps[gNumGpu - 1u];
         ++gNumGpu;
     }
     // Exact 11-level Alor DT qcom,bus-table-ddr (live.dts:15959, verified in msm_kgsl.ko)
@@ -1717,10 +1729,12 @@ static bool sendAopAcdQmp(bool enable) {
 
 __attribute__((noinline))
 static bool sendHfiAcdInit() {
-    uint32_t acdLvls[17] = {};
+    uint32_t acdLvls[18] = {};
     constexpr unsigned kCount = sizeof(kAlorGpuOpps) / sizeof(kAlorGpuOpps[0]);
     for (unsigned i = 0; i < kCount && i < 17u; ++i) acdLvls[i] = kAlorGpuOpps[i].acd;
-    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, kCount);
+    const bool over = gNumGpu > kCount + 1u;   // step 0 is "off"
+    if (over) acdLvls[17] = kAlorGpuOpps[kCount - 1u].acd;
+    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, over ? kCount + 1u : kCount);
     if (n == 0u) return false;
 
     // Strict Gen8 order (msm_kgsl.ko gen8_hfi_send_acd_feature_ctrl 0x5bfa4, reversed vs A6xx):
@@ -1955,6 +1969,12 @@ void gpuDcvsTick() {
         gBwDcvs, gpuDefaultBwIdxForOpp(prevOpp), maxBwIdx, gDcvs.maxOpp,
         preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
         bwGxCapOpp, bwIdx, bwAbMbps);
+
+    if (const uint32_t cap = gCapMhz; cap != 0u) {
+        uint32_t o = gNumGpu - 1u;
+        while (o > 1u && gGpuMhz[o] > cap) --o;
+        if (bwGxCapOpp == 0u || o < bwGxCapOpp) bwGxCapOpp = o;
+    }
 
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
@@ -3973,6 +3993,20 @@ void gpuUnpark() {
     while (!ok) IOSleep(60000);   // no picture until a restart; tearing the service down under its users would be worse
 }
 
+// The GMU takes its table of steps only while it starts, so a new one needs the GPU off and on (about 0.2 s, like a sleep). true: done.
+bool gpuNewTable() {
+    gpuPark();
+    if (__atomic_load_n(&gParkState, __ATOMIC_ACQUIRE) != 2u) return false;   // busy: asked again in the next turn
+    __atomic_store_n(&gOverAsk, 0u, __ATOMIC_RELEASE);
+    if (!buildHfiTables()) {
+        gOverMhz = 0u;
+        (void)buildHfiTables();
+    }
+    gpuUnpark();
+    sm8845_usbcon_printf("[gpu] highest step now %u MHz\r\n", gGpuMhz[gNumGpu - 1u]);
+    return true;
+}
+
 // ---- A job that never ends ----
 // Without this the picture stood still until the next restart. The GPU is switched off and on as for a sleep, which also resets it; every job
 // that was queued counts as done (a picture or two may show garbage), and the next ones run. The answer to GetStatus says "a restart came back".
@@ -4367,6 +4401,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                             continue;
                         }
                         if (__atomic_exchange_n(&gHangWant, 0u, __ATOMIC_ACQ_REL) != 0u) gpuQueueEndless();
+                        if (__atomic_load_n(&gOverAsk, __ATOMIC_ACQUIRE) != 0u && gpuNewTable()) continue;
                         if (gpuStuck(hang)) {
                             gpuRestartStuck(smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u);
                             hang = {};
@@ -5134,6 +5169,24 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strncmp(line, "gpu", 3) != 0 || (line[3] != '\0' && line[3] != ' ')) return 0;
     const char *arg = line + 3;
     while (*arg == ' ') ++arg;
+    if (strncmp(arg, "cap ", 4) == 0 || strncmp(arg, "over ", 5) == 0) {   // gpu cap <MHz|0> | gpu over <1226..1400|0>
+        const bool over = arg[0] == 'o';
+        uint32_t v = 0u;
+        for (const char *p = arg + (over ? 5 : 4); *p >= '0' && *p <= '9' && v < 100000u; ++p) v = v * 10u + static_cast<uint32_t>(*p - '0');
+        if (over && v != 0u && (v <= 1225u || v > kOverMaxMhz)) {
+            sm8845_usbcon_printf("\r\n[gpu] usage: gpu over <1226..%u | 0>\r\n", kOverMaxMhz);
+            return 1;
+        }
+        if (!over) {
+            gCapMhz = v;
+        } else if (gOverMhz != v) {
+            gOverMhz = v;
+            __atomic_store_n(&gOverAsk, 1u, __ATOMIC_RELEASE);
+            thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        }
+        sm8845_usbcon_printf("\r\n[gpu] cap=%u MHz over=%u MHz (0 = none)\r\n", gCapMhz, gOverMhz);
+        return 1;
+    }
     if (strncmp(arg, "opp ", 4) == 0) {
         uint32_t opp = 0u;
         const char *p = arg + 4;
