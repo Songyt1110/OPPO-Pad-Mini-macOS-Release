@@ -1,5 +1,7 @@
-UFS: a request waits for the interrupt at once instead of looking for its answer during the first 10 us with the queue lock taken each time
-(kern.opd_ufs_no_early_poll = 0: as before), and a request that the interrupt has marked as done is not looked up in the controller again.
+UFS: a request looks for its answer without the queue lock (small writes too, for 30 us) and then waits for the interrupt; one that the
+interrupt has marked as done is not looked up in the controller again; and while others are on their way the controller is not asked
+whether it is alive. Before, every request took the lock over and over for 10 us, and parallel ones queued for it.
+kern.opd_ufs_no_early_poll = 0: as before.
 
 --- a/bsd/dev/sm8845_ufs.c
 +++ b/bsd/dev/sm8845_ufs.c
@@ -7,30 +9,52 @@ UFS: a request waits for the interrupt at once instead of looking for its answer
  uint32_t opd_ufs_coherent_lost;     /* times the translation unit had lost its settings in a sleep */
  static bool g_coh_probe;            /* the proof is running: no cache maintenance */
  static bool g_coh_probe_cmd;        /* memory holds another command than the caches */
-+int opd_ufs_no_early_poll = 1;      /* kern.opd_ufs_no_early_poll: a request waits for the interrupt at once */
++int opd_ufs_no_early_poll = 1;      /* kern.opd_ufs_no_early_poll: a request looks for its answer without the lock, then waits for the interrupt */
  uint64_t opd_ufs_retries;           /* kern.opd_ufs_retries: requests sent again after an error */
  static LCK_MTX_DECLARE(g_reset_mtx, &ufs_grp);  /* one reset of the controller at a time */
  static volatile bool g_resetting;               /* no request goes out; set under g_q_lock */
-@@ -820,8 +821,12 @@
+@@ -682,7 +683,8 @@
+ 		}
+ 		const uint32_t gen = __atomic_load_n(&g_reset_gen, __ATOMIC_ACQUIRE);
+ 		const bool resetting = g_resetting;
+-		const bool ready = (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP);
++		/* with other requests on their way the controller is known to be alive: two slow register reads less */
++		const bool ready = (opd_ufs_no_early_poll != 0 && __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_ACQUIRE) != 0u) || (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP);
+ 		if (ready && !resetting && !g_link_lost) {
+ 			break;
+ 		}
+@@ -810,7 +812,10 @@
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+ 	vm_offset_t buf  = c->direct ? c->direct : g_slots[slot].buf_va;
+ 
+-	const uint64_t spin = (c->read && c->length <= 32768u && opd_ufs_spin_us > 10) ? (uint64_t)MIN(opd_ufs_spin_us, 500) : 10ULL;
++	uint64_t spin = (c->read && c->length <= 32768u && opd_ufs_spin_us > 10) ? (uint64_t)MIN(opd_ufs_spin_us, 500) : 10ULL;
++	if (opd_ufs_no_early_poll != 0 && !c->read && c->length <= 32768u && opd_ufs_spin_us > 10) {
++		spin = 30ULL;           /* a small write only goes to the memory of the storage chip: about 20 us */
++	}
+ 	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
+ 	while (spin > 10ULL && now_us() - t0 < spin && (__atomic_load_n(&g_q.done_mask, __ATOMIC_ACQUIRE) & (1u << slot)) == 0u &&
+@@ -820,8 +825,12 @@
  	for (;;) {
  		boolean_t intr = ml_set_interrupts_enabled(FALSE);
  		lck_spin_lock(&g_q_lock);
 -		uint32_t reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
 +		uint32_t reaped = 0u;
  		done = opd_ufs_q_is_done(&g_q, slot);
-+		if (!done) {                                    /* the interrupt has seen it already in most cases: no register read under the lock */
++		if (!done || opd_ufs_no_early_poll == 0) {      /* the interrupt has seen it already in most cases: no register read under the lock */
 +			reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
 +			done = opd_ufs_q_is_done(&g_q, slot);
 +		}
  		if (done) {
  			lck_spin_unlock(&g_q_lock);
  			(void)ml_set_interrupts_enabled(intr);
-@@ -839,7 +844,8 @@
+@@ -839,7 +848,8 @@
  			(void)ml_set_interrupts_enabled(intr);
  			break;
  		}
 -		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
-+		/* No storage answers within 10 us. Looking for it that long, with the lock taken each time, made parallel requests queue for the lock. */
++		/* Looking for the answer in this loop takes the lock each time: parallel requests queued for it. The wait above does without. */
 +		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (opd_ufs_no_early_poll != 0 || now_us() - t0 >= 10ULL)) {
  			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
  			lck_spin_unlock(&g_q_lock);
