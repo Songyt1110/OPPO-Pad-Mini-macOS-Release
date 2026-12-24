@@ -146,6 +146,15 @@ static inline void restAfterFault(SampleRest &r, uint64_t now) {
 }
 static inline bool restOver(const SampleRest &r, uint64_t now) { return r.times < kRestTimes && now >= r.untilMs; }
 
+// Under the pumps the charger's own input has to be off. True: it was asked for and is not confirmed after so long; the session ends, and the
+// next one waits like after any other fault. Without that wait one began after the other.
+constexpr uint32_t kInputOffMs = 5000u;
+static inline bool inputStaysOn(SampleRest &r, bool asked, uint64_t askedAt, bool off, uint64_t now) {
+    if (!asked || off || now - askedAt <= kInputOffMs) return false;
+    restAfterFault(r, now);
+    return true;
+}
+
 } // namespace opd2515_watch
 
 #endif // OPD2515_BATTERY_WATCH_H

@@ -178,6 +178,24 @@ void testRest() {
     assert(!restOver(r, 100000000u));
 }
 
+// The firmware never confirms that the charger's input is off. The charging thread looks every 3 s whether a session may begin.
+void testInputStaysOn() {
+    SampleRest r = {};
+    unsigned sessions = 0u;
+    uint64_t begun[8] = {};
+    for (uint64_t now = 1000u; now < 3600000u; now += 3000u) {
+        if (!restOver(r, now)) continue;
+        assert(sessions < kRestTimes);
+        begun[sessions++] = now;
+        const uint64_t since = now;
+        while (!inputStaysOn(r, true, since, false, now)) now += 200u;
+        assert(now - since > 5000u && now - since <= 5200u);
+    }
+    assert(sessions == kRestTimes && begun[1] - begun[0] >= 60000u && begun[2] - begun[1] >= 60000u);
+    r = {};
+    assert(!inputStaysOn(r, true, 1000u, true, 100000u) && !inputStaysOn(r, false, 1000u, false, 100000u) && restOver(r, 100000u));
+}
+
 } // namespace
 
 int main() {
@@ -188,6 +206,7 @@ int main() {
     testTwoSensors();
     testJudge();
     testRest();
+    testInputStaysOn();
     printf("battery_watch_host_test: ALL PASSED\n");
     return 0;
 }

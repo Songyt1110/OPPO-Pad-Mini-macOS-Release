@@ -828,14 +828,16 @@ bool batTemp(const Opd2515BatteryTelemetry &t, int32_t *outTemp) {
 uint32_t armedNow() { return __atomic_load_n(&gFc.asleep, __ATOMIC_ACQUIRE) != 0u ? 0u : __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE); }
 
 // Both ways into the battery at once is what nobody has planned for: the charger's input goes off, and a session ends if that is not confirmed.
-constexpr uint32_t kBuckOffMs = 5000u;
 void holdBuck() {
     gFc.buckSuspended = true;
     gFc.buckHeldMs = nowMs();
     opd2515_battery_hold_input(1u);
 }
+__attribute__((noinline))
 bool buckStaysOn() {
-    return gFc.buckSuspended && nowMs() - gFc.buckHeldMs > kBuckOffMs && opd2515_battery_input_is_off() == 0;
+    if (!opd2515_watch::inputStaysOn(gFc.sampleRest, gFc.buckSuspended, gFc.buckHeldMs, opd2515_battery_input_is_off() != 0, nowMs())) return false;
+    traceAppendLine("the charger's input is not confirmed as off #%u", gFc.sampleRest.times);
+    return true;
 }
 
 __attribute__((noinline))
