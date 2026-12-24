@@ -1701,8 +1701,6 @@ static volatile uint32_t gGpuDcvsWakeLow = 0u;  // 0=normal 16ms DCVS tick (no s
 static volatile uint32_t gGpuAbqOn       = 0u;  // T-4.1c: GMU Quantized AB (`gpu abq on|off|status`), default OFF for E3 A/B
 static volatile uint32_t gGpuAcdReq      = 0u;  // T-4.1a: gpuprobe bit 0x10 requested
 static volatile uint32_t gGpuAcdQmpOk    = 0u;  // AOP QMP "{class: gpu, res: acd, val: 1}" succeeded before CX GDSC
-static volatile uint32_t gGpuBclReq      = 0u;  // `gpu bcl on|off`, taken over when the GPU next starts; off until tested
-static volatile uint32_t gGpuBclArmed    = 0u;  // HFI FEATURE_CTRL(0x0b): the GPU listens to the battery limiter
 static volatile uint32_t gGpuAcdArmed    = 0u;  // HFI FEATURE_CTRL(0x0c) + HFI_H2F_MSG_ACD(7) succeeded
 static volatile uint32_t gGpuAcdSetValOk = 0u;  // HFI_H2F_MSG_SET_VALUE(13, 0x70, 0x2c, 0) succeeded
 static volatile uint32_t gGpuAcdAck2     = 0u;
@@ -2159,13 +2157,6 @@ bool gmuUp(uint32_t speed) {
     if (__atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) {
         (void)sendHfiAcdInit();
-    }
-    gGpuBclArmed = 0u;
-    if (gGpuBclReq != 0u) {
-        // The battery's current limiter may slow the GPU down before the voltage breaks in. Between ACD and IFPC, data 1 as the stock kernel sends
-        // it (gen8_hfi_send_bcl_feature_ctrl). Refused: the GPU runs on as before.
-        uint32_t bcl[4] = { 0u, opd2515_power::kHfiFeatureBcl, 1u, 1u };
-        gGpuBclArmed = hfiSend("FEATURE_CTRL(BCL)", opd2515_power::kHfiMsgIdFeatureCtrl, bcl, 4u) ? 1u : 0u;
     }
     {
         uint32_t feature[4] = { 0u, 9u, 1u, 0x1680u }; // HFI_FEATURE_IFPC=9, enable=1, hysteresis=0x1680
@@ -5167,11 +5158,6 @@ static int opd2515GpuUsbconCmd(const char *line) {
         for (const char *p = arg + 4; *p >= '0' && *p <= '9' && v < 100000u; ++p) v = v * 10u + static_cast<uint32_t>(*p - '0');
         gCapMhz = v;
         sm8845_usbcon_printf("\r\n[gpu] cap=%u MHz (0 = none)\r\n", gCapMhz);
-        return 1;
-    }
-    if (strncmp(arg, "bcl", 3) == 0 && (arg[3] == '\0' || arg[3] == ' ')) {
-        if (strcmp(arg + 3, " on") == 0 || strcmp(arg + 3, " off") == 0) gGpuBclReq = arg[5] == 'n' ? 1u : 0u;
-        sm8845_usbcon_printf("\r\n[gpu] bcl asked=%u armed=%u (a change counts from the GPU's next start)\r\n", gGpuBclReq, gGpuBclArmed);
         return 1;
     }
     if (strncmp(arg, "opp ", 4) == 0) {

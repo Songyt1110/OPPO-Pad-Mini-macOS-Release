@@ -1084,7 +1084,6 @@ inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t val) {
 constexpr uint32_t kHfiMsgIdAcd             = 7u;
 constexpr uint32_t kHfiMsgIdFeatureCtrl     = 11u;
 constexpr uint32_t kHfiMsgIdSetValue        = 13u;
-constexpr uint32_t kHfiFeatureBcl           = 0x0bu;
 constexpr uint32_t kHfiFeatureAcd           = 0x0cu;
 constexpr uint32_t kHfiAcdSetValType        = 0x70u; // 112
 constexpr uint32_t kHfiAcdSetValSubtype     = 0x2cu; // 44
