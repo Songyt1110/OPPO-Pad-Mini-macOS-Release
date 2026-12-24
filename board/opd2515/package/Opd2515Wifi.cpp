@@ -27,7 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 
-extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
@@ -5751,7 +5751,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
             sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
         }
         if (sleepMs == 8u) {
-            const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
+            const uint32_t darkMs = opd2515_quiet_delay_ms(1u);
             if (darkMs != 0u) sleepMs = darkMs;
         }
         IOSleep(sleepMs);

@@ -37,6 +37,7 @@ extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon
 extern "C" void opd2515_backlight_publish(int pct);
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" int opd2515_dispcold_cmd(const char *arg);   // Opd2515DispCold.cpp
 extern "C" int opd2515_dispcold_save(void);
 extern "C" int opd2515_dispcold_restore(void);
@@ -2005,7 +2006,8 @@ bool dpoActivateDesktopLocked(bool startPipe) {
 
 void dpoWatchThread(void *, wait_result_t) {
     for (;;) {
-        IOSleep(100);
+        const uint32_t quietMs = opd2515_quiet_delay_ms(16u);
+        IOSleep(quietMs != 0u ? quietMs : 100u);
         const bool haveLink = opd2515_dp_get_link(&gDpo.newLink);
         const uint32_t want = __atomic_load_n(&gDpo.wantMode, __ATOMIC_ACQUIRE);
         const bool linkValid = haveLink && gDpo.newLink.up && gDpo.newLink.nModes > 0u &&

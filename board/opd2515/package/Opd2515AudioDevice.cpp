@@ -33,6 +33,7 @@
 
 #include "Opd2515AudioVolume.h"
 
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -836,7 +837,8 @@ void dpAudioHotplugWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-dpaud");
     uint32_t failedPlug = 0u;
     for (;;) {
-        IOSleep(80);
+        const uint32_t quietMs = opd2515_quiet_delay_ms(16u);
+        IOSleep(quietMs != 0u ? quietMs : 80u);
         if (gStage != 4) continue;
         const uint32_t want = __atomic_load_n(&gDpWantPlug, __ATOMIC_ACQUIRE);
         if (gDpDev && want != gDpDev->dpPlug) {

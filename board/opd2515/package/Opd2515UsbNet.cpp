@@ -34,7 +34,7 @@ static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int opd2515_lpm_is_sleeping(void);
-extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
@@ -81,9 +81,10 @@ class Opd2515UsbNet : public IOEthernetController {
     }
 
     void rxLoop() {
+        uint32_t empty = 0; // rounds in a row without a frame: a running transfer is never slowed down
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                const uint32_t darkMs = opd2515_dark_idle_delay_ms(2u);
+                const uint32_t darkMs = opd2515_quiet_delay_ms(4u);
                 IOSleep(opd2515_lpm_is_sleeping() ? 250u : (darkMs != 0u ? darkMs : 20u));
                 continue;
             }
@@ -104,7 +105,8 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            const uint32_t darkMs = (batch == 0u) ? opd2515_dark_idle_delay_ms(2u) : 0u;
+            empty = batch != 0u ? 0u : empty < 1000u ? empty + 1u : empty;
+            const uint32_t darkMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
             IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : (darkMs != 0u ? darkMs : 4u)));
         }
     }

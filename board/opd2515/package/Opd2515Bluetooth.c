@@ -44,6 +44,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
 extern int  opd2515_lpm_is_sleeping(void);
 extern uint32_t opd2515_dark_idle_delay_ms(uint32_t mult);
+extern uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern void IODelay(unsigned int microseconds);
 extern void *IOMallocData(vm_size_t size);
 extern void IOFreeData(void *address, vm_size_t size);
@@ -1921,8 +1922,12 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
             if (!busy) {
                 uint32_t waitMs = 5u;
+                /* Both directions asleep and nothing else going on in the system: nothing can follow the last packet without a wake byte. */
+                const uint32_t quietMs = (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u && !opd_bt_lerdy_waiting(&gEngine) &&
+                                          !opd_bt_lesec_waiting(&gEngine)) ? opd2515_quiet_delay_ms(1u) : 0u;
                 if (hostTxPaused || deferHostCmd) waitMs = 1u;
                 else if (rfrHeld) waitMs = 2u;
+                else if (quietMs != 0u) waitMs = quietMs;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
                 else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
                 else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) {

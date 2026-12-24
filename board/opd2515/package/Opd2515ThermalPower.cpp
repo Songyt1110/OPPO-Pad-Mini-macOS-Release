@@ -33,6 +33,8 @@
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off);
 
 typedef struct processor *processor_t;
 #define OPD_PROCESSOR_NULL ((processor_t)0)
@@ -1089,6 +1091,7 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
+    opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1], (inputActive || fastSwapActive) ? 1 : 0, off ? 1 : 0);
     {
         const uint64_t lastInputAbs = touchAbs > hidAbs ? touchAbs : hidAbs;
         const uint64_t agoMs = lastInputAbs != 0ULL ? absDeltaMs(nowAbs, lastInputAbs) : ~0ULL;
@@ -1206,7 +1209,7 @@ static void govThreadMain(void *, wait_result_t) {
             IOSleep(250u);
         } else {
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            const uint32_t darkMs = opd2515_dark_idle_delay_ms(2u);
+            const uint32_t darkMs = opd2515_quiet_delay_ms(2u);
             assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, darkMs != 0u ? darkMs : 12u, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);

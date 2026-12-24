@@ -135,10 +135,36 @@ static inline uint64_t qtimerTicksToMs(uint64_t ticks) {
 constexpr uint32_t kDarkGridMs     = 30u;
 constexpr uint32_t kDarkMinDelayMs = 2u;
 
-static inline uint32_t darkGridDelayMs(uint64_t nowMs, uint32_t mult) {
-    const uint32_t grid = kDarkGridMs * (mult != 0u ? mult : 1u);
+static inline uint32_t gridDelayMs(uint64_t nowMs, uint32_t grid) {
     const uint32_t d = grid - static_cast<uint32_t>(nowMs % grid);
     return (d < kDarkMinDelayMs) ? (d + grid) : d;
+}
+
+static inline uint32_t darkGridDelayMs(uint64_t nowMs, uint32_t mult) {
+    return gridDelayMs(nowMs, kDarkGridMs * (mult != 0u ? mult : 1u));
+}
+
+// The same with the display on while nothing happens: no input, no animation and idle processors for one second. Pollers then share a 16 ms
+// grid. The first input, a fast sequence of frames or load on any core ends it with the governor's next tick (input wakes the governor).
+constexpr uint32_t kQuietGridMs   = 16u;
+constexpr uint32_t kQuietAfterMs  = 1000u; // after the last input or animation
+constexpr uint32_t kQuietLoadMs   = 300u;  // after the last load
+constexpr uint32_t kQuietAvgPm    = 250u;  // busiest core, per mille, averaged over about 16 ticks: single short jobs do not count
+constexpr uint32_t kQuietFullPm   = 900u;  // a core busy for a whole tick is load at once
+
+struct QuietState {
+    uint64_t uiMs;   // last moment with input or animation
+    uint64_t loadMs; // last moment with load
+    uint32_t avgPm;
+    bool     init;
+};
+
+static inline bool quietStep(QuietState &st, uint64_t nowMs, uint32_t busiestPm, bool uiBusy, bool off) {
+    st.avgPm = (st.avgPm * 15u + (busiestPm > 1000u ? 1000u : busiestPm) + 8u) / 16u;
+    if (!st.init || uiBusy || off) st.uiMs = nowMs;
+    if (!st.init || st.avgPm >= kQuietAvgPm || busiestPm >= kQuietFullPm) st.loadMs = nowMs;
+    st.init = true;
+    return nowMs - st.uiMs >= kQuietAfterMs && nowMs - st.loadMs >= kQuietLoadMs;
 }
 
 // Decides the PSCI idle mode on dark-idle entry/exit. Returns the mode to set, or -1 for no change.

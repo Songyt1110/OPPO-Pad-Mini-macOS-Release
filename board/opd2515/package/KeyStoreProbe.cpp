@@ -23,6 +23,8 @@ extern "C" {
 // line overrides this list.
 // opd-ufs-h8 / opd-dark, measured with the screen off (2026-12-23): 1.49 W -> 0.96 W with UFS auto-hibernate after 5 ms, 0.89 W with
 // the dark idle grid too.
+// opd-dispidle, display on, desktop still, lowest brightness (2026-12-24, two rounds): 2.03 W at a steady 120 Hz, 1.56 W with the panel at 60 Hz after
+// 1.5 s without input or animation, 1.48 W with 10 instead of 60 transfers a second as well. Off again: opd-dispidle=0 or "dpu idle off".
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
@@ -30,7 +32,7 @@ char PE_builtin_boot_args[] =
     "useractivityd,UniversalControl,AirPlay+Receiver,ContinuityCaptureAgent,"
     "SidecarRelay,SidecarDisplayAgent,avconferenced,callservicesd,chronod,"
     "iPhone+Mirroring"
-    " opd-ufs-h8=5000 opd-dark=1";
+    " opd-ufs-h8=5000 opd-dark=1 opd-dispidle=1";
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

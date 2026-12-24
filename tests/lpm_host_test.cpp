@@ -86,6 +86,28 @@ static void testDarkGrid() {
     CHECK(kDarkGridMs * 1000u > 3u * kResCl5Us);
 }
 
+static void testQuiet() {
+    QuietState st = {};
+    CHECK(!quietStep(st, 5000u, 0u, false, false));            // starts as "something is going on"
+    CHECK(!quietStep(st, 5990u, 50u, false, false));
+    CHECK(quietStep(st, 6000u, 50u, false, false));
+    CHECK(quietStep(st, 6016u, 800u, false, false));           // one short job does not end it
+    CHECK(!quietStep(st, 6032u, 950u, false, false));          // a core busy for a whole tick does
+    uint64_t t = 6032u;
+    unsigned n = 0u;
+    do { t += 12u; ++n; } while (!quietStep(st, t, 50u, false, false) && n < 1000u);
+    CHECK(t - 6032u >= kQuietLoadMs && t - 6032u < kQuietLoadMs + 200u);
+    CHECK(!quietStep(st, t + 12u, 50u, true, false));          // input: at once, back after a second
+    CHECK(!quietStep(st, t + 900u, 50u, false, false) && quietStep(st, t + 1012u, 50u, false, false));
+    CHECK(!quietStep(st, t + 1024u, 50u, false, true));        // display off has its own grid
+    n = 0u;
+    t += 5000u;
+    (void)quietStep(st, t, 0u, false, false);
+    while (quietStep(st, t += 12u, 600u, false, false) && n < 1000u) ++n;
+    CHECK(n < 16u);                                            // lasting load below a full core ends it too
+    CHECK(gridDelayMs(15u, 16u) == 17u && gridDelayMs(16u, 16u) == 16u);
+}
+
 static void testDarkMode() {
     DarkModeState st = {};
     CHECK(darkModeStep(st, false, 1u, 2u) == -1);
@@ -107,6 +129,7 @@ int main() {
     testDdrFloorsAnd4cc();
     testDarkGrid();
     testDarkMode();
+    testQuiet();
     std::printf("lpm_host_test: ALL PASS (4/4 suites)\n");
     return 0;
 }

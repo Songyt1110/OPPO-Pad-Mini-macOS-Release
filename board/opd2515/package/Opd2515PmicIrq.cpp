@@ -10,6 +10,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" {
@@ -263,6 +265,47 @@ int clockNow(uint32_t *seconds) {
     return 0;
 }
 
+// Power meter without anything running beside it: 20 readings a second for the given time, then one line on the console.
+constexpr uint32_t kMeterBins = 1600u, kMeterStepMw = 10u, kMeterMs = 50u;
+uint16_t gMeterBin[kMeterBins];
+uint32_t gMeterLeft = 0u, gMeterN = 0u, gMeterErr = 0u, gMeterIn = 0u;
+uint64_t gMeterSum = 0u;
+thread_call_t gMeterCall = nullptr;
+
+uint32_t meterAt(uint32_t rank) {
+    uint32_t seen = 0u;
+    for (uint32_t k = 0; k < kMeterBins; ++k) { seen += gMeterBin[k]; if (seen > rank) return k * kMeterStepMw; }
+    return kMeterBins * kMeterStepMw;
+}
+
+void meterTick(thread_call_param_t, thread_call_param_t) {
+    int32_t i[3] = {};
+    uint32_t uv = 0;
+    if (opd2515_pmic_battery(i, &uv) != 0) ++gMeterErr;
+    else for (int32_t v : i) {
+        if (v <= 0) { ++gMeterIn; continue; }   // into the battery
+        const uint32_t mw = static_cast<uint32_t>(static_cast<uint64_t>(v) * 98u * (uv / 1000u) / 100000u);
+        const uint32_t k = mw / kMeterStepMw;
+        ++gMeterBin[k < kMeterBins ? k : kMeterBins - 1u];
+        ++gMeterN;
+        gMeterSum += mw;
+    }
+    if (--gMeterLeft != 0u) {
+        uint64_t at = 0ULL;
+        clock_interval_to_deadline(kMeterMs, NSEC_PER_MSEC, &at);
+        thread_call_enter_delayed(gMeterCall, at);
+        return;
+    }
+    const uint32_t n = gMeterN != 0u ? gMeterN : 1u;
+    uint64_t mid = 0ULL;   // mean of the middle 80 %
+    uint32_t seen = 0u, used = 0u;
+    for (uint32_t k = 0; k < kMeterBins; ++k) {
+        for (uint32_t j = 0; j < gMeterBin[k]; ++j, ++seen) if (seen >= n / 10u && seen < n - n / 10u) { mid += k * kMeterStepMw; ++used; }
+    }
+    sm8845_usbcon_printf("\r\n[meter] done: median %u middle80 %u mean %u mW (10%% %u, 90%% %u) n=%u charging=%u err=%u\r\n", meterAt(n / 2u),
+                         used != 0u ? static_cast<uint32_t>(mid / used) : 0u, static_cast<uint32_t>(gMeterSum / n), meterAt(n / 10u), meterAt(n - n / 10u - 1u), gMeterN, gMeterIn, gMeterErr);
+}
+
 int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
     if (!line || strncmp(line, "pirq", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (strncmp(line, "pirq alarm ", 11) == 0)
@@ -305,6 +348,18 @@ int cmdPirq(const char *line) {   // pirq | pirq alarm <seconds>
         if (line[10] == ' ') { const int r = coverSet(line[11] == '1'); sm8845_usbcon_printf("\r\n[pirq] cover set: %d\r\n", r); }
         sm8845_usbcon_printf("\r\n[pirq] cover on=%u rc=%d edges=%u level=%u pin=0x%x intr=0x%x was 0x%x pdc=0x%x was 0x%x\r\n", gCoverOn, gCoverRc, gCoverHits, gCoverVa ? rd(gCoverVa, 4u) & 1u : 9u,
                              gCoverVa ? rd(gCoverVa, 0u) : 0u, gCoverVa ? rd(gCoverVa, 8u) : 0u, gCoverIntrWas, gPdcVa && gCoverOn ? rd(gPdcVa, kPdcCoverCfg) : 0u, gCoverPdcWas);
+        return 1;
+    }
+    if (strncmp(line, "pirq meter ", 11) == 0) {   // pirq meter <seconds>
+        const uint32_t sec = static_cast<uint32_t>(strtoul(line + 11, nullptr, 0));
+        if (!gMeterCall) gMeterCall = thread_call_allocate(meterTick, nullptr);
+        if (sec == 0u || sec > 600u || gMeterLeft != 0u || !gMeterCall) { sm8845_usbcon_printf("\r\n[meter] busy or bad time\r\n"); return 1; }
+        bzero(gMeterBin, sizeof(gMeterBin));
+        gMeterN = gMeterErr = gMeterIn = 0u;
+        gMeterSum = 0u;
+        gMeterLeft = sec * 1000u / kMeterMs;
+        sm8845_usbcon_printf("\r\n[meter] %u s\r\n", sec);
+        thread_call_enter(gMeterCall);
         return 1;
     }
     if (strcmp(line, "pirq batt") == 0) {

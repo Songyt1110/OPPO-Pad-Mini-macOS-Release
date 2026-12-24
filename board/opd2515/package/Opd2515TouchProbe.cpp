@@ -703,7 +703,7 @@ static volatile uint32_t gPalmRejects      = 0u;
 static volatile uint32_t gEdgeMarginPx     = 56u; // logical L/R bezel guard band (~4.0 mm; corners exempt; 0=off)
 static volatile uint32_t gRecordFramesLeft = 0u;  // `touch record [N]` live HBP frame dumper
 static volatile uint32_t gTargetPeriodUs   = 8333u; // 120.0 Hz OLED-locked cadence (hot-tunable via `touch hz`)
-static volatile uint32_t gIdleHz           = 0u;    // `touch idle <hz>`: slower cadence while untouched, default OFF
+static volatile uint32_t gIdleHz           = 0u;    // `touch idle <hz>`: slower cadence while untouched. Keep it OFF: at 40-60 Hz the controller delivers single frames with a false contact (measured 2026-12-24: 4-6 phantom taps in 45 s, none at the full cadence) and no power is saved
 static volatile uint32_t gIdlePaced        = 0u;    // 1 while the slower cadence is in effect
 
 static GoodixSession *gSession = nullptr;

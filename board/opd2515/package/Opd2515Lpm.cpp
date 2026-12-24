@@ -45,6 +45,10 @@ struct LpmState {
     volatile uint32_t darkLevel;
     volatile uint32_t darkEnters;
     DarkModeState     darkMode; // governor thread only
+    QuietState        quietState; // governor thread only
+    volatile uint32_t quietOn;
+    volatile uint32_t quiet;
+    volatile uint32_t quietEnters;
 };
 
 static LpmState gLpm = {};
@@ -167,6 +171,11 @@ int cmdLpm(const char *line) {
                              opd2515_dark_idle_delay_ms(1u) != 0u ? 1u : 0u);
         return 1;
     }
+    if (strncmp(arg, "quiet", 5) == 0) {   // lpm quiet [0|1]
+        if (arg[5] == ' ' && (arg[6] == '0' || arg[6] == '1')) __atomic_store_n(&gLpm.quietOn, static_cast<uint32_t>(arg[6] - '0'), __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[lpm] quiet on=%u now=%u enters=%u load=%u/1000\r\n", gLpm.quietOn, gLpm.quiet, gLpm.quietEnters, gLpm.quietState.avgPm);
+        return 1;
+    }
     if (*arg == '\0' || strcmp(arg, "idle") == 0) queueCmd(kCmdIdle);
     else if (strcmp(arg, "stats") == 0)           queueCmd(kCmdStats);
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
@@ -186,6 +195,9 @@ extern "C" void opd2515_lpm_init(void) {
     uint32_t dark = 0u;
     (void)PE_parse_boot_argn("opd-dark", &dark, sizeof(dark));
     __atomic_store_n(&gLpm.darkLevel, dark <= 3u ? dark : 0u, __ATOMIC_RELEASE);
+    uint32_t quiet = 1u;
+    (void)PE_parse_boot_argn("opd-quiet", &quiet, sizeof(quiet));
+    gLpm.quietOn = quiet != 0u ? 1u : 0u;
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
     opd2515_cmd_note(cmdLpm);
@@ -204,6 +216,26 @@ extern "C" uint32_t opd2515_dark_idle_delay_ms(uint32_t mult) {
     uint64_t ns = 0ULL;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return darkGridDelayMs(ns / 1000000ULL, mult);
+}
+
+// For pollers that may also slow down with the display on (see kQuietGridMs). mult counts 16 ms steps there and 30 ms steps in the dark.
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult) {
+    const uint32_t dark = opd2515_dark_idle_delay_ms(mult);
+    if (dark != 0u) return dark;
+    if (__atomic_load_n(&gLpm.quiet, __ATOMIC_ACQUIRE) == 0u || __atomic_load_n(&gLpm.quietOn, __ATOMIC_ACQUIRE) == 0u) return 0u;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return gridDelayMs(ns / 1000000ULL, kQuietGridMs * (mult != 0u ? mult : 1u));
+}
+
+extern "C" void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off) {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint32_t q = quietStep(gLpm.quietState, ns / 1000000ULL, busiestPm, uiBusy != 0, off != 0) &&
+                       __atomic_load_n(&gLpm.quietOn, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+    if (__atomic_exchange_n(&gLpm.quiet, q, __ATOMIC_ACQ_REL) == q) return;
+    if (q != 0u) __atomic_fetch_add(&gLpm.quietEnters, 1u, __ATOMIC_RELAXED);
+    if (!gLpm.darkMode.active) sm8845_usbcon_set_dark(q != 0u ? kQuietGridMs : 0u);
 }
 
 extern "C" void opd2515_dark_idle_tick(void) {
