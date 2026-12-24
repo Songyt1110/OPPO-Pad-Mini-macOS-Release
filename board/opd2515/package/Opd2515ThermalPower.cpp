@@ -2452,7 +2452,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "charge.bypass", 1u, 1u,     nullptr,       opd2515_battery_set_bypass },   // the charger feeds the tablet, the battery rests
     { "charge.gap", 2u,    30u,    nullptr,       opd2515_battery_set_charge_gap },   // percent below the charge limit where charging starts again
     { "mic.gain",   1u,    30u,    nullptr,       opd2515_mic_tune_gain },     // dB before the converter, from the next recording on
-    { "wifi.band",  1u,    2u,     nullptr,       opd2515_wifi_tune_band },    // 1 the strongest access point, 2 rather 2.4 GHz
+    { "wifi.band",  1u,    1u,     nullptr,       opd2515_wifi_tune_band },    // rather 2.4 GHz
     { "screen.kelvin", 2600u, 6900u, nullptr,     opd2515_colour_kelvin },     // the stock system's colour temperatures
     { "screen.dim", 10u,   100u,   nullptr,       opd2515_colour_dim },        // percent of the light that is left, below the lowest brightness
 };

@@ -59,7 +59,7 @@ static const Knob knobs[] = {
     { "cover",           0, 1, 1,    "kern.opd2515.hall_enable=%ld", NULL },
     { "sound.rest",      0, 1, 1,    "rproc audio rest %ld", NULL },
     { "wifi.saver",      0, 1, 1,    "s6 wifi ps on", "s6 wifi ps off" },
-    { "wifi.band",       0, 2, 0,    "s6 tune wifi.band %ld", NULL },      // 0 rather 5 GHz, 1 the strongest, 2 rather 2.4 GHz
+    { "wifi.band",       0, 1, 0,    "s6 tune wifi.band %ld", NULL },      // 0 rather 5 GHz, 1 rather 2.4 GHz
     { "mic.gain",        0, 30, 0,   "s6 tune mic.gain %ld", NULL },       // dB, 0 = 18
     { "sleep.depth",     1, 3, 3,    "kern.opd2515.sleep_depth=%ld", NULL },
     { "sleep.bluetooth", 0, 1, 1,    "bt rest 2", "bt rest 0" },

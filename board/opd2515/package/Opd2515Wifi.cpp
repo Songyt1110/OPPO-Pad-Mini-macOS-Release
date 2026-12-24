@@ -5266,17 +5266,23 @@ void wifiDoConnect(const PendingConnectReq &req) {
         return found;
     };
 
+    auto directedScan = [&](const uint32_t *freqs, uint32_t count) {
+        if (!wifiStartScanHw(req.ssid, req.ssidLen, freqs, count)) return;
+        for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
+            wmiDrainEvents(16u, false);
+            IOSleep(5);
+        }
+        if (gWifi.scanActive) wifiStopActiveScan(500u);
+    };
+
     int bestIdx = findMatchingAp();
     if (bestIdx < 0) {
         sm8845_usbcon_printf("[wifi] JOIN: no fresh match hasBssid=%u, trying directed scan\r\n",
                              req.hasBssid ? 1u : 0u);
-        if (wifiStartScanHw(req.ssid, req.ssidLen, nullptr, 0u)) {
-            for (uint32_t ms = 0; ms < 4500u && gWifi.scanActive; ms += 5u) {
-                wmiDrainEvents(16u, false);
-                IOSleep(5);
-            }
-            if (gWifi.scanActive) wifiStopActiveScan(500u);
-        }
+        directedScan(nullptr, 0u);
+        bestIdx = findMatchingAp();
+    } else if (opd2515_a80211::lowBandScanNeeded(gWifiBand, req.hasBssid, gWifi.connFreqMhz)) {
+        directedScan(opd2515_a80211::kLowBandFreqs, sizeof(opd2515_a80211::kLowBandFreqs) / sizeof(uint32_t));
         bestIdx = findMatchingAp();
     }
 

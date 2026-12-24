@@ -332,7 +332,7 @@ struct OPDTuneSettingsView: View {
                 Toggle("没有声音时关闭音频芯片（省电）", isOn: on(.soundRest))
                 Toggle("Wi-Fi 省电", isOn: on(.wifiSaver))
                 note("关闭 Wi-Fi 省电后延迟更低，适合串流和联机游戏，但更费电。")
-                choice("同名 Wi-Fi 先连哪个", .wifiBand, zero: "5 GHz（更快）", [1, 2]) { $0 == 1 ? "信号最强的" : "2.4 GHz（更远）" }
+                choice("同名 Wi-Fi 先连哪个", .wifiBand, zero: "5 GHz（更快）", [1]) { _ in "2.4 GHz（更远）" }
                 choice("麦克风增益", .micGain, zero: "默认（18 dB）", [6, 12, 24, 30]) { "\($0) dB" }
                 note("频段和增益从下一次连接、下一次录音开始生效。离麦克风很近时调低增益，可以避免破音。")
             }

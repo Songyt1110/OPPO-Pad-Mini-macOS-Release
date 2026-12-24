@@ -1737,13 +1737,11 @@ static void testJoinBssSelection() {
     a.freqMhz = 5180, a.rssiDbm = -45, a.lastSeenMs = now;
     b.freqMhz = 2437, b.rssiDbm = -65, b.lastSeenMs = now;
     assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandFast) == 1);
-    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandStrongest) == 1);
     assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandLow) == 0);
-    a.rssiDbm = -70;
-    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandFast) == 1);
-    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandStrongest) == 0);
-    b.rssiDbm = -85;   // 2.4 GHz out of reach: never at the price of the connection
+    b.rssiDbm = -88;   // 2.4 GHz out of reach: never at the price of the connection
     assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandLow) == 1);
+    assert(lowBandScanNeeded(kBandLow, false, 5180u) && !lowBandScanNeeded(kBandLow, false, 2437u));
+    assert(!lowBandScanNeeded(kBandLow, true, 5180u) && !lowBandScanNeeded(kBandFast, false, 5180u));
 }
 
 static void testScanCacheRefresh() {

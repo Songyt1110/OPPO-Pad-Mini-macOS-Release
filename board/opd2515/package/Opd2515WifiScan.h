@@ -78,12 +78,16 @@ inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
 }
 
-// Which access point of a network is taken: a good one at 5 GHz and up, simply the strongest, or 2.4 GHz where there is one (range).
-enum : uint32_t { kBandFast = 0u, kBandStrongest = 1u, kBandLow = 2u };
+// Which access point of a network is taken: a good one at 5 GHz and up, or 2.4 GHz where it can be had (reach).
+enum : uint32_t { kBandFast = 0u, kBandLow = 1u };
 inline int bandBonus(uint32_t preference, uint32_t freqMhz, int rssiDbm) {
-    if (preference == kBandStrongest) return 0;
     if (preference == kBandLow) return freqMhz < 5000u && rssiDbm >= -80 ? 40 : 0;
     return freqMhz >= 5000u && rssiDbm >= -72 ? 25 : 0;
+}
+// macOS looks at the channel of the last connection first, so the other band may not have been seen at all.
+constexpr uint32_t kLowBandFreqs[] = {2412u, 2417u, 2422u, 2427u, 2432u, 2437u, 2442u, 2447u, 2452u, 2457u, 2462u};
+inline bool lowBandScanNeeded(uint32_t preference, bool pinned, uint32_t foundMhz) {
+    return preference == kBandLow && !pinned && foundMhz >= 5000u;
 }
 
 // A non-null target pins the BSSID, including when a directed scan is needed.
