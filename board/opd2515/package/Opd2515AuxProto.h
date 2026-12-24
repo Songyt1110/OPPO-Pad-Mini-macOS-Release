@@ -163,29 +163,26 @@ static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledP
     return comp > 0 ? comp : 0;
 }
 
-// Piece-wise monotonic lux (in milli-lux) -> OLED brightness % [8..100].
+// The stock system's own curve for this panel (display_brightness_config_common.xml, table 31 of 16.0.8.310): lux -> DCS 0x51 level. In percent of
+// the normal range's end (3515); from about 13000 lux on it is the full 100 %.
 static inline uint32_t luxToBrightnessPct(int32_t milliLux) {
-    struct Knot { int32_t mlux; uint32_t pct; };
+    struct Knot { uint16_t lux, dbv; };
     static const Knot kCurve[] = {
-        {       0,   8u },
-        {   10000,  18u }, // 10 lux (dim room)
-        {   50000,  30u }, // 50 lux (indoor dark)
-        {  200000,  46u }, // 200 lux (office)
-        {  500000,  62u }, // 500 lux (bright indoor)
-        { 1500000,  80u }, // 1500 lux (near window)
-        { 5000000, 100u }, // 5000+ lux (outdoor)
+        {0, 143}, {2, 426}, {4, 584}, {6, 693}, {8, 817}, {10, 894}, {15, 1002}, {20, 1086}, {25, 1142}, {30, 1194}, {40, 1244}, {60, 1337},
+        {95, 1415}, {100, 1440}, {200, 1504}, {300, 1564}, {400, 1622}, {500, 1671}, {1000, 1916}, {1200, 2006}, {1400, 2097}, {1600, 2189},
+        {1800, 2280}, {2000, 2377}, {4000, 2954}, {7000, 3306}, {10000, 3438}, {15000, 3592},
     };
-    if (milliLux <= kCurve[0].mlux) return kCurve[0].pct;
     constexpr unsigned kN = sizeof(kCurve) / sizeof(kCurve[0]);
-    for (unsigned i = 1u; i < kN; ++i) {
-        if (milliLux <= kCurve[i].mlux) {
-            const int64_t dx = kCurve[i].mlux - kCurve[i - 1].mlux;
-            const int64_t dy = static_cast<int64_t>(kCurve[i].pct) - static_cast<int64_t>(kCurve[i - 1].pct);
-            const int64_t off = milliLux - kCurve[i - 1].mlux;
-            return static_cast<uint32_t>(static_cast<int64_t>(kCurve[i - 1].pct) + (dy * off + dx / 2) / dx);
-        }
+    uint32_t dbv = kCurve[kN - 1u].dbv;
+    if (milliLux <= 0) dbv = kCurve[0].dbv;
+    else for (unsigned i = 1u; i < kN; ++i) {
+        const int32_t x0 = kCurve[i - 1].lux * 1000, x1 = kCurve[i].lux * 1000;
+        if (milliLux > x1) continue;
+        dbv = kCurve[i - 1].dbv + static_cast<uint32_t>(static_cast<int64_t>(kCurve[i].dbv - kCurve[i - 1].dbv) * (milliLux - x0) / (x1 - x0));
+        break;
     }
-    return 100u;
+    const uint32_t pct = (dbv * 100u + 1757u) / 3515u;
+    return pct < 5u ? 5u : pct > 100u ? 100u : pct;
 }
 
 // Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.

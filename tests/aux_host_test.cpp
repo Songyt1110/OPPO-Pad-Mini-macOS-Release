@@ -73,9 +73,13 @@ void testAutoBrightness() {
     // Verify under-OLED leakage compensation (~65 lux at 40%)
     assert(compensateUnderOledLux(397670, 40u) == 397670 - 64000);
     assert(compensateUnderOledLux(10000, 50u) == 0);
-    assert(luxToBrightnessPct(0) == 8u);
-    assert(luxToBrightnessPct(200000) == 46u);
-    assert(luxToBrightnessPct(5000000) == 100u);
+    // Stock table 31 (level / 3515): 143, 1504, 1916 and the way between 2954 (4000 lux) and 3306 (7000 lux)
+    assert(luxToBrightnessPct(0) == 5u && luxToBrightnessPct(-5) == 5u);
+    assert(luxToBrightnessPct(200000) == 43u);
+    assert(luxToBrightnessPct(1000000) == 55u);
+    assert(luxToBrightnessPct(5000000) == 87u);
+    assert(luxToBrightnessPct(15000000) == 100u && luxToBrightnessPct(2000000000) == 100u);
+    for (int32_t l = 1000; l < 20000000; l += 1000 + l / 50) assert(luxToBrightnessPct(l) >= luxToBrightnessPct(l - 1000));
 
     // Bright outdoor spike -> steps up smoothly (+4%/step every >=250ms)
     uint32_t out = 0u;
