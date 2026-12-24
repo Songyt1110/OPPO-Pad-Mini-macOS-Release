@@ -1172,7 +1172,7 @@ static void govTickOnce() {
             }
             if (modeIdx < effShellCap) effShellCap = modeIdx;
             gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
-            if (allCoreHot) {
+            if (allCoreHot && (gTuneHoldMhz | gTuneHoldMs) == 0u) {   // whoever chose how long and how fast has chosen this too
                 const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
                 if (mcap > 0u) {
                     const uint32_t midx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, mcap);

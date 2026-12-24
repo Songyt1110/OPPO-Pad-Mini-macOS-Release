@@ -1732,9 +1732,7 @@ static bool sendHfiAcdInit() {
     uint32_t acdLvls[18] = {};
     constexpr unsigned kCount = sizeof(kAlorGpuOpps) / sizeof(kAlorGpuOpps[0]);
     for (unsigned i = 0; i < kCount && i < 17u; ++i) acdLvls[i] = kAlorGpuOpps[i].acd;
-    const bool over = gNumGpu > kCount + 1u;   // step 0 is "off"
-    if (over) acdLvls[17] = kAlorGpuOpps[kCount - 1u].acd;
-    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, over ? kCount + 1u : kCount);
+    const uint32_t n = opd2515_power::buildAdrenoAcdTableMsg(gAcdMsg, acdLvls, kCount);
     if (n == 0u) return false;
 
     // Strict Gen8 order (msm_kgsl.ko gen8_hfi_send_acd_feature_ctrl 0x5bfa4, reversed vs A6xx):
@@ -3981,8 +3979,10 @@ void gpuUnpark() {
     bool ok = false;
     for (int i = 0; i < 3 && !ok; ++i) {
         if (i) { gParkFails++; parkDown(); IOSleep(20); }
+        // The droop detector holds the clock back above the stock table's end (1226 MHz: half the speed, 1240: 1/64, measured), and with it
+        // the power processor keeps a smaller voltage margin. So with an extra step both are off: no detector, the whole margin.
         if (__atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE) != 0u)
-            __atomic_store_n(&gGpuAcdQmpOk, sendAopAcdQmp(true) ? 1u : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGpuAcdQmpOk, gOverMhz == 0u && sendAopAcdQmp(true) ? 1u : 0u, __ATOMIC_RELEASE);
         ok = powerUp() && smmuContextOn() && gmuUp(gFixedGpuOpp) && coreUp(5u, true);
     }
     gCurSpace = kSpaceKernel;
