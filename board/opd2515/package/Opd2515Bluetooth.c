@@ -1136,7 +1136,13 @@ static void pump_on_host_pkt(void *ctx, uint8_t *p, uint32_t n) {
                 if (!bt_trace_skip_op(vop)) {
                     gTraceBudget--;
                     sm8845_usbcon_printf("[bt] local CC 0x%04x (%uB):", vop, n);
-                    bt_trace_print_hex(p + 4u, n - 4u);
+                    if (vop == 0xfce9u && n >= 28u && p[4] == 0x02u) {
+                        /* A device's identity key: logs get posted, and with it anybody can follow the device. */
+                        sm8845_usbcon_printf(" 02 <key>");
+                        bt_trace_print_hex(p + 21u, 7u);
+                    } else {
+                        bt_trace_print_hex(p + 4u, n - 4u);
+                    }
                 }
             } else if (vop == 0x2005u) {
                 gTraceBudget--;
