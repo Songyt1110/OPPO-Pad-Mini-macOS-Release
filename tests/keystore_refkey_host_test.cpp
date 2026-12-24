@@ -195,6 +195,32 @@ static void refusals() {
     assert(call(env, kUser, kMine, operation("ovk", {{"rk", kBlob}})).rc == kFailed);   // another device
 }
 
+// What SecAccessControlCreateWithFlags() puts next to a key, as the test of the reference has it (its commit c017fa07).
+static void constraints() {
+    Env env;
+    const Bytes yes = der(0x01, {0x01}), no = der(0x01, {0x00}), presence = dictionary({{"cpo", der(0x0c, text("DeviceOwnerAuthentication"))}});
+    const auto make = [&](int64_t type, const Bytes &ed) {
+        return call(env, kUser, kMine, operation("oc", {{"kt", number(type)}, {"bc", number(7)}, {"ed", ed}})).rc;
+    };
+    const auto acl = [](const Entries &e) { return octets(dictionary({{"acl", dictionary(e)}})); };
+    for (int64_t type : {4, 7, 10, 14}) {
+        // Private key use and nothing else, which is CryptoKit's default; no list at all; the caller's own bytes.
+        assert(make(type, acl({{"osgn", yes}, {"ock", yes}, {"okd", yes}, {"oa", yes}, {"odel", yes}})) == kOk);
+        assert(make(type, acl({{"dacl", yes}})) == kOk && make(type, octets({})) == kOk && make(type, kEd) == kOk);
+        assert(make(type, octets(dictionary({{"x", number(1)}}))) == kOk);
+        const uint32_t before = gCounts.constrained;
+        // .userPresence, .biometryAny, .applicationPassword, an operation that is switched off.
+        assert(make(type, acl({{"osgn", presence}, {"ock", presence}, {"odel", yes}})) == kNoSuchMode);
+        assert(make(type, acl({{"osgn", dictionary({{"cbio", dictionary({})}})}})) == kNoSuchMode);
+        assert(make(type, acl({{"osgn", yes}, {"prp", yes}})) == kNoSuchMode && make(type, acl({{"osgn", no}})) == kNoSuchMode);
+        // A list that cannot be read: no dictionary, there twice, cut.
+        assert(make(type, octets(dictionary({{"acl", yes}}))) == kNoSuchMode);
+        assert(make(type, octets(dictionary({{"acl", dictionary({})}, {"acl", dictionary({{"prp", yes}})}}))) == kNoSuchMode);
+        assert(make(type, octets({0x31, 0x05, 0x30})) == kNoSuchMode && gCounts.constrained == before + 7);
+        assert(make(type, dictionary({{"acl", dictionary({{"osgn", yes}})}})) == kBadArgument);
+    }
+}
+
 static void integers() {
     // The shortest INTEGER, X.690 8.3.
     const struct { int64_t v; const char *der; } known[] = {{0, "00"}, {127, "7f"}, {128, "0080"}, {256, "0100"}, {-1, "ff"}, {-128, "80"},
@@ -219,5 +245,6 @@ int main() {
     operations();
     owners();
     refusals();
-    std::puts("PASS: key store reference keys, DER, sealing, owners and refusals");
+    constraints();
+    std::puts("PASS: key store reference keys, DER, sealing, owners, constraints and refusals");
 }

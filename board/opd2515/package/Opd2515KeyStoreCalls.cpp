@@ -537,6 +537,7 @@ OPD_AKS_CALL void describeRef(Text &t) {
     t.add("entitlement", c.noRight);
     t.add("scope", c.badScope);
     t.add("der", c.badDer);
+    t.add("constraint", c.constrained);
     t.add("type", c.badKeyType);
     t.add("class", c.badClass);
     t.add("blob", c.badBlob);

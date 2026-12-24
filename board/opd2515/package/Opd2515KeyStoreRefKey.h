@@ -11,7 +11,8 @@
 //
 // The driver keeps nothing. The caller stores { "rk": { bc, kid, kt, kv, pd, pub, [rko] }, ["ed"] } and sends it with every call; pd is
 // nonce 16 | (public key | private key) XOR stream | HMAC-SHA256 over all other fields. Without a Secure Enclave the private key is as
-// safe as the root account of this Mac. Attestation, which would claim a real enclave, stays refused.
+// safe as the root account of this Mac. Attestation, which would claim a real enclave, stays refused, and so does a key that wants a
+// passcode or a fingerprint at each use (their commit c017fa07 by yzddmr6): nothing here would ask for it.
 #pragma once
 
 #include "Opd2515KeyStoreCodec.h"
@@ -69,7 +70,7 @@ struct RefRights {
 };
 
 struct RefCounts {
-    uint32_t done, noRight, badScope, badDer, badKeyType, badClass, badBlob, badMac, cryptoFailed, noRoom, unknownOp;
+    uint32_t done, noRight, badScope, badDer, constrained, badKeyType, badClass, badBlob, badMac, cryptoFailed, noRoom, unknownOp;
 };
 
 // Whose keys a bag handle means: 0 the system's, else a uid. 0 and -3 are "mine", -2 is the session's, -uid only the caller's own, -6 the
@@ -267,16 +268,35 @@ static inline bool refOctets(Slice request, const char *key, Slice &value) {
     return true;
 }
 
+// CryptoTokenKit puts a key's SecAccessControl into "ed": { "acl": { operation: true or a constraint, ... } }. A Secure Enclave checks a
+// constraint (passcode, biometrics, the application's password "prp") at every use. True when there is none.
+OPD_AKS_CALL static inline bool refUnconstrained(Slice ed) {
+    if (!ed.len || ed.data[0] != 0x31) return true;   // no dictionary: the caller's own data
+    DerEntry acl{}, e{};
+    bool found = false;
+    if (!derLookup(ed, "acl", found, acl)) return false;
+    if (!found) return true;
+    DerDict d;
+    d.begin(acl.whole);
+    while (d.next(e)) {
+        const bool operation = e.key.data[0] == 'o' || derTextIs(e.key, "dacl");
+        if (!operation || e.tag != 0x01 || e.body.len != 1 || !e.body.data[0]) return false;
+    }
+    return !d.bad;
+}
+
 template <class E>
 OPD_AKS_CALL static int32_t refCreate(E &env, RefWork<E> &w, RefCounts &n, uint32_t scope, Slice request) {
     RefKey &k = w.key;
     bool hasType = false, hasClass = false, hasEd = false;
     DerEntry ed{};
     if (!refInteger(request, "kt", hasType, k.keyType) || !hasType || !refInteger(request, "bc", hasClass, k.keyClass) || !hasClass ||
-        !refInteger(request, "rko", k.hasOptions, k.options) || !derLookup(request, "ed", hasEd, ed) || ed.whole.len > kMaxEdBytes) {
+        !refInteger(request, "rko", k.hasOptions, k.options) || !derLookup(request, "ed", hasEd, ed) || (hasEd && ed.tag != 0x04) ||
+        ed.whole.len > kMaxEdBytes) {
         ++n.badDer;
         return kBadArgument;
     }
+    if (!refUnconstrained(ed.body)) { ++n.constrained; return kNoSuchMode; }
     k.ed = ed.whole;
     const Algorithm a = algorithmOf(k.keyType);
     if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kNoSuchMode; }
