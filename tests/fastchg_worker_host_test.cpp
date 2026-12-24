@@ -623,6 +623,28 @@ static void testFaultsAreCounted() {
     W.tempOddUnderPumps = true;
     run(3600);
     same("sessions with an odd temperature, in an hour", W.sessions, opd2515_watch::kRestTimes);
+
+    // A wall charger that knows neither SuperVOOC nor UFCS, and restarts whenever somebody plays with D+/D-.
+    begin(kPlain);
+    W.awayAfterSession = 1200u;
+    run(3600);
+    same("sessions with a charger that answers nothing, in an hour", W.sessions, kMaxNoHandshakeRetries + kUfcsMaxFails);
+    same("over UFCS", W.ufcs, kUfcsMaxFails);
+
+    // One whose cable SuperVOOC has called bad, and that answers nothing over UFCS.
+    begin(kPlain);
+    W.awayAfterSession = 1200u;
+    gFc.badCable = 1u;
+    run(3600);
+    same("UFCS sessions that never charge, in an hour", W.ufcs, kUfcsMaxFails);
+    // A PD charger that falls over two and a half seconds after it was asked for 9 V.
+    begin(kPdFixed);
+    W.fallsAfter9 = 2500u;
+    uint32_t mv = 0u;
+    at(3599000u, [&] { mv = W.mv; });
+    run(3600);
+    same("9 V asked for, in an hour", W.asked9, kPdLowTimes);
+    same("and then it stays at", mv, 5000u);
 }
 
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.

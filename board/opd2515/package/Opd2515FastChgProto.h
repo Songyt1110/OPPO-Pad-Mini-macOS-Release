@@ -977,7 +977,7 @@ struct SvoocKeep {
 
 enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged, kKeepPlugged };
 
-// contact: 1 = plugged in, 0 = not, -1 = not known. fast: a fast session has begun since the plug was put in.
+// contact: 1 = plugged in, 0 = not, -1 = not known. fast: the charger has been dealt with since the plug was put in, a session or a voltage above 5 V.
 static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now) {
     if (online && k.lostMs == 0ULL) return kKeepNone;
     if (!online && k.lostMs == 0ULL) {

@@ -428,7 +428,7 @@ struct FastChgState {
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
     SvoocKeep keep = {};                   // battery driver's work loop only
     volatile uint32_t returns = 0u;        // keep.returns for the worker
-    volatile uint32_t svoocSeen = 0u;      // an adapter has answered
+    volatile uint32_t dealtWith = 0u;      // a session was begun or a voltage may have been agreed: VBUS going away can be our own doing
     volatile uint32_t usbBad = 0u;         // it says the cable is bad: ordinary charging until VBUS goes away
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
     volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u, maxAnswerUs = 0u;
@@ -1119,7 +1119,6 @@ void runSvoocSession(uint8_t initLevel) {
                         }
                     }
                     justAnsweredRx = true;
-                    if (gFc.fsm.firstFrameOk) __atomic_store_n(&gFc.svoocSeen, 1u, __ATOMIC_RELEASE);
                     if (step.garbled) {
                         garbledCnt++;
                         (void)__atomic_add_fetch(&gFc.garbled, 1u, __ATOMIC_ACQ_REL);
@@ -2141,6 +2140,7 @@ bool startSession(uint32_t mode, uint32_t arm) {
     bool have = false;
     for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) IOSleep(20);   // a console command is reading
     if (!have) return true;
+    __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
     bool ok = true;
     if (mode == kFcModeSvooc) {
         runSvoocSession(static_cast<uint8_t>(arm));
@@ -2222,6 +2222,7 @@ void svoocWorker() {
                 }
 
                 if (plugChanged()) continue;          // all this has been read from the last one
+                if (gFc.pdProbedThisPlug) __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
                 // 1) OPPO PD+SuperVOOC combo charger: try SuperVOOC first
                 if (ok121 && p121 != 0 && gateOk && curveOk && !limPaused && svoocOk &&
                     gFc.noHsStreak < kMaxNoHandshakeRetries) {
@@ -2793,7 +2794,7 @@ extern "C" int opd2515_fastchg_plug_watch(int on) {
 extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
     const uint64_t now = nowMs();
     const uint64_t lostMs = gFc.keep.lostMs;
-    const SvoocKeepEvent ev = svoocKeepStep(gFc.keep, online != 0, contact, __atomic_load_n(&gFc.svoocSeen, __ATOMIC_ACQUIRE) != 0u, now);
+    const SvoocKeepEvent ev = svoocKeepStep(gFc.keep, online != 0, contact, __atomic_load_n(&gFc.dealtWith, __ATOMIC_ACQUIRE) != 0u, now);
     __atomic_store_n(&gFc.contact, contact, __ATOMIC_RELEASE);
     __atomic_store_n(&gFc.returns, gFc.keep.returns, __ATOMIC_RELEASE);
     if (ev == kKeepLost || ev == kKeepUnplugged) __atomic_store_n(&gFc.usbBad, 0u, __ATOMIC_RELEASE);
@@ -2807,7 +2808,7 @@ extern "C" uint32_t opd2515_fastchg_note_vbus(int online, int contact) {
         traceAppendLine("VBUS gone: unplugged (contact %d)", contact);
         (void)__atomic_add_fetch(&gFc.unplugs, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gFc.settleUntilMs, 0ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&gFc.svoocSeen, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFc.dealtWith, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.badCable, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.full, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFc.txFails, 0u, __ATOMIC_RELEASE);
