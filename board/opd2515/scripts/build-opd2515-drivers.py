@@ -44,6 +44,7 @@ AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
+CORECRYPTO_ABI_PATH = Path(__file__).resolve().with_name(f'corecrypto-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
@@ -2214,6 +2215,16 @@ config_case = """        case 31: // aks_get_configuration
                 kIOReturnBadArgument, kAksUnsupported, kIOReturnNoSpace, kIOReturnVMError});
             break;
 """
+# Opd2515KeyStoreCalls.cpp sees every call first; one that is switched off comes back as it was.
+aks_dispatch = '        else switch (selector) {\n'
+aks_prototype = 'extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);\n'
+require(keyevents_text.count(aks_dispatch) == 1 and keyevents_text.count(aks_prototype) == 1
+        and '        default: break;\n        }\n        native_aks_call(selector, (int32_t)rc);\n' in keyevents_text,
+        'AppleKeyStoreState dispatch changed: recheck opd2515_aks_route')
+keyevents_text = keyevents_text.replace(
+    aks_dispatch, '        else switch (opd2515_aks_route(selector, args, &rc)) {\n').replace(
+    aks_prototype, aks_prototype
+    + 'extern "C" uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, IOReturn *rc);\n')
 keyevents_src = BOARD_OUT / 'NativeKeyStoreEvents.cpp'
 keyevents_text = keyevents_text.replace(state_check, 'opd2515_aks::isPerUserStateHandle(args->scalarInput[0])')
 keyevents_text = keyevents_text.replace(state_labels, config_case + state_labels)
@@ -2223,6 +2234,26 @@ keyevents_late = BOARD_OUT / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
+
+# Call 43 computes with Apple's corecrypto of the same collection. The kernel already has these names from its own archives, hence the prefix.
+keystore_calls_src = KITS / 'Opd2515KeyStoreCalls.cpp'
+compile_cpp(keystore_calls_src, BOARD_OUT / 'Opd2515KeyStoreCalls.o')
+cc_abi = json.loads(CORECRYPTO_ABI_PATH.read_text())
+require(cc_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'corecrypto fixture of the same collection')
+cc_prefix = '_opd2515_cc_'
+cc_used = {n[len(cc_prefix):] for n, _, k in object_symbols((BOARD_OUT / 'Opd2515KeyStoreCalls.o').read_bytes())
+           if k == 1 and n.startswith(cc_prefix)}
+require(cc_used == set(cc_abi['bindings']), f"corecrypto imports bound: {sorted(cc_used ^ set(cc_abi['bindings']))}")
+cc_text, cc_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(cc_used):
+    va = int(cc_abi['bindings'][name], 16) + slide
+    cc_addresses += f'.globl {cc_prefix}{name}.original\n.set {cc_prefix}{name}.original, {va:#x}\n'
+    cc_text += f'.globl {cc_prefix}{name}\n{cc_prefix}{name}:\n bti c\n b {cc_prefix}{name}.original\n'
+for stem, source in [('cc-bindings', cc_text), ('cc-addresses', cc_addresses)]:
+    write_if_changed(BOARD_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+print(f'OPD2515 key store calls: {len(cc_used)} corecrypto functions bound')
 
 # 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
@@ -3232,6 +3263,7 @@ objects = [
     gop_late,
     OUT / 'KeyStoreProbe.o',
     keyevents_late,
+    BOARD_OUT / 'Opd2515KeyStoreCalls.o', BOARD_OUT / 'cc-bindings.o', BOARD_OUT / 'cc-addresses.o',
     aes_late,
     AES_OUT / 'aes-bindings.o',
     AES_OUT / 'aes-addresses.o',
@@ -3352,6 +3384,12 @@ sources = [
     keyevents_src,
     KITS / 'Opd2515KeyStoreState.h',
     KITS / 'Opd2515KeyStoreConfig.h',
+    KITS / 'Opd2515KeyStoreCodec.h',
+    KITS / 'Opd2515KeyStoreSwitch.h',
+    KITS / 'Opd2515KeyStoreToken.h',
+    KITS / 'Opd2515KeyStoreRefKey.h',
+    keystore_calls_src,
+    CORECRYPTO_ABI_PATH,
     ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
     ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
     ram_block_src,

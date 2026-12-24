@@ -43,6 +43,7 @@ uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outLen);
+int      opd2515_touch_pen_uplink_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *seq, uint32_t *ageMs, uint8_t out[32], uint32_t *outLen);
 int      opd2515_touch_pen_set_enable(int on);
 int      opd2515_touch_pen_send_cmd(const uint8_t *bytes, uint32_t len);
 void     opd2515_touch_pen_set_pressure(uint32_t press);
@@ -825,7 +826,18 @@ int sysctlPenChgSoc(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return 0;
 }
 
+// Read: the newest message as text. With a new value {number seen last (~0: none), milliseconds (0: no limit)} it waits for the one after that and
+// answers in binary: {number, age in ms, length (0: none came), 32 bytes}. The wait holds no lock of sysctl's, like kern.opd2515.screen_wait.
 int sysctlPenUplink(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr != USER_ADDR_NULL) {
+        uint32_t ask[2] = {};
+        if (req->newlen != sizeof(ask)) return EINVAL;
+        int err = SYSCTL_IN(req, ask, sizeof(ask));
+        if (err != 0) return err;
+        struct { uint32_t seq, ageMs, len; uint8_t data[32]; } ans = {};
+        err = opd2515_touch_pen_uplink_wait(ask[0], ask[1], &ans.seq, &ans.ageMs, ans.data, &ans.len);
+        return err != 0 ? err : SYSCTL_OUT(req, &ans, sizeof(ans));
+    }
     uint8_t raw[32] = {};
     uint32_t len = 0u;
     const uint32_t seq = opd2515_touch_get_pen_uplink(raw, &len);
@@ -933,7 +945,7 @@ void opd2515_penchg_init(void) {
         memset(&gCtx.oidUplink, 0, sizeof(gCtx.oidUplink));
         gCtx.oidUplink.oid_parent  = &sysctl__kern_children;
         gCtx.oidUplink.oid_number  = OID_AUTO;
-        gCtx.oidUplink.oid_kind    = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gCtx.oidUplink.oid_kind    = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
         gCtx.oidUplink.oid_name    = "opd2515_pen_uplink";
         gCtx.oidUplink.oid_handler = sysctlPenUplink;
         gCtx.oidUplink.oid_fmt     = "A";

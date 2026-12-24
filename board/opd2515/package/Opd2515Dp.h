@@ -57,6 +57,8 @@ void opd2515_dp_format_status(char *buf, uint32_t bufSize);
 
 // Link contract between Opd2515Dp.cpp <-> Opd2515DpuProbe.cpp <-> NativeLegacyDisplay.cpp
 bool opd2515_dp_get_link(struct Opd2515DpLink *out);
+bool opd2515_dp_is_idle(void);
+bool opd2515_dp_rest(void);
 int  opd2515_dp_set_mode(uint32_t index);
 void opd2515_dp_stream(bool on);
 

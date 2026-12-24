@@ -4,6 +4,7 @@
 // Compiles directly against board/opd2515/package/Opd2515BtProto.h under ASan+UBSan.
 #include "Opd2515BtProto.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -212,14 +213,14 @@ void test_hci_shims_and_soft_rewrite() {
     uint8_t hf32[6] = { 0x01, 0x74, 0x20, 0x02, 32u, 0x01u };
     assert(opd_bt_process_host_pkt(&e, hf32, sizeof(hf32), 100u, EmitLog::emit, &host));
 
-    // 3. 0x0C6D Simultaneous byte cleared; 0x2001 mask widened to 0x0086fa7f
+    // 3. 0x0C6D Simultaneous byte cleared; 0x2001 mask widened to 0x0086fe7f
     uint8_t leHost[6] = { 0x01, 0x6d, 0x0c, 0x02, 0x01, 0x01 };
     assert(opd_bt_process_host_pkt(&e, leHost, sizeof(leHost), 100u, EmitLog::emit, &host));
     assert(leHost[5] == 0x00u);
 
     uint8_t leMask[12] = { 0x01, 0x01, 0x20, 0x08, 0x1f, 0x10, 0x00, 0x3f, 0xff, 0xfb, 0x8f, 0x80 };
     assert(opd_bt_process_host_pkt(&e, leMask, sizeof(leMask), 100u, EmitLog::emit, &host));
-    assert(leMask[4] == 0x7fu && leMask[5] == 0xfau && leMask[6] == 0x86u &&
+    assert(leMask[4] == 0x7fu && leMask[5] == 0xfeu && leMask[6] == 0x86u &&
            leMask[7] == 0x00u && leMask[8] == 0x00u && leMask[9] == 0x00u &&
            leMask[10] == 0x00u && leMask[11] == 0x00u);
 
@@ -897,6 +898,701 @@ void test_requests_never_keep_the_worker_awake_for_nothing() {
     assert(opd_bt_work_waits(&idle, 12u, false) && !opd_bt_work_waits(&idle, 12u, true) && !opd_bt_work_waits(&idle, 0u, false));
 }
 
+void test_host_rand_addr_and_madv_during_conn() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+
+    // 1. Setup: LE scan ON + Multi-Adv ON + 0x200D auto-connect active (le_conn_creating=true)
+    uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x01 };
+    assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 100u, EmitLog::emit, &host));
+    uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 101u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u && e.host_le_scan_on == 1u);
+
+    uint8_t connCmd[29] = { 0x01, 0x0d, 0x20, 0x19 };
+    assert(opd_bt_process_host_pkt(&e, connCmd, sizeof(connCmd), 102u, EmitLog::emit, &host));
+    uint8_t connCs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20 };
+    opd_bt_process_chip_pkt(&e, connCs, sizeof(connCs), 103u, EmitLog::emit, &host);
+    assert(e.le_conn_creating && e.host_cmd_inflight_cnt == 0u);
+
+    // Core Vol 4 Part E 7.7.65.1: peripheral-role success is an incoming
+    // link; it must not finish the controller's concurrent central initiation.
+    uint8_t incoming[22] = {0x04, 0x3e, 19, 0x01, 0x00, 0x45, 0x00, 0x01};
+    opd_bt_process_chip_pkt(&e, incoming, sizeof(incoming), 103u, EmitLog::emit, &host);
+    assert(e.le_conn_creating);
+
+    // 2. Multi-Adv MUST NOT freeze while le_conn_creating == true!
+    //    First set matching hw_rand_addr before 0x200D, or test madv slot programming without 0x2005 collision
+    uint8_t cr1[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc1 };
+    assert(!opd_bt_process_host_pkt(&e, cr1, sizeof(cr1), 104u, EmitLog::emit, &host));
+    uint8_t dat1[10] = { 0x01, 0x4b, 0xfd, 0x06, 1u, 4u, 0x03, 0xff, 0x4c, 0x00 };
+    assert(!opd_bt_process_host_pkt(&e, dat1, sizeof(dat1), 105u, EmitLog::emit, &host));
+    uint8_t en1[6] = { 0x01, 0x4d, 0xfd, 0x02, 1u, 1u };
+    assert(!opd_bt_process_host_pkt(&e, en1, sizeof(en1), 106u, EmitLog::emit, &host));
+
+    opd_bt_engine_tick(&e, 110u, EmitLog::emit, &host);
+    // Must queue 0x2006 -> 0x2008 -> 0x200A(1) even while le_conn_creating == true, WITHOUT emitting 0x2005!
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+    assert(opd_bt_pop_chip_cmd(&e, 111u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2006u);
+    uint8_t okCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x06, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, okCc, sizeof(okCc), 112u, EmitLog::emit, &host);
+    assert(opd_bt_pop_chip_cmd(&e, 113u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2008u);
+    okCc[4] = 0x08u;
+    opd_bt_process_chip_pkt(&e, okCc, sizeof(okCc), 114u, EmitLog::emit, &host);
+    assert(opd_bt_pop_chip_cmd(&e, 115u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200au && cmd[4] == 1u);
+    okCc[4] = 0x0au;
+    opd_bt_process_chip_pkt(&e, okCc, sizeof(okCc), 116u, EmitLog::emit, &host);
+    assert(e.hw_adv_on == 1u && e.madv_need_addr_sync == 1u);
+
+    // 3. Exact 00:32:42 PrivateAddressTimer race: host sends 0x200E, gets 0x0E(0x200E, st=0),
+    //    and immediately sends 0x2005 BEFORE EVT 0x3E/0x0A(st=0x02) arrives!
+    uint8_t cancelCmd[4] = { 0x01, 0x0e, 0x20, 0x00 };
+    assert(opd_bt_process_host_pkt(&e, cancelCmd, sizeof(cancelCmd), 200u, EmitLog::emit, &host));
+    uint8_t cancelCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0e, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, cancelCc, sizeof(cancelCc), 201u, EmitLog::emit, &host);
+    // Core 5.4: 0x0E(0x200E, st=0) MUST NOT clear le_conn_creating yet!
+    assert(e.le_conn_creating);
+
+    host.pkts.clear();
+    uint8_t newRand[10] = { 0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x77 };
+    // Must be deferred (not forwarded directly while adv/scan/conn-cancel pending) and emit NO premature CC!
+    assert(!opd_bt_process_host_pkt(&e, newRand, sizeof(newRand), 202u, EmitLog::emit, &host));
+    assert(host.pkts.empty() && e.host_rand_addr_pend == 1u);
+
+    // Tick while EVT 0x3E hasn't arrived yet (even after 250ms, since live WCN7750 0x200E takes 220-231ms) -> waits cleanly!
+    opd_bt_engine_tick(&e, 203u, EmitLog::emit, &host);
+    assert(!opd_bt_pop_chip_cmd(&e, 203u, cmd, &clen));
+    opd_bt_engine_tick(&e, 452u, EmitLog::emit, &host);
+    assert(!opd_bt_pop_chip_cmd(&e, 452u, cmd, &clen));
+
+    // EVT 0x3E sub=0x0A st=0x02 arrives 2ms later -> clears le_conn_creating -> tick queues 0x200A(0)->0x200C(0)->0x2005->0x200C(1)
+    uint8_t connCancelEv[10] = { 0x04, 0x3e, 0x07, 0x0a, 0x02, 0x00, 0x00 };
+    opd_bt_process_chip_pkt(&e, connCancelEv, sizeof(connCancelEv), 454u, EmitLog::emit, &host);
+    assert(!e.le_conn_creating);
+
+    opd_bt_engine_tick(&e, 455u, EmitLog::emit, &host);
+    assert(e.host_rand_addr_queued == 1u);
+
+    // Pop 0x200A(0)
+    assert(opd_bt_pop_chip_cmd(&e, 456u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200au && cmd[4] == 0u);
+    opd_bt_process_chip_pkt(&e, okCc, sizeof(okCc), 457u, EmitLog::emit, &host);
+    // Pop 0x200C(0)
+    assert(opd_bt_pop_chip_cmd(&e, 458u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 0u);
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 459u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 0u);
+    // Pop 0x2005 (only now when hw_adv_on==0 && hw_le_scan_on==0 && !le_conn_creating!)
+    assert(opd_bt_pop_chip_cmd(&e, 460u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
+    assert(memcmp(cmd + 4u, newRand + 4u, 6u) == 0);
+    host.pkts.clear();
+    uint8_t randCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x05, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, randCc, sizeof(randCc), 461u, EmitLog::emit, &host);
+    // Host receives the real 0x2005 CC, hw_rand_addr updated, and scan resumes via 0x200C(1)
+    assert(host.pkts.size() == 1u && opd_bt_rd16(host.pkts[0].data() + 4u) == 0x2005u && host.pkts[0][6] == 0x00u);
+    assert(e.host_rand_addr_pend == 0u && e.hw_rand_addr_valid == 1u);
+    assert(memcmp(e.hw_rand_addr, newRand + 4u, 6u) == 0);
+    assert(opd_bt_pop_chip_cmd(&e, 462u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 1u);
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 463u, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u);
+
+    // 4. 0x2001 LE_Set_Event_Mask preserves bit 10 (0x0400 LE Directed Advertising Report) while clearing bits 24..63
+    uint8_t maskCmd[12] = { 0x01, 0x01, 0x20, 0x08, 0x1f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff };
+    assert(opd_bt_process_host_pkt(&e, maskCmd, sizeof(maskCmd), 300u, EmitLog::emit, &host));
+    assert(maskCmd[4] == 0x7fu && maskCmd[5] == 0xfeu && maskCmd[6] == 0x86u && maskCmd[8] == 0x00u);
+}
+
+void test_rlist_translation_and_serialization() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    e.rlist_settle_ms = 0u;       // steps of 1 ms here; test_rlist_with_a_real_controller has the time
+    EmitLog host;
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+
+    auto drain_all_rlist_cmds = [&](uint32_t &t, std::vector<uint16_t> &ops, uint8_t err2027 = 0u, uint8_t err204e = 0u) {
+        while (opd_bt_pop_chip_cmd(&e, t++, cmd, &clen)) {
+            uint16_t op = opd_bt_rd16(cmd + 1u);
+            ops.push_back(op);
+            if (op == 0x200du || op == 0x2043u) {
+                uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, cmd[1], cmd[2] };
+                opd_bt_process_chip_pkt(&e, cs, sizeof(cs), t++, EmitLog::emit, &host);
+            } else {
+                uint8_t st = (op == 0x2027u) ? err2027 : ((op == 0x204eu) ? err204e : 0x00u);
+                uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], st };
+                opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t++, EmitLog::emit, &host);
+            }
+        }
+    };
+
+    // 1. 0xFCE9 sub=0x02 (AddIrk) -> immediate local CC st=0x00, translates to 0x2027 (43B, Local_IRK=0) + 0x204E (0x01) + 0x202D(1)
+    const uint8_t irkA[16] = { 0x32, 0x30, 0xd6, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd };
+    const uint8_t addrA[6] = { 0x84, 0xdc, 0x2b, 0xa0, 0x20, 0xca }; // ATK Yogo75 Pro-1 Random CA:20:A0:2B:DC:84 LSB-first
+    uint8_t addIrkA[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+    memcpy(addIrkA + 5u, irkA, 16u);
+    addIrkA[21] = 0x01u;
+    memcpy(addIrkA + 22u, addrA, 6u);
+
+    assert(!opd_bt_process_host_pkt(&e, addIrkA, sizeof(addIrkA), 10u, EmitLog::emit, &host));
+    assert(host.pkts.size() == 1u && opd_bt_rd16(host.pkts[0].data() + 4u) == 0xfce9u && host.pkts[0][6] == 0x00u);
+    host.pkts.clear();
+
+    opd_bt_engine_tick(&e, 11u, EmitLog::emit, &host);
+    uint32_t t = 12u;
+    assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2027u && clen == 43u);
+    assert(cmd[4] == 0x01u && memcmp(cmd + 5u, addrA, 6u) == 0 && memcmp(cmd + 11u, irkA, 16u) == 0);
+    for (int k = 0; k < 16; ++k) assert(cmd[27 + k] == 0x00u); // Local_IRK all zeros
+    uint8_t cc27[7] = { 0x04, 0x0e, 0x04, 0x01, 0x27, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, cc27, sizeof(cc27), t++, EmitLog::emit, &host);
+
+    assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x204eu && clen == 12u);
+    assert(cmd[4] == 0x01u && memcmp(cmd + 5u, addrA, 6u) == 0 && cmd[11] == 0x01u); // Device Privacy Mode
+    uint8_t cc4e[7] = { 0x04, 0x0e, 0x04, 0x01, 0x4e, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, cc4e, sizeof(cc4e), t++, EmitLog::emit, &host);
+
+    assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x202du && cmd[4] == 0x01u);
+    uint8_t cc2d[7] = { 0x04, 0x0e, 0x04, 0x01, 0x2d, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, cc2d, sizeof(cc2d), t++, EmitLog::emit, &host);
+    assert(host.pkts.empty() && e.hw_res_en == 1u && e.rlist_hw_ok == 3u);
+
+    // 2. Duplicate AddIrk (same addr_type, addr, irk) is a no-op -> zero HW commands
+    assert(!opd_bt_process_host_pkt(&e, addIrkA, sizeof(addIrkA), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    assert(!opd_bt_pop_chip_cmd(&e, t++, cmd, &clen));
+
+    // 3. Atomic serialization when 0x2043 auto-connect + LE scan + Multi-Adv are ALL active!
+    uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+    assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), t++, EmitLog::emit, &host));
+    uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), t++, EmitLog::emit, &host);
+    assert(e.hw_le_scan_on == 1u);
+
+    e.hw_adv_on = 1u;
+    uint8_t extConn[58] = { 0x01, 0x43, 0x20, 54u, 0x01u }; // Filter_Policy=1
+    extConn[13] = 0x07u;
+    assert(opd_bt_process_host_pkt(&e, extConn, sizeof(extConn), t++, EmitLog::emit, &host));
+    uint8_t cs43[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x43, 0x20 };
+    opd_bt_process_chip_pkt(&e, cs43, sizeof(cs43), t++, EmitLog::emit, &host);
+    assert(e.le_conn_creating && e.last_le_conn_len == 58u);
+
+    // Add device B via 0xFCE9 while 0x2043 + scan + adv are active -> Phase 1 cancels via 0x200E
+    const uint8_t irkB[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const uint8_t addrB[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xaa };
+    uint8_t addIrkB[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+    memcpy(addIrkB + 5u, irkB, 16u);
+    addIrkB[21] = 0x00u;
+    memcpy(addIrkB + 22u, addrB, 6u);
+    assert(!opd_bt_process_host_pkt(&e, addIrkB, sizeof(addIrkB), t++, EmitLog::emit, &host));
+
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200eu);
+    assert(e.intern_conn_cancelling == 1u && e.intern_rearm_conn == 1u);
+    assert(opd_bt_host_cmd_deferred(&e));
+
+    host.pkts.clear();
+    uint8_t cc200e[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0e, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, cc200e, sizeof(cc200e), t++, EmitLog::emit, &host);
+    assert(host.pkts.empty() && e.intern_conn_cancelling == 1u && e.le_conn_creating);
+
+    // Chip sends EVT 0x3E sub=0x0A st=0x02 -> absorbed! Phase 2 runs next tick
+    uint8_t ev3eCancel[10] = { 0x04, 0x3e, 0x07, 0x0a, 0x02, 0x00, 0x00 };
+    opd_bt_process_chip_pkt(&e, ev3eCancel, sizeof(ev3eCancel), t++, EmitLog::emit, &host);
+    assert(host.pkts.empty() && !e.le_conn_creating && e.intern_conn_cancelling == 0u && e.intern_rearm_conn == 1u);
+    assert(opd_bt_host_cmd_deferred(&e));
+
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> phase2Ops;
+    drain_all_rlist_cmds(t, phase2Ops);
+    std::vector<uint16_t> expectPhase2 = { 0x200au, 0x200cu, 0x202du, 0x2027u, 0x204eu, 0x202du, 0x200cu, 0x2043u };
+    assert(phase2Ops == expectPhase2);
+    assert(host.pkts.empty()); // All internal 0x0E + re-armed 0x0F absorbed!
+    assert(e.le_conn_creating && e.hw_le_scan_on == 1u && e.hw_res_en == 1u && !opd_bt_host_cmd_deferred(&e));
+
+    // 4. Race test: real connection 0x3E(st=0x00, role=0x00) arrives while intern_conn_cancelling=1 -> MUST forward & NOT re-arm!
+    uint8_t remIrkB[12] = { 0x01, 0xe9, 0xfc, 8u, 0x03u, 0x00u };
+    memcpy(remIrkB + 6u, addrB, 6u);
+    assert(!opd_bt_process_host_pkt(&e, remIrkB, sizeof(remIrkB), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200eu);
+    opd_bt_process_chip_pkt(&e, cc200e, sizeof(cc200e), t++, EmitLog::emit, &host);
+
+    host.pkts.clear();
+    uint8_t ev3eReal[10] = { 0x04, 0x3e, 0x07, 0x0a, 0x00, 0x41, 0x00, 0x00 }; // st=0x00, hdl=0x0041, role=central
+    opd_bt_process_chip_pkt(&e, ev3eReal, sizeof(ev3eReal), t++, EmitLog::emit, &host);
+    assert(host.pkts.size() == 1u && host.pkts[0][3] == 0x0au && host.pkts[0][4] == 0x00u);
+    assert(!e.le_conn_creating && e.intern_conn_cancelling == 0u && e.intern_rearm_conn == 0u);
+
+    host.pkts.clear();
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> remOps;
+    drain_all_rlist_cmds(t, remOps);
+    std::vector<uint16_t> expectRem = { 0x200cu, 0x202du, 0x2028u, 0x202du, 0x200cu }; // No 0x2043 re-arm!
+    assert(remOps == expectRem);
+    assert(!e.le_conn_creating);
+
+    // 5. ClearIrk (0xFCE9 sub=0x04) emits 0x202D(0) -> 0x2029 and leaves hw_res_en=0
+    uint8_t clrIrk[5] = { 0x01, 0xe9, 0xfc, 1u, 0x04u };
+    assert(!opd_bt_process_host_pkt(&e, clrIrk, sizeof(clrIrk), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> clrOps;
+    drain_all_rlist_cmds(t, clrOps);
+    std::vector<uint16_t> expectClr = { 0x200cu, 0x202du, 0x2029u, 0x200cu };
+    assert(clrOps == expectClr);
+    assert(e.hw_res_en == 0u && opd_bt_hw_rlist_count(&e) == 0u);
+
+    // 6. FAL prioritization & non-FAL AirDrop anti-churn under hw_rlist_cap=2
+    opd_bt_engine_clear_links(&e);
+    e.hw_rlist_cap = 2u;
+    const uint8_t addrC[6] = { 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6 };
+    const uint8_t addrD[6] = { 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6 };
+    uint8_t addIrkC[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+    memcpy(addIrkC + 5u, irkB, 16u); addIrkC[5] = 0xc0u; addIrkC[21] = 0x01u; memcpy(addIrkC + 22u, addrC, 6u);
+    uint8_t addIrkD[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+    memcpy(addIrkD + 5u, irkB, 16u); addIrkD[21] = 0x01u; memcpy(addIrkD + 22u, addrD, 6u);
+
+    assert(!opd_bt_process_host_pkt(&e, addIrkA, sizeof(addIrkA), t++, EmitLog::emit, &host));
+    assert(!opd_bt_process_host_pkt(&e, addIrkC, sizeof(addIrkC), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> fillOps;
+    drain_all_rlist_cmds(t, fillOps);
+    assert(opd_bt_hw_rlist_count(&e) == 2u);
+
+    // Put addrA in FAL, start le_conn_creating, and add non-FAL addrD -> MUST NOT churn HW!
+    uint8_t falAddA[11] = { 0x01, 0x11, 0x20, 0x07, 0x01u };
+    memcpy(falAddA + 5u, addrA, 6u);
+    assert(opd_bt_process_host_pkt(&e, falAddA, sizeof(falAddA), t++, EmitLog::emit, &host));
+    uint8_t falCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x11, 0x20, 0x00 };
+    opd_bt_process_chip_pkt(&e, falCc, sizeof(falCc), t++, EmitLog::emit, &host);
+    e.le_conn_creating = true;
+
+    assert(!opd_bt_process_host_pkt(&e, addIrkD, sizeof(addIrkD), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    assert(!opd_bt_pop_chip_cmd(&e, t++, cmd, &clen)); // Zero churn while le_conn_creating!
+
+    // Now add addrD to FAL -> FAL priority MUST promote addrD and evict non-FAL addrC!
+    e.le_conn_creating = false;
+    uint8_t falAddD[11] = { 0x01, 0x11, 0x20, 0x07, 0x01u };
+    memcpy(falAddD + 5u, addrD, 6u);
+    assert(opd_bt_process_host_pkt(&e, falAddD, sizeof(falAddD), t++, EmitLog::emit, &host));
+    opd_bt_process_chip_pkt(&e, falCc, sizeof(falCc), t++, EmitLog::emit, &host);
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> promOps;
+    drain_all_rlist_cmds(t, promOps);
+    std::vector<uint16_t> expectProm = { 0x202du, 0x2028u, 0x2027u, 0x204eu, 0x202du };
+    assert(promOps == expectProm);
+    assert(opd_bt_hw_rlist_find(&e, 0x01u, addrA) >= 0);
+    assert(opd_bt_hw_rlist_find(&e, 0x01u, addrD) >= 0);
+    assert(opd_bt_hw_rlist_find(&e, 0x01u, addrC) < 0);
+
+    // 7. 0x07 Memory Capacity Exceeded clamps cap; 0x01 on 0x204E disables privacy_mode only; 0x01 on 0x2027 disables rlist
+    opd_bt_engine_clear_links(&e);
+    e.hw_rlist_cap = 4u;
+    assert(!opd_bt_process_host_pkt(&e, addIrkA, sizeof(addIrkA), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> capOps;
+    drain_all_rlist_cmds(t, capOps, 0x07u, 0x00u);
+    assert(e.hw_rlist_cap == 0u && e.rlist_supported == 0u);
+
+    opd_bt_engine_clear_links(&e);
+    e.hw_rlist_cap = 4u;
+    e.rlist_supported = 1u;
+    assert(!opd_bt_process_host_pkt(&e, addIrkB, sizeof(addIrkB), t++, EmitLog::emit, &host));
+    opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+    std::vector<uint16_t> privOps;
+    drain_all_rlist_cmds(t, privOps, 0x00u, 0x01u); // 0x204E unsupported -> privacy_mode_supported=0, rlist still works!
+    assert(e.privacy_mode_supported == 0u && e.rlist_supported == 1u && opd_bt_hw_rlist_count(&e) == 1u);
+}
+
+void test_rlist_multibatch_abort_recovery() {
+    OpdBtEngine e;
+    EmitLog host;
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+
+    auto setup_multibatch = [&](uint32_t &t) {
+        opd_bt_engine_init(&e);
+        e.rlist_settle_ms = 0u;       // steps of 1 ms here; test_rlist_with_a_real_controller has the time
+        e.hw_rlist_cap = 32u;
+        e.rlist_supported = 1u;
+
+        uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+        assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), t++, EmitLog::emit, &host));
+        uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+        opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), t++, EmitLog::emit, &host);
+        assert(e.hw_le_scan_on == 1u);
+
+        uint8_t connCmd[29] = { 0x01, 0x0d, 0x20, 25u, 0x60, 0x00, 0x30, 0x00, 0x01u };
+        assert(opd_bt_process_host_pkt(&e, connCmd, sizeof(connCmd), t++, EmitLog::emit, &host));
+        uint8_t connCs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20 };
+        opd_bt_process_chip_pkt(&e, connCs, sizeof(connCs), t++, EmitLog::emit, &host);
+        assert(e.le_conn_creating);
+
+        // Add 16 IRKs (>14 per batch) so batch_complete == false on first rlist_tick pass
+        for (uint8_t idx = 0u; idx < 16u; ++idx) {
+            uint8_t addIrk[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
+            for (int k = 0; k < 16; ++k) addIrk[5 + k] = static_cast<uint8_t>(0x10u + idx);
+            addIrk[21] = 0x01u;
+            addIrk[22] = idx; addIrk[23] = 0x22; addIrk[24] = 0x33;
+            addIrk[25] = 0x44; addIrk[26] = 0x55; addIrk[27] = 0xc0u;
+            assert(!opd_bt_process_host_pkt(&e, addIrk, sizeof(addIrk), t++, EmitLog::emit, &host));
+        }
+        host.pkts.clear();
+
+        // Phase 1: 0x200E cancel + 0x3E st=0x02 completion
+        opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+        assert(opd_bt_pop_chip_cmd(&e, t++, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200eu);
+        uint8_t cc0e[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0e, 0x20, 0x00 };
+        opd_bt_process_chip_pkt(&e, cc0e, sizeof(cc0e), t++, EmitLog::emit, &host);
+        uint8_t evtCancel[22] = { 0x04, 0x3e, 19u, 0x01u, 0x02u };
+        opd_bt_process_chip_pkt(&e, evtCancel, sizeof(evtCancel), t++, EmitLog::emit, &host);
+        host.pkts.clear();
+
+        // Phase 2: queues 0x200C(0) + partial batch of 0x2027/0x204E (batch_complete == false)
+        opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+        assert(e.rlist_scan_paused == 1u && e.intern_rearm_conn == 1u && e.rlist_dirty == 1u);
+    };
+
+    // Case A: mid-batch 0x01 (Unsupported) must abort, clear flags, purge remaining rlist ops, and restore 0x200C(1) + 0x200D
+    {
+        uint32_t t = 100u;
+        setup_multibatch(t);
+        bool sawScanOn = false, sawRearmConn = false;
+        uint32_t steps = 0u;
+        while (opd_bt_pop_chip_cmd(&e, t++, cmd, &clen)) {
+            assert(++steps < 64u);
+            uint16_t op = opd_bt_rd16(cmd + 1u);
+            if (op == 0x200cu && cmd[4] == 0x01u) sawScanOn = true;
+            if (op == 0x200du) sawRearmConn = true;
+            if (op == 0x200du) {
+                uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, cmd[1], cmd[2] };
+                opd_bt_process_chip_pkt(&e, cs, sizeof(cs), t++, EmitLog::emit, &host);
+            } else {
+                uint8_t st = (op == 0x2027u) ? 0x01u : 0x00u;
+                uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], st };
+                opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t++, EmitLog::emit, &host);
+            }
+            opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+        }
+        assert(sawScanOn && sawRearmConn);
+        assert(e.rlist_supported == 0u && e.rlist_dirty == 0u);
+        assert(e.rlist_scan_paused == 0u && e.intern_rearm_conn == 0u);
+        assert(e.hw_le_scan_on == 1u && e.le_conn_creating);
+        assert(!opd_bt_host_cmd_deferred(&e));
+    }
+
+    // Case B: mid-batch 0x2027 returning 0x0C four consecutive times must abort cleanly without infinite retry or HCI deadlock
+    {
+        uint32_t t = 1000u;
+        setup_multibatch(t);
+        bool sawScanOn = false, sawRearmConn = false;
+        uint32_t err2027Cnt = 0u;
+        uint32_t steps = 0u;
+        while (opd_bt_pop_chip_cmd(&e, t++, cmd, &clen)) {
+            assert(++steps < 128u);
+            uint16_t op = opd_bt_rd16(cmd + 1u);
+            if (op == 0x200cu && cmd[4] == 0x01u) sawScanOn = true;
+            if (op == 0x200du) sawRearmConn = true;
+            if (op == 0x200du) {
+                uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, cmd[1], cmd[2] };
+                opd_bt_process_chip_pkt(&e, cs, sizeof(cs), t++, EmitLog::emit, &host);
+            } else {
+                uint8_t st = 0x00u;
+                if (op == 0x2027u) {
+                    st = 0x0cu;
+                    err2027Cnt++;
+                }
+                uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], st };
+                opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t++, EmitLog::emit, &host);
+            }
+            opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+        }
+        assert(err2027Cnt == 4u && e.rlist_consec_err == 4u);
+        assert(sawScanOn && sawRearmConn);
+        assert(e.rlist_dirty == 0u && e.rlist_scan_paused == 0u && e.intern_rearm_conn == 0u);
+        assert(e.hw_le_scan_on == 1u && e.le_conn_creating);
+        assert(!opd_bt_host_cmd_deferred(&e));
+    }
+}
+
+void test_host_rand_addr_timeout_and_retry_cap() {
+    // Case A: Deferred 0x2005 loses its Command Complete -> 500ms stale-inflight recovery clears all trackers & unblocks HCI
+    {
+        OpdBtEngine e;
+        opd_bt_engine_init(&e);
+        EmitLog host;
+        uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+        uint32_t clen = 0u;
+
+        uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+        assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 100u, EmitLog::emit, &host));
+        uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+        opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 101u, EmitLog::emit, &host);
+        assert(e.hw_le_scan_on == 1u);
+
+        uint8_t randAddr[10] = { 0x01, 0x05, 0x20, 0x06, 0x11, 0x22, 0x33, 0x44, 0x55, 0xca };
+        assert(!opd_bt_process_host_pkt(&e, randAddr, sizeof(randAddr), 105u, EmitLog::emit, &host));
+        assert(e.host_rand_addr_pend == 1u && opd_bt_host_cmd_deferred(&e));
+
+        opd_bt_engine_tick(&e, 110u, EmitLog::emit, &host);
+        assert(opd_bt_pop_chip_cmd(&e, 111u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 0x00u);
+        uint8_t scanOffCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+        opd_bt_process_chip_pkt(&e, scanOffCc, sizeof(scanOffCc), 112u, EmitLog::emit, &host);
+
+        assert(opd_bt_pop_chip_cmd(&e, 113u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
+        assert(e.host_rand_addr_inflight == 1u && e.intern_inflight_op == 0x2005u);
+
+        // Simulate lost CC past 500ms timeout: pop_chip_cmd expires stale 0x2005 & pops 0x200C(1), the next tick answers the host
+        host.pkts.clear();
+        assert(opd_bt_pop_chip_cmd(&e, 620u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 0x01u);
+        opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 621u, EmitLog::emit, &host);
+        opd_bt_engine_tick(&e, 622u, EmitLog::emit, &host);
+        assert(e.host_rand_addr_inflight == 0u && e.host_rand_addr_pend == 0u && e.host_rand_addr_queued == 0u);
+        assert(host.pkts.size() == 1u && opd_bt_rd16(host.pkts[0].data() + 4u) == 0x2005u && host.pkts[0][6] == 0x0cu);
+        assert(!opd_bt_host_cmd_deferred(&e));
+    }
+
+    // Case B: 0x200C(0) returns st=0x0C repeatedly -> bounded retries emit synthetic 0x2005 CC (st=0x0C) & unblock HCI
+    {
+        OpdBtEngine e;
+        opd_bt_engine_init(&e);
+        EmitLog host;
+        uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+        uint32_t clen = 0u;
+
+        uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+        assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 200u, EmitLog::emit, &host));
+        uint8_t scanCc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+        opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 201u, EmitLog::emit, &host);
+        host.pkts.clear();
+
+        uint8_t randAddr[10] = { 0x01, 0x05, 0x20, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xcf };
+        assert(!opd_bt_process_host_pkt(&e, randAddr, sizeof(randAddr), 205u, EmitLog::emit, &host));
+
+        uint32_t t = 210u;
+        uint32_t pauseAttempts = 0u;
+        for (uint32_t iter = 0u; iter < 32u && opd_bt_host_cmd_deferred(&e); ++iter) {
+            opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+            while (opd_bt_pop_chip_cmd(&e, t++, cmd, &clen)) {
+                uint16_t op = opd_bt_rd16(cmd + 1u);
+                assert(op != 0x2005u); // 0x2005 must never reach chip while hw_le_scan_on == 1
+                uint8_t st = 0x00u;
+                if (op == 0x200cu && cmd[4] == 0x00u) {
+                    st = 0x0cu;
+                    pauseAttempts++;
+                }
+                uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, cmd[1], cmd[2], st };
+                opd_bt_process_chip_pkt(&e, cc, sizeof(cc), t++, EmitLog::emit, &host);
+            }
+        }
+        opd_bt_engine_tick(&e, t++, EmitLog::emit, &host);
+        assert(pauseAttempts == 3u);
+        assert(!opd_bt_host_cmd_deferred(&e));
+        assert(e.host_rand_addr_pend == 0u && e.host_rand_addr_queued == 0u);
+        assert(host.pkts.size() == 1u && host.pkts[0].size() == 7u &&
+               opd_bt_rd16(host.pkts[0].data() + 4u) == 0x2005u && host.pkts[0][6] == 0x0cu);
+    }
+}
+
+// A controller that does what the specification says (Core 5.4, Vol 4 Part E), with the WCN7750's time for a cancel.
+struct FakeChip {
+    OpdBtEngine e;
+    EmitLog host;
+    uint32_t now = 1000u;
+    std::vector<uint16_t> ops;
+    bool creating = false, answers_cancel = true;
+    uint32_t cancel_at = 0u, cancels = 0u, creates = 0u, batches = 0u;
+    uint8_t create_st = 0x00u;
+    std::vector<std::vector<uint8_t>> list;      // type, address, key
+
+    FakeChip() { opd_bt_engine_init(&e); e.hw_rlist_cap = 32u; }
+
+    void event(std::vector<uint8_t> ev) { opd_bt_process_chip_pkt(&e, ev.data(), static_cast<uint32_t>(ev.size()), now, EmitLog::emit, &host); }
+    void complete(const uint8_t *c, uint8_t st) { event({ 0x04, 0x0e, 0x04, 0x01, c[1], c[2], st }); }
+    void take(const uint8_t *c, uint32_t n) {
+        const uint16_t op = opd_bt_rd16(c + 1u);
+        ops.push_back(op);
+        if (op == 0x200du) {
+            const uint8_t st = creating ? 0x0cu : create_st;
+            if (st == 0u) { creating = true; ++creates; }
+            event({ 0x04, 0x0f, 0x04, st, 0x01, 0x0d, 0x20 });
+            return;
+        }
+        uint8_t st = 0x00u;
+        if (op == 0x200eu) {
+            ++cancels;
+            if (!creating) st = 0x0cu;
+            else if (cancel_at == 0u && answers_cancel) cancel_at = now + 225u;
+        } else if (op == 0x202du) {
+            if (creating) st = 0x0cu;
+            else if (c[4] != 0u) ++batches;
+        } else if (op == 0x2027u) {
+            assert(n == 43u);
+            std::vector<uint8_t> dev(c + 4u, c + 27u);
+            if (creating) st = 0x0cu;
+            else if (list.size() >= 32u) st = 0x07u;
+            // 7.8.38: "an existing entry ... with the same Peer_Identity_Address ..., or with the same Peer_IRK": Invalid HCI Command Parameters
+            for (auto &d : list) if (std::equal(d.begin(), d.begin() + 7, dev.begin()) || std::equal(d.begin() + 7, d.end(), dev.begin() + 7)) st = 0x12u;
+            if (st == 0u) list.push_back(dev);
+        } else if (op == 0x2028u) {
+            st = 0x02u;
+            for (size_t i = 0; i < list.size(); ++i) if (std::equal(list[i].begin(), list[i].begin() + 7, c + 4u)) { list.erase(list.begin() + static_cast<long>(i)); st = 0u; break; }
+        } else if (op == 0x2029u) {
+            list.clear();
+        }
+        complete(c, st);
+    }
+    void run(uint32_t ms) {
+        for (const uint32_t stop = now + ms; now != stop; ++now) {
+            if (cancel_at != 0u && now >= cancel_at) {
+                cancel_at = 0u;
+                creating = false;
+                event({ 0x04, 0x3e, 0x07, 0x0a, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 });
+            }
+            opd_bt_engine_tick(&e, now, EmitLog::emit, &host);
+            uint8_t c[OPD_BT_CHIP_Q_PKT_MAX];
+            uint32_t n = 0u;
+            if (opd_bt_pop_chip_cmd(&e, now, c, &n)) take(c, n);
+        }
+    }
+    void hostCmd(std::vector<uint8_t> c) {
+        for (uint32_t k = 0u; opd_bt_host_cmd_deferred(&e); ++k) { assert(k < 3000u); run(1u); }
+        if (opd_bt_process_host_pkt(&e, c.data(), static_cast<uint32_t>(c.size()), now, EmitLog::emit, &host)) take(c.data(), static_cast<uint32_t>(c.size()));
+    }
+    void addIrk(uint8_t dev, uint8_t key) {
+        std::vector<uint8_t> c = { 0x01, 0xe9, 0xfc, 24, 0x02 };
+        c.insert(c.end(), 16u, key);
+        const uint8_t who[7] = { 0x01, dev, 0x22, 0x33, 0x44, 0x55, 0xc0 };
+        c.insert(c.end(), who, who + 7);
+        hostCmd(c);
+    }
+    bool has(uint8_t dev) const { for (auto &d : list) if (d[1] == dev) return true; return false; }
+    void connect() {        // to whatever is in the filter accept list
+        std::vector<uint8_t> c(29u, 0u);
+        c[0] = 0x01; c[1] = 0x0d; c[2] = 0x20; c[3] = 25; c[4] = 0x60; c[6] = 0x30; c[8] = 0x01;
+        hostCmd(c);
+    }
+    uint32_t connEvents() const { uint32_t k = 0u; for (auto &p : host.pkts) if (p.size() > 4u && p[1] == 0x3eu && p[3] == 0x0au) ++k; return k; }
+};
+
+// What the host asked for has to go on, or it has to hear that it has ended.
+void test_host_connect_request_is_not_lost() {
+    // The usual case: a new device while an attempt runs.
+    {
+        FakeChip c;
+        c.connect();
+        c.addIrk(1u, 0xa1u);
+        c.run(400u);
+        assert(c.has(1u) && c.creating && c.cancels == 1u && c.creates == 2u && c.connEvents() == 0u);
+    }
+    // The end of our cancel never comes: the attempt is asked for again, not forgotten.
+    {
+        FakeChip c;
+        c.connect();
+        c.answers_cancel = false;
+        c.addIrk(1u, 0xa1u);
+        c.run(900u);
+        c.creating = false;         // it did end, only the event is missing
+        c.run(400u);
+        assert(c.has(1u) && c.creating && c.creates == 2u && !opd_bt_host_cmd_deferred(&c.e));
+    }
+    // The controller does not take it a second time: the host is told, with the peer it had asked for.
+    {
+        FakeChip c;
+        std::vector<uint8_t> direct(29u, 0u);
+        direct[0] = 0x01; direct[1] = 0x0d; direct[2] = 0x20; direct[3] = 25;
+        const uint8_t peer[7] = { 0x01, 0x61, 0x62, 0x63, 0x64, 0x65, 0xe6 };
+        std::copy(peer, peer + 7, direct.begin() + 9);
+        c.hostCmd(direct);
+        c.create_st = 0x0du;        // Connection Rejected due to Limited Resources
+        c.addIrk(1u, 0xa1u);
+        c.host.pkts.clear();
+        c.run(400u);
+        assert(c.connEvents() == 1u && !c.creating && !c.e.le_conn_creating);
+        const std::vector<uint8_t> &ev = c.host.pkts.back();
+        assert(ev.size() == 34u && ev[0] == 0x04u && ev[2] == 31u && ev[4] == 0x0du && std::equal(peer, peer + 7, ev.begin() + 8));
+    }
+    // The host cancels itself and hands over a key in the 225 ms until the attempt has ended (Command Complete comes at once). It gets the event of
+    // its own cancel, and what it cancelled is not started again.
+    {
+        FakeChip c;
+        c.connect();
+        c.hostCmd({ 0x01, 0x0e, 0x20, 0x00 });
+        c.addIrk(1u, 0xa1u);
+        c.run(600u);
+        assert(c.cancels == 1u && c.creates == 1u && !c.creating);
+        assert(c.connEvents() == 1u && c.has(1u) && c.e.rlist_hw_err == 0u);
+    }
+}
+
+void test_rlist_with_a_real_controller() {
+    // Nine keys as bluetoothd hands them over at its start, 2 ms apart, while an attempt runs: one break in it, not nine.
+    {
+        FakeChip c;
+        c.connect();
+        for (uint8_t d = 1u; d <= 9u; ++d) { c.addIrk(d, static_cast<uint8_t>(0xa0u + d)); c.run(2u); }
+        c.run(600u);
+        assert(c.list.size() == 9u && c.creating && c.e.rlist_hw_err == 0u);
+        assert(c.cancels == 1u && c.batches == 1u);
+    }
+    // A keyboard paired again: another address, the same key, the old entry still there. The new one gets loaded, the rest too, and it ends.
+    {
+        FakeChip c;
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(2u, 0xa2u);
+        c.run(200u);
+        c.connect();
+        c.addIrk(3u, 0xa1u);
+        c.addIrk(4u, 0xa4u);
+        c.run(3000u);
+        assert(c.has(3u) && !c.has(1u) && c.has(2u) && c.has(4u) && c.creating);
+        assert(c.cancels == 1u && c.e.rlist_dirty == 0u);
+        // The old one is removed later, or the new one: what is left is loaded.
+        std::vector<uint8_t> rem = { 0x01, 0xe9, 0xfc, 8, 0x03, 0x01, 3u, 0x22, 0x33, 0x44, 0x55, 0xc0 };
+        c.hostCmd(rem);
+        c.run(600u);
+        assert(c.has(1u) && !c.has(3u) && c.has(2u) && c.has(4u));
+    }
+    // Of the two, the one the host wants to connect to.
+    {
+        FakeChip c;
+        c.hostCmd({ 0x01, 0x11, 0x20, 0x07, 0x01, 1u, 0x22, 0x33, 0x44, 0x55, 0xc0 });
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(3u, 0xa1u);
+        c.run(200u);
+        assert(c.has(1u) && !c.has(3u));
+    }
+    // An entry the controller does not take for a reason of its own (here: it has the key already, and we do not know): the others are loaded, and
+    // the attempt goes on instead of being stopped for it again and again.
+    {
+        FakeChip c;
+        c.list.push_back({ 0x01, 0x77, 0x22, 0x33, 0x44, 0x55, 0xc0, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1 });
+        c.connect();
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(2u, 0xa2u);
+        c.run(3000u);
+        assert(c.has(2u) && !c.has(1u) && c.creating && c.cancels <= 2u);
+        assert(c.e.rlist_dirty == 0u && !opd_bt_host_cmd_deferred(&c.e));
+    }
+    // The controller refuses everything for a second: later it has the keys all the same.
+    {
+        FakeChip c;
+        c.creating = true;          // something runs that the driver does not know of
+        c.addIrk(1u, 0xa1u);
+        c.run(1000u);
+        assert(!c.has(1u) && c.e.rlist_consec_err >= 4u);
+        c.creating = false;
+        c.run(2000u);
+        assert(c.has(1u) && c.e.hw_res_en == 1u);
+    }
+    // 40 devices, the controller has 32 places: the newest are in.
+    {
+        FakeChip c;
+        for (uint8_t d = 1u; d <= 40u; ++d) c.addIrk(d, d);
+        c.run(2000u);
+        assert(c.list.size() == 32u && c.has(40u) && c.has(9u) && !c.has(8u) && c.e.rlist_hw_err == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -914,6 +1610,13 @@ int main() {
     test_sco_enh_translation_and_tag28();
     test_hci_scan_serialization_bug3();
     test_legacy_le_refused_reset();
-    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
+
+    test_host_rand_addr_and_madv_during_conn();
+    test_rlist_translation_and_serialization();
+    test_rlist_multibatch_abort_recovery();
+    test_host_rand_addr_timeout_and_retry_cap();
+    test_host_connect_request_is_not_lost();
+    test_rlist_with_a_real_controller();
+    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D + resolving list) 100%% GREEN!\n");
     return 0;
 }

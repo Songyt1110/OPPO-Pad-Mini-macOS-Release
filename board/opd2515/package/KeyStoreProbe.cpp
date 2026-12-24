@@ -13,6 +13,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
+extern "C" void opd2515_aks_calls_init(void);
 
 extern "C" {
 // Board built-in kernel boot arguments (fallback behind explicit loader CommandLine via
@@ -121,6 +122,7 @@ void native_keystore_probe(void) {
         return;
     }
     native_keyevents_stage = 2;
+    opd2515_aks_calls_init();   // before the first client
     IOService *service = native_keyevents_allocate();
     bool initialized = service && service->init();
     bool attached = initialized && service->attach(provider);

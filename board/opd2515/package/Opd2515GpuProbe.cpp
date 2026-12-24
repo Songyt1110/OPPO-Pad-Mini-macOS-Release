@@ -51,6 +51,7 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" int reboot_kernel(int howto, char *message);   // bsd/kern/kern_shutdown.c: files written, volumes unmounted, then the restart
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
@@ -4085,8 +4086,8 @@ void gpuUnpark() {
     IOLockLock(gSpaceLock);
     __atomic_store_n(&gParkState, 3u, __ATOMIC_SEQ_CST);
     bool ok = false;
-    for (int i = 0; i < 3 && !ok; ++i) {
-        if (i) { gParkFails++; parkDown(); IOSleep(20); }
+    for (uint32_t i = 0; i < 6u && !ok; ++i) {
+        if (i) { gParkFails++; parkDown(); IOSleep(i < 3u ? 20u : 500u); }   // 3 quick tries, then with a pause for the supplies to fall
         if (__atomic_load_n(&gGpuAcdReq, __ATOMIC_ACQUIRE) != 0u)
             __atomic_store_n(&gGpuAcdQmpOk, sendAopAcdQmp(true) ? 1u : 0u, __ATOMIC_RELEASE);
         ok = powerUp() && smmuContextOn() && gmuUp(gFixedGpuOpp) && coreUp(5u, true);
@@ -4104,7 +4105,13 @@ void gpuUnpark() {
     gParkMs[1] = msSince(t0);
     if (!ok) gParkRc = -5;
     sm8845_usbcon_printf("\r\n[gpu] back after a sleep: ok=%u in %u ms (tries again %u)\r\n", ok ? 1u : 0u, gParkMs[1], gParkFails);
-    while (!ok) IOSleep(60000);   // no picture until a restart; tearing the service down under its users would be worse
+    if (ok) return;
+    // No picture until a restart, and tearing the service down under its users would be worse: files are written, then the tablet restarts.
+    IOLog("opd2515 gpu: it did not come back, restarting\n");
+    IOSleep(5000);
+    static char why[] = "GPU lost";
+    (void)reboot_kernel(0, why);
+    for (;;) IOSleep(60000);
 }
 
 // ---- A job that never ends ----

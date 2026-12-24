@@ -386,11 +386,16 @@ static void sampleAudio(void *, Opd2515SubsysEntryV1 *e) {
     const bool stalled = opd2515_rproc::isAudioStalled(
         audRun != 0u, inFlight, 4u, lastDoneMs, hwmonNowMs(),
         opd2515_rproc::kAudioStallThreshMs, &stallMs);
+    uint32_t soundStops = 0;
+    const uint32_t soundState = opd2515_adsp_sound_state(&soundStops);
     e->smmuFsr = opd2515_adsp_get_cb7_fsr();
     if (glinkBroken) {
         e->health = OPD_SUBSYS_HEALTH_FAULT;
         snprintf(e->summary, sizeof(e->summary), "ADSP GLINK 异常 · drop=%u · overrun=%llu",
                  glinkDrop, (unsigned long long)overruns);
+    } else if (soundState == 3u) {
+        e->health = OPD_SUBSYS_HEALTH_FAULT;
+        snprintf(e->summary, sizeof(e->summary), "ADSP 无应答，需重启平板 · 停声 %u 次", soundStops);
     } else if (stalled) {
         e->health = OPD_SUBSYS_HEALTH_WARN;
         snprintf(e->summary, sizeof(e->summary), "ADSP 音频停流 %llus · inflight=%u · overrun=%llu",
@@ -982,7 +987,7 @@ static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 static int sysctlSleepStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    constexpr size_t kCap = 640u;   // too large for this file's stack limit
+    constexpr size_t kCap = 768u;   // too large for this file's stack limit
     char *buf = static_cast<char *>(IOMallocData(kCap));
     if (!buf) return ENOMEM;
     opd2515_sleep_format_status(buf, kCap);

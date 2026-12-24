@@ -472,23 +472,6 @@ void startDataRamDisk(IOService *provider)
     IOLog("OPD2515-Storage: NativeRamBlock Data seed disk started\n");
 }
 
-// A process that asks MobileGestalt for device information waits up to 5 s for Apple's service with the factory data ("SysCfg"), which
-// needs a flash chip this tablet does not have. The service as such, with empty data, answers at once. Only processes that are told
-// that this is no virtual machine ask (vmm-hide: Bluetooth, sharing, account and push daemons).
-void publishFactoryData(IOService *provider)
-{
-    const OSReturn status = OSKextLoadKextWithIdentifier("com.apple.driver.AppleDiagnosticDataAccessReadOnly");
-    IOService *service = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("AppleDiagnosticDataAccessReadOnly"));
-    uint8_t empty[24];
-    memset(empty, 0xff, sizeof(empty));
-    OSData *data = OSData::withBytes(empty, sizeof(empty));
-    const bool ok = service && data && service->init() && service->attach(provider) && service->setProperty("AppleDiagnosticDataSysCfg", data);
-    if (ok) service->registerService();   // never started: its own start() would look for the flash chip
-    IOLog("OPD2515-Storage: factory data service %s (kext 0x%x)\n", ok ? "published" : "not available", status);
-    OSSafeReleaseNULL(data);
-    OSSafeReleaseNULL(service);
-}
-
 void storageBringupWorker(void *, wait_result_t)
 {
     unsigned ufsMedia = 0, sourceStorage = 0;
@@ -538,10 +521,6 @@ void storageBringupWorker(void *, wait_result_t)
         IOLog("OPD2515-Storage: resource provider missing\n");
         thread_terminate(current_thread());
     }
-
-    unsigned factory = 1u;
-    (void)PE_parse_boot_argn("opd-syscfg", &factory, sizeof(factory));
-    if (factory != 0u) publishFactoryData(provider);
 
     // Start the Data RAM disk BEFORE publishing the verified OS root window so Data IOMedia is ready
     // before vfs_mountroot() finishes and load_init_program() mounts /System/Volumes/Data.

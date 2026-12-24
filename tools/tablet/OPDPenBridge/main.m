@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import "PenHUD.h"
 #include "PenPressure.h"
+#include "PenUplink.h"
 #include <sys/sysctl.h>
 
 static NSString *const kLogPath = @"/tmp/opd-pen-bridge.log";
@@ -172,7 +173,8 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
 @property (strong) CBCharacteristic *pressChar;
 @property (assign) uint32_t lastUplinkSeq;
 @property (assign) uint32_t pressLogCnt;
-@property (strong) NSTimer *uplinkTimer;
+@property (strong) NSTimer *uplinkTimer;       // only with a kernel that cannot be waited on
+@property (assign) BOOL uplinkWaits;
 @property (strong) NSTimer *chgTimer;
 @property (assign) NSInteger lastBattery;
 @property (assign) BOOL bleConnected;
@@ -325,6 +327,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
         [[OPDPenHUD shared] showState:OPDPenHUDStateDetached title:@"OPPO Pencil 3"
                              subtitle:(self.bleConnected ? @"已取下 · 已连接" : @"已取下")
                               battery:self.lastBattery duration:2.2];
+        (void)[self pollUplink];
         // Re-enable GT9966 pen mode on detach so stylus frames flow immediately
         (void)setSysctlStr("kern.opd2515_pen_ctrl", "on");
     } else if (self.penAttached && !prevFull && self.penFull) {
@@ -426,11 +429,7 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
             } else {
                 plog(@"pen attached on connect; deferring pen_ctrl=on until detach");
             }
-            if (!self.uplinkTimer) {
-                self.uplinkTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self
-                                                                  selector:@selector(pollUplink)
-                                                                  userInfo:nil repeats:YES];
-            }
+            [self startUplink];
         } else if ([u isEqualToString:@"0783b03e-8535-b5a0-7140-a304d2495cbc"] ||
                    [u hasPrefix:@"1809"]) {
             if (c.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate)) {
@@ -441,22 +440,69 @@ static void handleDownlinkBle(NSData *d, bool isPro, uint32_t *pressLogCnt) {
     }
 }
 
-- (void)pollUplink {
-    if (!self.pen || !self.pressChar || self.penAttached) return;
-    NSString *s = getSysctlStr("kern.opd2515_pen_uplink");
-    if (!s) return;
-    unsigned seq = 0, len = 0;
-    char hexBuf[128] = {};
-    if (sscanf(s.UTF8String, "seq=%u len=%u hex=%127s", &seq, &len, hexBuf) == 3 &&
-        seq != self.lastUplinkSeq && len >= 4) {
-        self.lastUplinkSeq = seq;
-        NSData *raw = parseHex([NSString stringWithUTF8String:hexBuf]);
-        NSData *ble = convertUplinkToBle(raw);
-        plog(@"uplink #%u raw(%u B) -> ble(%lu B)=%@", seq, len, (unsigned long)ble.length, hexStr(ble));
-        if (ble) {
-            [self.pen writeValue:ble forCharacteristic:self.pressChar type:CBCharacteristicWriteWithResponse];
+// The controller tells the pen its timing, a change of the radio frequency and its size. A thread of its own waits in the kernel for the next message,
+// so that each of them reaches the pen, in order and at once. It stays when the pen goes: sendUplink drops what nobody can take.
+- (void)startUplink {
+    const uint32_t newest = [self pollUplink];
+    if (self.uplinkWaits) return;
+    self.uplinkWaits = YES;
+    NSThread *t = [[NSThread alloc] initWithBlock:^{ [self waitForUplinks:newest]; }];
+    t.name = @"pen uplink";
+    t.qualityOfService = NSQualityOfServiceUserInteractive;
+    [t start];
+}
+
+- (void)waitForUplinks:(uint32_t)seen {
+    for (;;) {
+        @autoreleasepool {
+            struct opd_pen_uplink m = {};
+            const int err = opd_pen_uplink_wait(seen, 0, &m);
+            if (err == EPERM || err == ENOENT) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [self pollUplinksByTimer]; });
+                return;
+            }
+            if (err != 0) { usleep(500000); continue; }
+            const uint32_t seq = m.seq, age = m.age_ms;
+            const uint32_t missed = m.len != 0 ? seq - seen - 1 : 0;
+            seen = seq;
+            if (m.len == 0) continue;
+            NSData *raw = [NSData dataWithBytes:m.data length:m.len];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (missed != 0) plog(@"uplink: %u missed before #%u", missed, seq);
+                [self sendUplink:raw number:seq age:age];
+            });
         }
     }
+}
+
+- (void)pollUplinksByTimer {
+    plog(@"uplink: this kernel cannot be waited on, asking every 100 ms");
+    self.uplinkWaits = NO;
+    if (self.uplinkTimer || !self.pressChar) return;
+    self.uplinkTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self
+                                                      selector:@selector(pollUplink)
+                                                      userInfo:nil repeats:YES];
+}
+
+- (void)sendUplink:(NSData *)raw number:(uint32_t)seq age:(uint32_t)ageMs {
+    if (!self.pen || !self.pressChar || self.penAttached || (int32_t)(seq - self.lastUplinkSeq) <= 0) return;
+    self.lastUplinkSeq = seq;
+    NSData *ble = convertUplinkToBle(raw);
+    plog(@"uplink #%u raw(%lu B, %u ms old) -> ble(%lu B)=%@", seq, (unsigned long)raw.length, ageMs, (unsigned long)ble.length, hexStr(ble));
+    if (ble) {
+        [self.pen writeValue:ble forCharacteristic:self.pressChar type:CBCharacteristicWriteWithResponse];
+    }
+}
+
+// The newest message; its number.
+- (uint32_t)pollUplink {
+    NSString *s = getSysctlStr("kern.opd2515_pen_uplink");
+    unsigned seq = 0, len = 0;
+    char hexBuf[128] = {};
+    if (s && sscanf(s.UTF8String, "seq=%u len=%u hex=%127s", &seq, &len, hexBuf) == 3 && len >= 4) {
+        [self sendUplink:parseHex([NSString stringWithUTF8String:hexBuf]) number:seq age:0];
+    }
+    return seq;
 }
 
 - (void)peripheral:(CBPeripheral *)p didUpdateValueForCharacteristic:(CBCharacteristic * )c error:(NSError *)err {

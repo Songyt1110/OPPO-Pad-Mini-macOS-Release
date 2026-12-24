@@ -141,7 +141,8 @@ static volatile uint32_t gTraceMode = 0u;
 static volatile uint32_t gTraceBudget = 0u;
 
 /* Protocol engine + framers + IBS + TX self-heal guard (pump thread owns these once up) */
-static OpdBtEngine      gEngine;
+static OpdBtEngine     *gEngineMem;     /* allocated: the prelinked kernel has no room for it among the drivers' data */
+#define gEngine         (*gEngineMem)
 static OpdBtIbs         gIbs;
 static OpdBtHostFramer  gHostFramer;
 static OpdBtChipFramer  gChipFramer;
@@ -827,6 +828,22 @@ static bool bt_hw_bringup(void) {
         sm8845_usbcon_printf("[bt] local_codecs (st=%d rx=%uB)\r\n", cst, rlen);
     }
 
+    static const uint8_t kReadRlistSz[] = { 0x01, 0x2a, 0x20, 0x00 };
+    int rlst = bt_xchg(kReadRlistSz, sizeof(kReadRlistSz), 0x202au, -1, 300u, gBringupResp, sizeof(gBringupResp), &rlen);
+    if (rlst == 0 && rlen >= 8u) {
+        uint8_t cap = gBringupResp[7];
+        gEngine.hw_rlist_cap = (cap > OPD_BT_RLIST_MAX) ? (uint8_t)OPD_BT_RLIST_MAX : cap;
+        gEngine.rlist_supported = (cap > 0u) ? 1u : 0u;
+        sm8845_usbcon_printf("[bt] le_rlist_size=%u (cap=%u)\r\n", cap, gEngine.hw_rlist_cap);
+    } else if (rlst == 0x01 || rlst == 0x11) {
+        gEngine.hw_rlist_cap = 0u;
+        gEngine.rlist_supported = 0u;
+        sm8845_usbcon_printf("[bt] le_rlist_size unsupported (st=%d)\r\n", rlst);
+    } else {
+        sm8845_usbcon_printf("[bt] le_rlist_size query st=%d rx=%uB (default cap=%u)\r\n",
+                             rlst, rlen, gEngine.hw_rlist_cap);
+    }
+
     sm8845_usbcon_printf("[bt] PATCHED FW='%s' BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x ver=%s(hci=%u lmp=%u mfr=0x%04x) ibs=%u READY!\r\n",
                          gFwLabel,
                          gActiveMac[0], gActiveMac[1], gActiveMac[2],
@@ -1113,11 +1130,23 @@ static void pump_on_host_pkt(void *ctx, uint8_t *p, uint32_t n) {
     uint32_t vscBefore = gEngine.vsc_local;
     bool forward = opd_bt_process_host_pkt(&gEngine, p, n, now, rx_push_cb, NULL);
     if (!forward) {
-        if (gTraceMode && gTraceBudget > 0u && gEngine.vsc_local != vscBefore && p[0] == 0x01u && n >= 4u) {
+        if (gTraceMode && gTraceBudget > 0u && p[0] == 0x01u && n >= 4u) {
             uint16_t vop = opd_bt_rd16(p + 1u);
-            if (!bt_trace_skip_op(vop)) {
+            if (gEngine.vsc_local != vscBefore) {
+                if (!bt_trace_skip_op(vop)) {
+                    gTraceBudget--;
+                    sm8845_usbcon_printf("[bt] local CC 0x%04x (%uB):", vop, n);
+                    if (vop == 0xfce9u && n >= 28u && p[4] == 0x02u) {
+                        /* A device's identity key: logs get posted, and with it anybody can follow the device. */
+                        sm8845_usbcon_printf(" 02 <key>");
+                        bt_trace_print_hex(p + 21u, 7u);
+                    } else {
+                        bt_trace_print_hex(p + 4u, n - 4u);
+                    }
+                }
+            } else if (vop == 0x2005u) {
                 gTraceBudget--;
-                sm8845_usbcon_printf("[bt] local CC 0x%04x\r\n", vop);
+                sm8845_usbcon_printf("[bt %u] H->C defer 0x2005 (%uB)\r\n", now, n);
             }
         }
         return;
@@ -1631,6 +1660,7 @@ static uint32_t gRestPins = 2u;                 /* bt rest <0|1|2>: 1 = lines he
 static uint32_t gWokeAtMs = 0u;
 static bool gWokeWatch = false;
 static uint32_t gWakeRecover = 0u;
+static volatile uint32_t gStartsAgain = 0u;     /* the controller gets its firmware again after a sleep, a second or two */
 
 static void bt_pin_hold(unsigned i, bool hold, uint32_t pull) {
     uint32_t cfg = bt_rd32(gPads[i], 0x00u) & ~0x3ffu;
@@ -1653,8 +1683,10 @@ static void bt_rest_worker(void) {
         bt_hw_shutdown();
         __atomic_store_n(&gRested, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) IOSleep(10);
-        bt_hw_recover("started again after a sleep", true);
+        __atomic_store_n(&gStartsAgain, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gRested, 0u, __ATOMIC_RELEASE);
+        bt_hw_recover("started again after a sleep", true);
+        __atomic_store_n(&gStartsAgain, 0u, __ATOMIC_RELEASE);
         return;
     }
     if (up) {
@@ -1694,7 +1726,8 @@ int opd2515_bt_sleep(int sleeping) {
     if (!sleeping) return 0;
     if (!gBtLock) return -1;
     wakeup(&gWorkerWake);
-    for (unsigned k = 0; k < 150u && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
+    const unsigned tries = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 2000u : 150u;   /* its clock may not go in the middle of a start */
+    for (unsigned k = 0; k < tries && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
     return __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) != 0u ? 0 : -110;
 }
 
@@ -1852,7 +1885,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
 
             /* 2. Serialize internal Multi-Adv/scan-pause transaction against host 0x01 HCI commands
              * without stalling 0x02 ACL / 0x03 SCO or bleeding into a following 0x01 command. */
-            bool deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
+            bool deferHostCmd = opd_bt_host_cmd_deferred(&gEngine);
             bool hostTxPaused = false;
             bool poppedInternal = false;
             if (deferHostCmd && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
@@ -1869,7 +1902,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     busy = true;
                     poppedInternal = true;
                 }
-                deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
+                deferHostCmd = opd_bt_host_cmd_deferred(&gEngine);
             }
 
             /* 2b. Drain /dev/cu.BLTH TX FIFO -> host H4 parser -> UART TX */
@@ -1947,17 +1980,17 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 opd_bt_ibs_tick(&gIbs, &kPumpIbsOps, NULL);
             }
 
-            deferHostCmd = (gEngine.intern_inflight_op != 0u || gEngine.madv_scan_paused != 0u);
+            deferHostCmd = opd_bt_host_cmd_deferred(&gEngine);
             if (!busy) {
                 uint32_t waitMs = 5u;
                 /* Both directions asleep and nothing else going on in the system: nothing can follow the last packet without a wake byte. */
                 const uint32_t quietMs = (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u && !opd_bt_lerdy_waiting(&gEngine) &&
-                                          !opd_bt_lesec_waiting(&gEngine)) ? opd2515_quiet_delay_ms(1u) : 0u;
+                                          !opd_bt_lesec_waiting(&gEngine) && gEngine.rlist_dirty == 0u) ? opd2515_quiet_delay_ms(1u) : 0u;
                 if (hostTxPaused || deferHostCmd) waitMs = 1u;
                 else if (rfrHeld) waitMs = 2u;
                 else if (quietMs != 0u) waitMs = quietMs;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
-                else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
+                else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine) || gEngine.rlist_dirty != 0u) waitMs = 10u;
                 else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) {
                     const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
                     waitMs = darkMs != 0u ? darkMs : 15u;
@@ -2098,6 +2131,19 @@ static int cmd_bt(const char *line) {
                              gEngine.madv_tx_cmds, gEngine.madv_cc_ok, gEngine.madv_cc_err,
                              gEngine.hw_le_scan_on, gEngine.host_le_scan_on,
                              gEngine.madv_scan_paused, gEngine.host_cmd_inflight_cnt);
+        uint32_t rlistUsed = 0u, rlistInHw = 0u, falUsed = 0u, rlistRefused = 0u;
+        for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
+            if (gEngine.rlist[i].used) rlistUsed++;
+            if (gEngine.rlist[i].used && gEngine.rlist[i].refused) rlistRefused++;
+            if (gEngine.hw_rlist[i].used) rlistInHw++;
+        }
+        for (uint32_t i = 0u; i < OPD_BT_FAL_MAX; ++i) {
+            if (gEngine.fal[i].used) falUsed++;
+        }
+        sm8845_usbcon_printf("[bt] ble_rlist: sup=%u priv=%u cap=%u used=%u inHw=%u fal=%u resOn=%u dirty=%u adds=%u rems=%u hwOk=%u hwErr=%u refused=%u retries=%u\r\n",
+                             gEngine.rlist_supported, gEngine.privacy_mode_supported, gEngine.hw_rlist_cap,
+                             rlistUsed, rlistInHw, falUsed, gEngine.hw_res_en, gEngine.rlist_dirty,
+                             gEngine.rlist_adds, gEngine.rlist_rems, gEngine.rlist_hw_ok, gEngine.rlist_hw_err, rlistRefused, gEngine.rlist_retries);
         return 1;
     } else if (strcmp(arg, "trace") == 0) {
         gTraceMode = gTraceMode ? 0u : 1u;
@@ -2232,7 +2278,8 @@ void opd2515_bt_init(void) {
     gTxBuf = (uint8_t *)IOMallocData(OPD_BT_FIFO_SZ);
     gHpBuf = (uint8_t *)IOMallocData(OPD_BT_PKT_MAX + 8u);
     gCpBuf = (uint8_t *)IOMallocData(OPD_BT_PKT_MAX + 8u);
-    if (!gBtLock || !gRxBuf || !gTxBuf || !gHpBuf || !gCpBuf) return;
+    gEngineMem = (OpdBtEngine *)IOMallocData(sizeof(*gEngineMem));
+    if (!gBtLock || !gRxBuf || !gTxBuf || !gHpBuf || !gCpBuf || !gEngineMem) return;
 
     opd_bt_engine_init(&gEngine);
     opd_bt_host_framer_init(&gHostFramer, gHpBuf, OPD_BT_PKT_MAX);
