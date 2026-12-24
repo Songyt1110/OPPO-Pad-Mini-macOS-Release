@@ -2023,12 +2023,14 @@ nld_patches = [
     ),
     (
         '            fenceTarget=submitted;fenceCaptured=true;',
-        '            fenceTarget=opd2515_gpu_frame_fence(submitted,validatedFenceOf(request));fenceCaptured=true;',
+        '            fenceTarget=opd2515_gpu_frame_fence(submitted,validatedFenceOf(request));fenceCaptured=true;\n'
+        '            if(!dpout)opd2515_gpu_frame_taken(fenceTarget,vsyncPllAnchor,measuredPeriod?measuredPeriod:vsyncInterval);',
     ),
     (
         'extern volatile uint32_t opd2515_ui_vrr_en;\n',
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         'extern uint32_t opd2515_gpu_frame_fence(uint32_t now,uint32_t seen);\n'
+        'extern void opd2515_gpu_frame_taken(uint32_t fence,uint64_t refresh,uint64_t period);\n'
         'extern void opd2515_gpu_note_frame(uint64_t at);\n',
     ),
     # retireSwap() failure recovery above also covers a frame whose request the family has already dropped (WindowServer restart, power
