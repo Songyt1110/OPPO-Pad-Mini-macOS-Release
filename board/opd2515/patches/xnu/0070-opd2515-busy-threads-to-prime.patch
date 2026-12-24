@@ -1,0 +1,96 @@
+sched: a default-class thread group that keeps a core busy runs on the prime cores, back on the middle ones once it waits half the time (kern.opd2515_amp_busy=0 turns it off).
+
+diff -urN a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c	2026-12-24 10:42:14.798336252 +0100
++++ b/bsd/kern/kern_sysctl.c	2026-12-24 10:42:33.318335926 +0100
+@@ -2821,6 +2821,11 @@
+ 
+ #endif /* (DEVELOPMENT || DEBUG) */
+ 
++/* default-class threads that keep a core busy may use the prime cores: 1 = yes; how often a thread group has changed sides */
++extern unsigned int opd2515_amp_busy, opd2515_amp_busy_moves;
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_amp_busy, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_amp_busy, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_amp_busy_moves, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_amp_busy_moves, 0, "");
++
+ extern uint64_t sysctl_sched_recommended_cores;
+ SYSCTL_QUAD(_kern, OID_AUTO, sched_recommended_cores,
+     CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
+diff -urN a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c	2026-12-24 10:42:14.798336252 +0100
++++ b/osfmk/kern/sched_clutch.c	2026-12-24 10:42:33.318335926 +0100
+@@ -1474,6 +1474,14 @@
+ static uint32_t opd2515_amp_mode = 1;
+ static pset_id_t opd2515_p_pset_id = PSET_ID_INVALID;
+ static _Atomic bool opd2515_amp_ready = false;
++/*
++ * Threads of the default class run on the middle cores. A thread group that keeps a core busy there moves to the prime
++ * cores, as Android's scheduler does with a task that has outgrown its core, and moves back once it rests half the time.
++ */
++unsigned int opd2515_amp_busy = 1;
++unsigned int opd2515_amp_busy_moves = 0;
++#define OPD2515_AMP_BUSY_ENTER 2   /* interactivity score, 0..16: runs more than 2.7 times as long as it waits */
++#define OPD2515_AMP_BUSY_LEAVE 8   /* waits as long as it runs */
+ 
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+@@ -1489,6 +1497,11 @@
+ 		 * Metal DF frames, and BG tasks do not wake Prime cores. Route FG (UI),
+ 		 * IN (User-Initiated), and user FIXPRI to Prime (3.80 GHz).
+ 		 */
++		if (bucket == TH_BUCKET_SHARE_DF && tg_id > 1 && opd2515_amp_busy != 0 &&
++		    opd2515_p_pset_id != PSET_ID_INVALID &&
++		    os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed) == opd2515_p_pset_id) {
++			return opd2515_p_pset_id;
++		}
+ 		if (bucket >= TH_BUCKET_SHARE_DF || tg_id == 1 ||
+ 		    (bucket == TH_BUCKET_FIXPRI && tg_id == 0)) {
+ 			return sched_boot_pset->pset_id;
+@@ -5597,6 +5610,32 @@
+ }
+ 
+ /*
++ * opd2515_amp_note_busy()
++ *
++ * Called when a thread has used up its quantum (used_up) and when it wakes up. Only writes the group's preference: queued
++ * clutch buckets remember the one they were filed under, the running thread moves at this quantum's preemption check.
++ */
++static void
++opd2515_amp_note_busy(thread_t thread, bool used_up)
++{
++	if (thread->th_sched_bucket != TH_BUCKET_SHARE_DF || opd2515_amp_busy == 0 ||
++	    !os_atomic_load(&opd2515_amp_ready, acquire) || get_threadtask(thread) == kernel_task) {
++		return;
++	}
++	sched_clutch_bucket_group_t group = &sched_clutch_for_thread(thread)->sc_clutch_groups[TH_BUCKET_SHARE_DF];
++	const bool moved = os_atomic_load(&group->scbg_preferred_pset, relaxed) == opd2515_p_pset_id;
++	if (moved == used_up) {
++		return;
++	}
++	const uint8_t score = sched_clutch_interactivity_from_cpu_data(group);
++	if (used_up ? score > OPD2515_AMP_BUSY_ENTER : score < OPD2515_AMP_BUSY_LEAVE) {
++		return;
++	}
++	os_atomic_store(&group->scbg_preferred_pset, used_up ? opd2515_p_pset_id : sched_boot_pset->pset_id, relaxed);
++	os_atomic_inc(&opd2515_amp_busy_moves, relaxed);
++}
++
++/*
+  * sched_edge_quantum_expire()
+  *
+  * Update stir-the-pot eligibility and drive stir-the-pot swaps.
+@@ -5605,6 +5644,7 @@
+ static void
+ sched_edge_quantum_expire(thread_t thread)
+ {
++	opd2515_amp_note_busy(thread, true);
+ 	if (sched_edge_stir_the_pot_core_type_is_desired(current_processor()->processor_set)) {
+ 		thread->th_expired_quantum_on_higher_core = true;
+ 	} else {
+@@ -5627,6 +5667,7 @@
+ sched_edge_run_count_incr(thread_t thread)
+ {
+ 	uint32_t new_count = sched_clutch_run_incr(thread);
++	opd2515_amp_note_busy(thread, false);
+ 	/* Thread is unblocking and so resets its quantum tracking */
+ 	thread->th_expired_quantum_on_lower_core = false;
+ 	thread->th_expired_quantum_on_higher_core = false;
