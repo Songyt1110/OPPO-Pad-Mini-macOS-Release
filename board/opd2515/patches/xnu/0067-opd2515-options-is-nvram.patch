@@ -1,0 +1,21 @@
+/options stays the live NVRAM object: no platform nub is made over it (Apple's platforms exclude the node by name), so NVRAM writes work and the login progress bar lasts until the desktop is ready.
+
+diff -urN a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp	2026-12-24 06:40:06.305511672 +0100
++++ b/iokit/Kernel/IOPlatformExpert.cpp	2026-12-24 06:40:06.329511672 +0100
+@@ -1665,6 +1665,15 @@
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+ 
++			/*
++			 * /options is the live IODTNVRAM already (createNVRAM). A nub made from it takes its place in the
++			 * device tree and refuses every write: nvram(8) failed, and Installer Progress could not store the
++			 * boot phases, so it ended the login progress bar long before the desktop was ready.
++			 */
++			if (OSDynamicCast(IODTNVRAM, next) != NULL) {
++				continue;
++			}
++
+ 			if (NULL == (nub = createNub( next ))) {
+ 				continue;
+ 			}

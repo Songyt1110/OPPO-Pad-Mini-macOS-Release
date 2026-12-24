@@ -61,3 +61,4 @@
 0064-opd2515-usbcon-frames-stopped.patch
 0065-opd2515-macos-vm-options.patch
 0066-opd2515-ufs-host-reset.patch
+0067-opd2515-options-is-nvram.patch
