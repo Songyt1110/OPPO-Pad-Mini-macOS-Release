@@ -17,6 +17,7 @@
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515WifiWake.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -546,6 +547,8 @@ struct WifiCtrlState {
     uint32_t          awdlScanSkipped = 0u;
     uint64_t          awdlLastDataMs = 0u;
     uint64_t          en0LastDataMs  = 0u;
+    uint64_t          wakes = 0u, wakesSeen = 0u, wakesSeenMs = 0u;   // the worker's; the last two: at the last look (status command)
+    uint32_t          stepMs = 0u;
     uint32_t          dpRxReoDupDrop = 0u;
     uint32_t          awdlActionRxWhileOff = 0u;
     uint32_t          awdlRxLogged = 0u;
@@ -5794,6 +5797,28 @@ bool wifiSocTick() {
     return false;
 }
 
+uint32_t wifiStepMs(uint64_t nowMs) {
+    const auto idle = [nowMs](uint64_t last) { return last != 0u && nowMs >= last ? nowMs - last : ~0ULL; };
+    opd2515_wifi_wake::Load l{};
+    l.scan = gWifi.scanActive;
+    l.joining = gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP;
+    l.up = gWifi.staState == OPD_STA_UP;
+    l.awdl = gWifi.awdlEnabled;
+    if (l.awdl && gWifi.awdlVdevUp) {   // without its running vdev nothing empties the queues
+        l.awdlPeers = gWifi.awdl.activePeerCount();
+        l.awdlQueued = gWifi.awdlDeferCount + gWifi.awdlOffTxCount;
+        for (uint32_t i = 0; i < 4u; ++i) l.awdlQueued += (gWifi.pendAwdlActTx[i].used ? 1u : 0u) + (gWifi.pendAwdlPeerReq[i].used ? 1u : 0u);
+    }
+    l.en0IdleMs = idle(gWifi.en0LastDataMs);
+    l.awdlIdleMs = idle(gWifi.awdlLastDataMs);
+    const uint32_t step = opd2515_wifi_wake::stepMs(l);
+    if (step == opd2515_wifi_wake::kIdleMs) {
+        const uint32_t darkMs = opd2515_quiet_delay_ms(1u);
+        if (darkMs != 0u) return darkMs;
+    }
+    return step;
+}
+
 // ---- Main Wi-Fi background worker thread ----
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
@@ -5956,25 +5981,27 @@ void wifiWorkerLoop(void *, wait_result_t) {
 
         if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;
         busyBatches = 0u;
-        uint32_t sleepMs = 8u;
-        if (gWifi.scanActive || gWifi.awdlEnabled ||
-            (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) {
-            sleepMs = 1u;
-        } else if (gWifi.staState == OPD_STA_UP) {
-            uint64_t idleMs = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs)
-                            ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
-            sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
-        }
-        if (sleepMs == 8u) {
-            const uint32_t darkMs = opd2515_quiet_delay_ms(1u);
-            if (darkMs != 0u) sleepMs = darkMs;
-        }
+        const uint32_t sleepMs = wifiStepMs(wifiNowMs());
+        gWifi.stepMs = sleepMs;
         IOSleep(sleepMs);
+        gWifi.wakes = gWifi.wakes + 1u;
     }
 }
 
 __attribute__((noinline))
+void wifiDumpWakes() {
+    const uint64_t now = wifiNowMs(), wakes = gWifi.wakes, ms = now - gWifi.wakesSeenMs;
+    const uint64_t rate = gWifi.wakesSeenMs != 0u && ms != 0u ? (wakes - gWifi.wakesSeen) * 1000u / ms : 0u;
+    sm8845_usbcon_printf("[wifi] worker: step=%u ms, %llu wakes, %llu a second over the last %llu ms (awdl=%u peers=%u)\r\n",
+                         gWifi.stepMs, wakes, rate, gWifi.wakesSeenMs != 0u ? ms : 0ULL,
+                         gWifi.awdlEnabled ? 1u : 0u, gWifi.awdl.activePeerCount());
+    gWifi.wakesSeen = wakes;
+    gWifi.wakesSeenMs = now;
+}
+
+__attribute__((noinline))
 void wifiDumpEventStats() {
+    wifiDumpWakes();
     sm8845_usbcon_printf("[wifi] RX stats: ce2=%u ep0=%u otherEp=%u short=%u bundle=%u scan=%u mgmt=%u unkWmi=%u\r\n",
                          gWifi.ce2.rxCount, gWifi.htcEp0RxCount, gWifi.htcOtherEpRxCount,
                          gWifi.htcShortRxCount, gWifi.htcBundleRxCount,
