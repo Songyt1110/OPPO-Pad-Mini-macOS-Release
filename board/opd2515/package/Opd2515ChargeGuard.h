@@ -105,6 +105,7 @@ struct Guard {
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
     bool     noTemp;       // charging stopped because nobody knows the temperature
+    bool     fresh;        // the channel has just come up: what the firmware was told before, perhaps by a kernel that has died, is not known
     uint64_t lostAt, backAt;
     uint64_t hotAt;
     uint8_t  hot, odd[kSettings];
@@ -141,7 +142,7 @@ static inline void guardLimits(Guard &g, const Look &l, bool known) {
     const bool volt = lim.fvLow != g.fvLow;
     g.capped = lim.capped;
     g.fvLow = lim.fvLow;
-    if (lim.apply || (l.wall && !lim.capped)) {
+    if (lim.apply || ((l.wall || g.fresh) && !lim.capped)) {
         keepWant(g.k[kVolt], lim.fvMv);
         keepWant(g.k[kCurr], lim.fccUa);
     } else if (volt && !lim.capped) {
@@ -209,7 +210,8 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
     const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
     const int32_t icl = l.plug ? l.iclUa : -1;
-    if (inputOff || icl >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : icl);
+    if (inputOff || icl >= 0 || g.k[kInput].used || (l.plug && g.fresh)) keepWant(g.k[kInput], inputOff ? 0 : icl);
+    if (l.plug && known) g.fresh = false;  // everything has been said once
     return ev;
 }
 

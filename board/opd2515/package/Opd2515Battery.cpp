@@ -871,6 +871,7 @@ public:
         processPollRequests();
         if (wasUp != was) {   // a firmware that has started again knows nothing of what was confirmed
             for (unsigned i = 0u; i < opd2515_guard::kSettings; ++i) opd2515_guard::keepAgain(guard.k[i]);
+            guard.fresh = true;
         }
         if (__atomic_exchange_n(&guardReq, 0u, __ATOMIC_ACQ_REL)) guardCharger();   // the input goes off before the pumps are told of
         pumpFastChgReqs();

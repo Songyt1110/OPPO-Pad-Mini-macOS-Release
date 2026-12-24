@@ -197,6 +197,45 @@ void testInputDuringSession() {
     assert(s.fw.v[kInput] == 2000000);
 }
 
+// A kernel that died in the middle of a session leaves the charger's input off, or the battery's current at zero. The next one knows nothing
+// of it; the battery may be nearly empty.
+void testAfterACrash() {
+    const bool kWall[] = { false, true };
+    for (const bool wall : kWall) {
+        Sim s;
+        s.fw.v[kInput] = 0;                    // under the pumps
+        s.fw.v[kCurr] = 0;                     // no temperature, or 53 C
+        s.fw.v[kVolt] = 4130;
+        s.fw.v[kOutput] = 0;                   // at the charge limit
+        s.g.fresh = true;                      // the channel has come up
+        s.l.s.socPct = 2u;
+        s.steps(5u);
+        assert(s.fw.got == 0u);                // nothing is plugged in
+        s.l.plug = true;
+        s.l.wall = wall;
+        s.l.s.ageMs[opd2515_watch::kTemp] = kNever;   // the first round of reading is still under way
+        s.step(500u);
+        assert(s.fw.v[kInput] == -1);          // the input waits for nothing
+        s.l.s.ageMs[opd2515_watch::kTemp] = 100u;
+        s.step(500u);
+        assert(s.fw.v[kCurr] == 3300000 && s.fw.v[kVolt] == 4490 && s.fw.v[kOutput] == 1);
+        const unsigned got = s.fw.got;
+        s.steps(50u);
+        assert(s.fw.got == got && !s.g.fresh);   // once
+    }
+    // What has to be off now stays off.
+    Sim h;
+    h.g.fresh = h.l.plug = h.l.plugOff = true;
+    h.fw.v[kInput] = 0;
+    h.steps(5u);
+    assert(h.fw.v[kInput] == 0);
+    Sim w;
+    w.g.fresh = w.l.plug = true;
+    w.l.s.centiC = 5400;
+    w.steps(5u);
+    assert(w.fw.v[kCurr] == 0 && w.fw.v[kInput] == -1);
+}
+
 // What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
 void testPlugChange() {
     // The thread looks every 500 ms, after a session after 3 s, at a hot battery after 15 s; asleep on, asleep off, in all phases.
@@ -342,6 +381,7 @@ int main() {
     testChargeLimitHolds();
     testInputDuringSession();
     testPlugChange();
+    testAfterACrash();
     testNoTemperature();
     testPowerOff();
     testSleep();
