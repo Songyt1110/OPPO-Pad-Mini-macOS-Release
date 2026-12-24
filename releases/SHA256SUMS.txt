@@ -2,7 +2,7 @@
 # Prebuilt kernel / boot.img / trustcache / Data seed binaries are NOT distributed here.
 # Build your own local boot.img from source via docs/BUILD_FROM_SOURCE.md.
 f3833b61abbea16198e30dba3cb4fb495e2e701f75e31672a50335c336d84e07  LICENSE
-bb0b109883863e6e1e753e542e5ddc8c6c61f79c1d1698bb314c58d5c2fb119e  THIRD_PARTY_NOTICES.md
+70acb8c9cfd06b5013bbac851b943c4953f3734422d6b65c4dbbae04ac67cf96  THIRD_PARTY_NOTICES.md
 fe1739d766c8f3245249f6aeefb8dc3081e371451df83b746a69e962a02dfb00  efi/LICENSE
 45c277c7aaefe253273a6cb5253708f0c23d339f5904f0482bed9e177afeec8e  efi/UniXNU.efi
 5f0c2ef968cb5da36d1df37b2b3af312f4a5ff843f5b640d9d94029354a56d61  efi/DarwinBoot.efi
