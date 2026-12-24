@@ -18,6 +18,7 @@
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiWake.h"
+#include "Opd2515WifiIrq.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -37,6 +38,11 @@ extern "C" int  opd2515_wpss_power_off(void);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
+extern "C" int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+extern "C" int armcpu_spi_mask(uint32_t intid, bool masked);
+extern "C" uint64_t armcpu_spi_count(uint32_t intid);
+extern "C" volatile uint64_t armcpu_spi_unhandled;
+extern "C" volatile uint32_t armcpu_spi_unhandled_id;
 
 namespace {
 
@@ -165,6 +171,16 @@ enum DoorbellMode : uint32_t {
     kDbShadow = 1,
     kDbBoth   = 2,
 };
+
+// The interrupts' switch (`s6 wifi irq 0..3`): what is wanted from the next start of the Wi-Fi processor on, and what is in use.
+volatile uint32_t gIrqWant = opd2515_wifi_irq::kOff;
+struct {
+    volatile uint32_t mode;
+    uint32_t attached, masked, kick;   // bits: lines of Opd2515WifiIrq.h
+    uint64_t taken;
+    int rc;
+    opd2515_wifi_irq::Watch watch;
+} gIrq;
 
 struct SrngRing {
     uint32_t pipe;
@@ -898,10 +914,12 @@ void srngProgramDst(SrngRing &r) {
     barWr32(gWifi.barVa, r.r0 + 0x08u, ((r.ringId & 0xffu) << 8) | (r.esz & 0xffu));
     barWr32(gWifi.barVa, r.r0 + 0x14u, static_cast<uint32_t>(r.hwPtrIova));
     barWr32(gWifi.barVa, r.r0 + 0x18u, static_cast<uint32_t>(r.hwPtrIova >> 32));
-    barWr32(gWifi.barVa, r.r0 + 0x24u, 0u);
+    const int irq = gIrq.mode != opd2515_wifi_irq::kOff ? opd2515_wifi_irq::lineOfRing(r.ringId) : -1;
+    const opd2515_wifi_irq::Line &l = opd2515_wifi_irq::line(irq >= 0 ? static_cast<uint32_t>(irq) : 0u);
+    barWr32(gWifi.barVa, r.r0 + 0x24u, irq >= 0 ? opd2515_wifi_irq::threshold(l.entries, r.esz, l.timerUs) : 0u);
     barWr32(gWifi.barVa, r.r0 + 0x48u, kMsiIovaAddr);
-    barWr32(gWifi.barVa, r.r0 + 0x4cu, 0u);
-    barWr32(gWifi.barVa, r.r0 + 0x50u, 0u);
+    barWr32(gWifi.barVa, r.r0 + 0x4cu, irq >= 0 ? opd2515_wifi_irq::kAddrHiEnable : 0u);
+    barWr32(gWifi.barVa, r.r0 + 0x50u, irq >= 0 ? l.intid : 0u);
     *r.hwPtrVa = 0u;
     wifiCleanInvDcache(r.hwPtrVa, 64u);
     barWr32(gWifi.barVa, r.r2 + 0x00u, 0u);
@@ -909,6 +927,131 @@ void srngProgramDst(SrngRing &r) {
     r.hp = 0u;
     r.tp = 0u;
     barWr32(gWifi.barVa, r.r0 + 0x10u, 0x40u);
+}
+
+// ---- Interrupts (Opd2515WifiIrq.h) ----
+void onWifiIrq(void *arg) {
+    const uint32_t i = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    (void)armcpu_spi_mask(opd2515_wifi_irq::line(i).intid, true);   // once per turn of the worker, however many entries there are
+    __atomic_fetch_or(&gIrq.masked, 1u << i, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&gIrq.taken, 1u, __ATOMIC_ACQ_REL);
+    if (gIrq.mode != opd2515_wifi_irq::kUse) return;
+    __atomic_store_n(&gIrq.kick, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gIrq.kick));
+}
+
+// Another thread left the worker something to do.
+void wifiKick() {
+    if (gIrq.mode != opd2515_wifi_irq::kUse) return;
+    __atomic_store_n(&gIrq.kick, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gIrq.kick));
+}
+
+void wifiIrqHold() {   // nothing may fire while the processor is off or being restarted; the next arm() ends it
+    for (uint32_t i = 0; i < opd2515_wifi_irq::kLines; ++i) {
+        if ((gIrq.attached & (1u << i)) != 0u) (void)armcpu_spi_mask(opd2515_wifi_irq::line(i).intid, true);
+    }
+    __atomic_fetch_or(&gIrq.masked, gIrq.attached, __ATOMIC_ACQ_REL);
+}
+void wifiIrqArm() {
+    if (gIrq.mode < opd2515_wifi_irq::kCount || __atomic_load_n(&gIrq.masked, __ATOMIC_ACQUIRE) == 0u) return;
+    uint32_t todo = __atomic_exchange_n(&gIrq.masked, 0u, __ATOMIC_ACQ_REL);
+    for (; todo != 0u; todo &= todo - 1u) (void)armcpu_spi_mask(opd2515_wifi_irq::line(static_cast<uint32_t>(__builtin_ctz(todo))).intid, false);
+}
+
+// Before the rings are set up: the switch counts from here on, so that no ring is changed while it runs.
+__attribute__((noinline))
+void wifiIrqBegin() {
+    uint32_t mode = gIrqWant;
+    wifiIrqHold();
+    if (mode >= opd2515_wifi_irq::kCount) {
+        for (uint32_t i = 0; i < opd2515_wifi_irq::kLines; ++i) {
+            const uint32_t intid = opd2515_wifi_irq::line(i).intid;
+            if ((gIrq.attached & (1u << i)) != 0u) continue;
+            gIrq.rc = armcpu_spi_attach(intid, true, onWifiIrq, reinterpret_cast<void *>(static_cast<uintptr_t>(i)), nullptr, nullptr);
+            if (gIrq.rc != 0) {
+                sm8845_usbcon_printf("[wifi] interrupt %u: no line (rc=0x%x), the worker goes on looking\r\n", intid, static_cast<uint32_t>(gIrq.rc));
+                mode = opd2515_wifi_irq::kMark;
+                break;
+            }
+            gIrq.attached |= 1u << i;
+        }
+    }
+    if (mode < opd2515_wifi_irq::kCount) wifiIrqHold();
+    gIrq.watch = {};
+    gIrq.watch.taken = __atomic_load_n(&gIrq.taken, __ATOMIC_ACQUIRE);
+    gIrq.mode = mode;
+}
+
+bool dstPending(const SrngRing &r) {
+    if (!r.hwPtrVa || r.esz == 0u) return false;
+    wifiCleanInvDcache(r.hwPtrVa, 64u);
+    return *static_cast<volatile uint32_t *>(r.hwPtrVa) != r.tp;
+}
+bool wifiRingsPending() {
+    if (dstPending(gWifi.ce1.status) || dstPending(gWifi.ce2.status) || dstPending(gWifi.ce7.status)) return true;
+    return gWifi.dpReady && (dstPending(gWifi.dpReo2Sw1) || dstPending(gWifi.dpReoExc) || dstPending(gWifi.dpWbm2Sw3) || dstPending(gWifi.dpWbm2Sw0));
+}
+
+struct IrqPort {
+    bool kicked() const { return __atomic_load_n(&gIrq.kick, __ATOMIC_ACQUIRE) != 0u; }
+    bool entries() const { return wifiRingsPending(); }
+    void arm() const { wifiIrqArm(); }
+    void pause() const { IOSleep(1); }
+    uint64_t interrupts() const { return __atomic_load_n(&gIrq.taken, __ATOMIC_ACQUIRE); }
+    bool wait(uint32_t ms) const {
+        assert_wait_timeout(reinterpret_cast<event_t>(&gIrq.kick), THREAD_UNINT, ms, NSEC_PER_MSEC);
+        if (kicked()) (void)clear_wait(current_thread(), THREAD_AWAKENED);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+        return kicked();
+    }
+};
+
+volatile uint8_t *wifiGicd() {
+    static volatile uint8_t *va = nullptr;
+    if (!va) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(0x17000000ULL, 0x10000u);
+        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (mem) mem->release();
+        if (map) va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    }
+    return va;
+}
+uint32_t gicRd(uint32_t off) {
+    uint32_t v = 0u;
+    __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(reinterpret_cast<uintptr_t>(wifiGicd()) + off) : "memory");
+    return v;
+}
+
+// `s6 wifi irq` only reads. "clear" forgets what is pending on the chip's own lines, so that the next look shows what is new.
+__attribute__((noinline))
+void wifiIrqShow(bool clear) {
+    namespace irq = opd2515_wifi_irq;
+    if (!wifiGicd()) { sm8845_usbcon_printf("[wifi] irq: no view of the interrupt controller\r\n"); return; }
+    const uint32_t w = 4u * irq::kGicWord, pend0 = gicRd(0x200u + w), pend1 = gicRd(0x204u + w);
+    sm8845_usbcon_printf("[wifi] irq: mode=%u wanted=%u (0 off, 1 mark, 2 count, 3 use) taken=%llu lost=%u in a row=%u rc=0x%x; unclaimed=%llu last=%u\r\n",
+                         gIrq.mode, gIrqWant, gIrq.taken, gIrq.watch.lost, gIrq.watch.inARow, static_cast<uint32_t>(gIrq.rc),
+                         armcpu_spi_unhandled, armcpu_spi_unhandled_id);
+    sm8845_usbcon_printf("[wifi] irq: GICD type=0x%08x (bit 16: lines by message) pending %u..: %08x %u: %u; not ours: %08x\r\n",
+                         gicRd(0x4u), irq::kFirst, pend0, irq::kFirst + 32u, pend1 & 1u, pend0 & ~irq::kDtWord0);
+    for (uint32_t i = 0; i < irq::kLines; ++i) {
+        const irq::Line &l = irq::line(i);
+        const uint32_t bit = l.intid % 32u, word = 4u * (l.intid / 32u);
+        const SrngRing *r = l.ringId == 101u ? &gWifi.ce1.status : l.ringId == 102u ? &gWifi.ce2.status : l.ringId == 107u ? &gWifi.ce7.status :
+                            l.ringId == 1u ? &gWifi.dpReo2Sw1 : l.ringId == 0u ? &gWifi.dpReoExc : l.ringId == 131u ? &gWifi.dpWbm2Sw3 : &gWifi.dpWbm2Sw0;
+        const bool ring = r->r0 != 0u && gWifi.barVa && !socAsleep();
+        sm8845_usbcon_printf("[wifi]  %u (SPI 0x%x) %-11s pending=%u on=%u edge=%u count=%llu | ring to 0x%x%s number %u threshold 0x%08x\r\n",
+                             l.intid, l.intid - irq::kSpiBase, l.name, (gicRd(0x200u + word) >> bit) & 1u, (gicRd(0x100u + word) >> bit) & 1u,
+                             (gicRd(0xc00u + 4u * (l.intid / 16u)) >> (2u * (l.intid % 16u) + 1u)) & 1u, armcpu_spi_count(l.intid),
+                             ring ? barRd32(gWifi.barVa, r->r0 + irq::kRegAddrLo) : 0u,
+                             ring && (barRd32(gWifi.barVa, r->r0 + irq::kRegAddrHi) & irq::kAddrHiEnable) ? " on," : " off,",
+                             ring ? barRd32(gWifi.barVa, r->r0 + irq::kRegData) : 0u, ring ? barRd32(gWifi.barVa, r->r0 + irq::kRegThreshold) : 0u);
+    }
+    if (clear && gIrq.mode <= irq::kMark) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(wifiGicd()) + 0x280u + w;
+        __asm__ volatile("str %w0, [%1]\n\tstr %w2, [%3]\n\tdsb sy" :: "r"(irq::kDtWord0), "r"(at), "r"(irq::kDtWord1), "r"(at + 4u) : "memory");
+        sm8845_usbcon_printf("[wifi] irq: forgotten, pending now %08x %u\r\n", gicRd(0x200u + w), gicRd(0x204u + w) & 1u);
+    }
 }
 
 // ---- CE Pipe setup & I/O ----
@@ -1077,6 +1220,7 @@ void wifiDumpDpRegs(const char *tag) {
 
 bool wifiInitCe() {
     if (!wifiEnsureBar()) return false;
+    wifiIrqBegin();
     ceSetupTxPipe(gWifi.ce3, 3u, 32u, 0u, 32u, kOffCe3TxBufs, 4096u, 3520u);
     ceSetupTxPipe(gWifi.ce4, 4u, 64u, 1u, 33u, kOffCe4TxBufs,  512u,  256u);
     ceSetupRxPipe(gWifi.ce1, 1u, 32u, 2u, 3u, 28u, 29u, kOffCe1RxBufs, 2048u, 2048u);
@@ -5636,6 +5780,7 @@ fail_join:
 // or the firmware boot sequence, which can sleep for several seconds.
 __attribute__((noinline))
 void recoverWifi() {
+    wifiIrqHold();
     const uint32_t epoch = opd2515_wifi_net_begin_recovery();
     const int isFatal = opd2515_wpss_is_fatal();
     opd_wifi_fault_note(WF_RESET, ringFaulted(), opd2515_wifi_teardown_pending());
@@ -5854,6 +5999,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
     unsigned busyBatches = 0;
     uint64_t nextRecovery = 0;
     for (;;) {
+        __atomic_store_n(&gIrq.kick, 0u, __ATOMIC_RELEASE);   // what comes from here on belongs to the next turn
         // Failed SSR clears ceReady. Explicit retries must still reach the worker.
         const bool retry = opd2515_wifi_net_retry_pending();
         if (!retry && !__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE)) {
@@ -5877,6 +6023,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
             wifiDoDisconnect();
         }
         if (wifiSocTick()) {
+            wifiIrqHold();
             IOSleep(50);
             continue;
         }
@@ -5983,7 +6130,21 @@ void wifiWorkerLoop(void *, wait_result_t) {
         busyBatches = 0u;
         const uint32_t sleepMs = wifiStepMs(wifiNowMs());
         gWifi.stepMs = sleepMs;
-        IOSleep(sleepMs);
+        if (gIrq.mode == opd2515_wifi_irq::kUse) {
+            // AirDrop, a scan and a join go by their own small steps; otherwise the rings announce what there is to do.
+            const bool steps = gWifi.awdlEnabled || gWifi.scanActive || (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP);
+            const uint32_t before = gIrq.watch.inARow;
+            IrqPort port;
+            const opd2515_wifi_irq::Slept slept = opd2515_wifi_irq::sleepForWork(gIrq.watch, port, steps ? sleepMs : 0u);
+            if (slept == opd2515_wifi_irq::Slept::no) continue;
+            if (slept == opd2515_wifi_irq::Slept::lost && before == 0u) {
+                sm8845_usbcon_printf("[wifi] an interrupt was lost (%u so far): looking every %u ms until one comes again\r\n",
+                                     gIrq.watch.lost, opd2515_wifi_irq::kSleepLostMs);
+            }
+        } else {
+            wifiIrqArm();
+            IOSleep(sleepMs);
+        }
         gWifi.wakes = gWifi.wakes + 1u;
     }
 }
@@ -6165,6 +6326,7 @@ extern "C" int opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uin
     gWifi.pendScan.requestSeq = requestSeq;
     gWifi.pendScan.pending = true;
     IOLockUnlock(gWifi.lock);
+    wifiKick();
     return 0;
 }
 
@@ -6204,6 +6366,7 @@ extern "C" void opd2515_wifi_forget_scan_coverage(void) {
 extern "C" void opd2515_wifi_req_abort_scan(void) {
     opd2515_wifi_forget_scan_coverage();
     __atomic_store_n(&gWifi.pendAbortScan, true, __ATOMIC_RELEASE);
+    wifiKick();
 }
 
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
@@ -6234,6 +6397,7 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
     gWifi.pendConn.pending = true;
     __atomic_store_n(&gWifi.queuedConnGen, gen, __ATOMIC_RELEASE);
     IOLockUnlock(gWifi.lock);
+    wifiKick();
     return 0;
 }
 
@@ -6260,6 +6424,7 @@ extern "C" int opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, co
 
 extern "C" void opd2515_wifi_req_disconnect(void) {
     __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+    wifiKick();
 }
 
 extern "C" bool opd2515_wifi_teardown_pending(void) {
@@ -6271,6 +6436,7 @@ extern "C" int opd2515_wifi_soc_sleep(int asleep) {
     const uint32_t done = __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE);
     if (socAsleep() == (asleep != 0)) { __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE); return 0; }
     __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+    wifiKick();
     if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE) || !gWifi.autoInitDone || recovering()) return -19;
     for (uint32_t ms = 0; ms < 3000u; ms += 10u) {
         if (socAsleep() == (asleep != 0) && __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE) != done) return 0;
@@ -6797,6 +6963,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         }
         opd_wifi_fault_note(WF_FAULT, WF_NONE); // manual injection, no ring sample
         __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);
+        wifiKick();
         sm8845_usbcon_printf("[wifi] fault injected; WPSS recovery queued on worker thread\r\n");
         return true;
     }
@@ -6804,6 +6971,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         if (strcmp(subcmd, "ps on") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 2u, __ATOMIC_RELEASE);
+            wifiKick();
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6812,6 +6980,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         } else if (strcmp(subcmd, "ps off") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 1u, __ATOMIC_RELEASE);
+            wifiKick();
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6879,6 +7048,12 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
         opd2515_wifi_net_sleep(subcmd[0] == 's' ? 1 : 0);
         sm8845_usbcon_printf("[wifi] processor: want=%s now=%s sleeps=%u wakeFails=%u blocked=%u\r\n", gSocWantAsleep ? "asleep" : "awake",
                              socAsleep() ? "asleep" : "awake", gSocSleeps, gSocWakeFails, gSocBlocked);
+        return;
+    }
+    if (strcmp(subcmd, "irq") == 0 || strcmp(subcmd, "irq clear") == 0) { wifiIrqShow(subcmd[3] == ' '); return; }
+    if (strncmp(subcmd, "irq ", 4) == 0 && subcmd[4] >= '0' && subcmd[4] <= '3' && subcmd[5] == '\0') {
+        gIrqWant = static_cast<uint32_t>(subcmd[4] - '0');
+        sm8845_usbcon_printf("[wifi] irq: %u from the next start of the Wi-Fi processor on (`s6 wifi recover`); in use: %u\r\n", gIrqWant, gIrq.mode);
         return;
     }
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
@@ -7032,6 +7207,7 @@ extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const
     }
     gWifi.pendAwdlCfg = true;
     IOLockUnlock(gWifi.lock);
+    wifiKick();
     return 0;
 }
 
@@ -7102,6 +7278,7 @@ extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {
     if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;
     uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWifi.pendAwdlSleep, true, __ATOMIC_RELEASE);
+    wifiKick();
     for (uint32_t ms = 0; ms < 40u; ms += 2u) {
         if (__atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
         IOSleep(2);
@@ -7127,6 +7304,7 @@ extern "C" int opd2515_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq
         }
     }
     IOLockUnlock(gWifi.lock);
+    wifiKick();
     return rc;
 }
 
@@ -7162,6 +7340,7 @@ extern "C" void opd2515_wifi_awdl_ensure_peer_hw(const uint8_t mac[6]) {
         }
     }
     IOLockUnlock(gWifi.lock);
+    wifiKick();
 }
 
 extern "C" void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]) {
@@ -7244,6 +7423,7 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
         }
     }
     if (rc == 0) gWifi.awdlLastDataMs = wifiNowMs();
+    wifiKick();
     IOFreeData(raw, 1600u);
     return rc;
 }
