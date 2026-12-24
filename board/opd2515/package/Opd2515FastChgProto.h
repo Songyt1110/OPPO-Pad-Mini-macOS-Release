@@ -154,6 +154,14 @@ static inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t 
     putLe32(out + 20, static_cast<uint32_t>(val));
 }
 
+// The answer to a setting names its property (battery_charger_resp_msg: oplus_hal_adsp.h:508, checked in oplus_hal_adsp.c:3095). The stock
+// driver has one request under way at a time; here the battery driver's settings and the charging thread's cross. guardWaits: the battery
+// driver has taken it for one of its own.
+constexpr uint32_t kNoSetProp = 0xffffffffu;
+static inline bool setAnswerFor(uint32_t waiting, uint32_t prop, bool guardWaits) {
+    return waiting != kNoSetProp && (prop != 0u ? prop == waiting : !guardWaits);   // 0: a short answer, which names nothing
+}
+
 static inline void buildPpsReadBufReqPkt(uint8_t out[16]) {
     putLe32(out + 0,  kBattmgrOwner);
     putLe32(out + 4,  kMsgTypeReqResp);

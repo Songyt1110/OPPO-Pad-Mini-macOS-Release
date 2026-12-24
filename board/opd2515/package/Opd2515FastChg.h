@@ -31,6 +31,7 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1);
 // Bridge hooks exposed by Opd2515Battery.cpp (SOCCP PMIC_RTR_SOCCP_APPS).
 int  opd2515_battery_soccp_get_ro(uint32_t prop);
 int  opd2515_battery_soccp_set(uint32_t prop, int32_t val);
+uint32_t opd2515_battery_expect_set(uint32_t prop);   // the next answer for this property counts (outSetSeq); returns the count before it
 int  opd2515_battery_req_pdo_ro(void);
 int  opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes);
 void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,

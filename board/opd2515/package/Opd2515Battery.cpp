@@ -240,6 +240,7 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t oemGetSeq = 0, oemSetSeq = 0, pdoSeq = 0;
     volatile int32_t  lastSoccpSetRes = -1;
     volatile uint32_t lastSoccpSetLen = 0;
+    volatile uint32_t oemSetWant = opd2515_fastchg::kNoSetProp;   // the charging thread waits for the answer to this one
     struct OemSetItem { uint32_t prop; int32_t val; };
     static constexpr uint32_t kOemSetQCap = 8u;
     OemSetItem oemSetQ[kOemSetQCap];
@@ -489,8 +490,8 @@ struct Opd2515Battery : BatteryPollFixture {
         }
     }
 
-    // A reply of the short kind does not say for what: then it is for the oldest one that waits.
-    void settingAnswered(uint32_t prop, int32_t res) {
+    // A reply of the short kind does not say for what: then it is for the oldest one that waits. False: none of these.
+    bool settingAnswered(uint32_t prop, int32_t res) {
         using namespace opd2515_guard;
         Keep *k = nullptr;
         for (unsigned i = 0u; i < kSettings; ++i) {
@@ -500,6 +501,7 @@ struct Opd2515Battery : BatteryPollFixture {
             if (prop == 0u && (k == nullptr || c.sentAt < k->sentAt)) k = &c;
         }
         if (k) keepAnswer(*k, res);
+        return k != nullptr;
     }
 
     // The switch itself: guardCharger.
@@ -1030,10 +1032,13 @@ public:
             const int32_t  res  = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
                                               : static_cast<int32_t>(le32(msg + 12));
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
-            settingAnswered(prop, res);
-            __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
-            __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
+            const bool guards = settingAnswered(prop, res);
+            if (opd2515_fastchg::setAnswerFor(__atomic_load_n(&oemSetWant, __ATOMIC_ACQUIRE), prop, guards)) {
+                __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
+                __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
+                __atomic_store_n(&oemSetWant, opd2515_fastchg::kNoSetProp, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
+            }
             sm8845_usbcon_printf("[bat] SET reply op=0x300 prop=%u res=%d len=%u active=%u\r\n",
                                  prop, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
             return;
@@ -1582,6 +1587,12 @@ public:
         return 0;
     }
 
+    uint32_t expectSet(uint32_t prop) {
+        const uint32_t seq = __atomic_load_n(&oemSetSeq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&oemSetWant, prop, __ATOMIC_RELEASE);
+        return seq;
+    }
+
     int requestPdoRo() {
         if (!wasUp) return -19;
         __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
@@ -1814,6 +1825,8 @@ extern "C" int opd2515_battery_req_pdo_ro(void) {
 extern "C" int opd2515_battery_get_soccp_last(uint32_t prop, int32_t *outVal, int32_t *outRes) {
     return gBattery ? gBattery->getSoccpLast(prop, outVal, outRes) : -19;
 }
+
+extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) { return gBattery ? gBattery->expectSet(prop) : 0u; }
 
 extern "C" void opd2515_battery_get_soccp_seqs(uint32_t *outGetSeq, uint32_t *outSetSeq,
                                                int32_t *outSetRes, uint32_t *outSetLen,

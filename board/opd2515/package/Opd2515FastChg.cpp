@@ -439,6 +439,7 @@ struct FastChgState {
     opd2515_guard::PlugSeen plug = {};     // whose all this is, worker only
     volatile uint32_t unplugs = 0u;        // counted by opd2515_fastchg_note_vbus
     uint64_t pdAgreedMs = 0ULL;
+    uint32_t pdStuck = 0u;                 // times in a row 5 V were not confirmed
     PdLow pdLow = {};
     PdSelection pdSel = {};
     PpsHandoffGate ppsHandoff = {};
@@ -573,10 +574,10 @@ bool fetchSoccpPropRo(uint32_t prop, int32_t *outVal) {
 __attribute__((noinline))
 int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outLen) {
     if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
-    uint32_t seq0 = 0u;
-    opd2515_battery_get_soccp_seqs(nullptr, &seq0, nullptr, nullptr, nullptr);
+    const uint32_t seq0 = opd2515_battery_expect_set(prop);
     const int rc = opd2515_battery_soccp_set(prop, val);
     if (rc != 0) {
+        (void)opd2515_battery_expect_set(kNoSetProp);
         if (gFc.soccpLock) IOLockUnlock(gFc.soccpLock);
         if (outRes) *outRes = rc;
         if (outLen) *outLen = 0u;
@@ -593,6 +594,10 @@ int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outL
             ret = 0;
             break;
         }
+    }
+    if (ret != 0) {
+        (void)opd2515_battery_expect_set(kNoSetProp);   // too late: it must not pass for the answer to the next one
+        res = -110;                                     // and this is still the one before
     }
     if (gFc.soccpLock) IOLockUnlock(gFc.soccpLock);
     if (outRes) *outRes = res;
@@ -801,6 +806,19 @@ bool sc8547StartVoocphy(BbI2cBus &bus) {
     return bus.writeReg8(kI2cAddrSc8547, kScRegVoocCtrl, 0x81u) == 0;
 }
 
+// An agreed voltage back to 5 V. It counts as there until the firmware has confirmed that it is gone, and is asked for again in the next round.
+__attribute__((noinline))
+bool dropPdVoltage(const char *why) {
+    const uint32_t was = __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE);
+    int32_t res = -1;
+    const int rc = sendSoccpSetSync(kPropFixedPdMv, 5000, &res, nullptr);
+    const bool ok = rc == 0 && res == 0;
+    if (ok) __atomic_store_n(&gFc.pdOverrideMv, 0u, __ATOMIC_RELEASE);
+    if (ok || (gFc.pdStuck++ & 63u) == 0u) traceAppendLine("PD buck drop %u -> 5000mV: %s%s (rc=%d res=%d)", was, why, ok ? "" : ", NOT CONFIRMED, asking on", rc, res);
+    if (ok) gFc.pdStuck = 0u;
+    return ok;
+}
+
 // The battery's temperature, with what the gauge reads too little while the pumps run added back (Opd2515BatteryWatch.h).
 bool batTemp(const Opd2515BatteryTelemetry &t, int32_t *outTemp) {
     *outTemp = t.watch.centiC;
@@ -867,8 +885,12 @@ void safeTeardownSession(const char *reason) {
         (void)was4783SetFastChg(false);
     }
     if (__atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
-        __atomic_store_n(&gFc.pdOverrideMv, 0u, __ATOMIC_RELEASE);
+        // What the adapter was at counts as agreed until it is back at 5 V: applyFixedPdBuck asks on.
+        if (gFc.ppsReqMv > 5000u) {
+            __atomic_store_n(&gFc.pdOverrideMv, gFc.ppsReqMv, __ATOMIC_RELEASE);
+            gFc.pdAgreedMs = nowMs();
+        }
+        (void)dropPdVoltage("PPS is over");
         gFc.ppsReqMv = 0u;
         gFc.ppsReqMa = 0u;
         IOSleep(120); // let PD source return to 5V before re-enabling main PMIC buck
@@ -2070,11 +2092,9 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
     (void)batTemp(t, &tempUse);
     // Nobody knows how the battery is: 5 V. The battery driver looks after the limits and the switches of ordinary charging.
     if (opd2515_watch::judge(t.watch) != opd2515_watch::kFine) {
-        if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr) == 0) {
-            __atomic_store_n(&gFc.pdOverrideMv, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && dropPdVoltage(opd2515_watch::faultName(opd2515_watch::judge(t.watch)))) {
             __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
             opd2515_battery_set_fastchg_info(0u, 0u, 0u);
-            traceAppendLine("PD buck drop -> 5000mV: battery %s", opd2515_watch::faultName(opd2515_watch::judge(t.watch)));
         }
         return;
     }
@@ -2085,11 +2105,7 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
     }
     const PdBuckPlan plan = computePdBuckPlan(gFc.pdSel, tempUse, plugCap() != 0u ? armedLevel : 0u, limPaused);
     if (!plan.enableCharging) {
-        if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u) {
-            (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
-            __atomic_store_n(&gFc.pdOverrideMv, 0u, __ATOMIC_RELEASE);
-            traceAppendLine("PD buck drop -> 5000mV (lim=%u t=%d)", limPaused ? 1u : 0u, tempUse);
-        }
+        if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u && !dropPdVoltage(limPaused ? "charging is paused" : "too cold or too hot")) return;
         __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
         opd2515_battery_set_fastchg_info(0u, 0u, 0u);
         return;
@@ -2259,9 +2275,8 @@ void svoocWorker() {
     if (__atomic_load_n(&gFc.hwTouched, __ATOMIC_ACQUIRE)) {
         safeTeardownSession("worker-exit");
     }
-    if (__atomic_exchange_n(&gFc.pdOverrideMv, 0u, __ATOMIC_ACQ_REL) != 0u ||
-        __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        (void)sendSoccpSetSync(kPropFixedPdMv, 5000, nullptr, nullptr);
+    if (__atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE) != 0u || __atomic_exchange_n(&gFc.ppsOverrideActive, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        for (int i = 0; i < 3 && !dropPdVoltage("the thread ends"); ++i) IOSleep(200);
         opd2515_battery_set_icl(-1, 0u);
     }
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);

@@ -525,6 +525,24 @@ static void testUsbPdAndPpsPolicy(void) {
     const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
 
+    // Which answer is the thread's. It waits for "5 V" while the battery driver's own settings are answered, in every order. The one that
+    // counts is refused, the others are fine: refused is what the thread must hear.
+    const uint32_t props[4] = { kPropFixedPdMv, kPropIclOrSusp, kPropFcc, kPropFvMv };
+    for (unsigned first = 0u; first < 4u; ++first) {
+        uint32_t waiting = kPropFixedPdMv, heard = 0u;
+        int32_t res = -110;
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const uint32_t prop = props[(first + i) % 4u];
+            if (!setAnswerFor(waiting, prop, prop != kPropFixedPdMv)) continue;
+            res = prop == kPropFixedPdMv ? 5 : 0;
+            waiting = kNoSetProp;
+            heard++;
+        }
+        assert(heard == 1u && res == 5);
+    }
+    assert(!setAnswerFor(kNoSetProp, kPropFixedPdMv, false));                                         // too late, nobody waits
+    assert(setAnswerFor(kPropFixedPdMv, 0u, false) && !setAnswerFor(kPropFixedPdMv, 0u, true));       // a short answer names nothing
+
     // The charger is at 5 V again and nobody has told: two readings, taken later than the agreement and not the same one twice.
     PdLow low = {};
     assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 11000u));          // from before it was up
