@@ -673,7 +673,108 @@ static void testSvoocDamagedFrames(void) {
     assert(rx(f, 0x82u).abortSession);
 }
 
+// Adapters of other makers: "ufcs_charge_third_strategy" (live.dts:38515-38580), "pps_charge_third_strategy" (38750-38815).
+static void testThirdPartyCurves(void) {
+    SvoocCurveState c;
+    struct { uint32_t soc; int32_t t; uint32_t mv; uint8_t ufcs, pps; } kStart[] = {
+        { 20u,  800, 3900u, 29u, 29u }, { 50u,  800, 3900u, 25u, 25u }, { 60u,  800, 4000u, 15u, 15u },
+        { 50u, 1400, 3900u, 37u, 37u }, { 70u, 1400, 3900u, 25u, 25u }, { 80u, 1400, 4200u, 20u, 20u },
+        { 20u, 1800, 3900u, 40u, 50u }, { 50u, 1800, 3900u, 40u, 40u }, { 60u, 1800, 3900u, 30u, 30u }, { 80u, 1800, 3900u, 25u, 25u },
+        { 20u, 3000, 3900u, 40u, 50u }, { 50u, 3000, 4231u, 40u, 45u }, { 60u, 3000, 3900u, 30u, 30u }, { 80u, 3000, 4481u, 10u, 10u },
+        { 20u, 4000, 3900u, 40u, 50u }, { 50u, 4000, 4231u, 40u, 45u }, { 60u, 4000, 3900u, 35u, 35u }, { 80u, 4000, 4461u, 10u, 10u },
+        { 20u, 4450, 4000u, 20u, 20u }, { 60u, 4450, 4000u, 10u, 10u }, { 20u, 4450, 4131u, 0u, 0u },
+        { 20u, 3000, 4501u, 0u, 0u },
+        { 20u,  800, 4081u, 0u, 29u },      // "oplus,ufcs_full_cool_sw_vbat_third" = 4080; PPS has 4490 there
+    };
+    for (const auto &k : kStart) {
+        assert(svoocCurveSelect(c, k.soc, k.t, k.mv, false, kCurveUfcs) == k.ufcs);
+        assert(svoocCurveSelect(c, k.soc, k.t, k.mv, false, kCurvePps) == k.pps);
+    }
+    for (uint8_t b = 0u; b < kSvoocBands; ++b) {
+        for (const SvoocCurveBand *t : { &kUfcsCurves[b], &kPpsCurves[b] }) {
+            assert(t->fromCentiC == kSvoocCurves[b].fromCentiC && t->last < sizeof(kThirdRows) / sizeof(kThirdRows[0]));
+            for (uint8_t i : t->start) assert(t->first + i <= t->last);
+            for (uint8_t r = t->first; r < t->last; ++r) assert(kThirdRows[r].ibusLevel > kThirdRows[r + 1u].ibusLevel && kThirdRows[r].vbatMv <= kThirdRows[r + 1u].vbatMv);
+            assert(t->fullMv <= 4500u);     // "oplus,ufcs_full_normal_hw_vbat_third"
+        }
+    }
+    // Never above 4 A over UFCS, whatever happens to the battery
+    for (uint32_t soc = 0u; soc <= 90u; ++soc)
+        for (int32_t t = 500; t <= 4500; t += 50)
+            for (uint32_t mv = 3400u; mv <= 4500u; mv += 20u) assert(svoocCurveSelect(c, soc, t, mv, false, kCurveUfcs) <= 40u);
+    // The last row's voltage passed for more than 2.5 s ends it; six above 4500 mV and one above 4520 mV do so in any row
+    assert(svoocCurveSelect(c, 80u, 4000, 4465u, false, kCurveUfcs) == 10u);
+    for (int i = 0; i < 50; ++i) assert(svoocCurveStep(c, 4470u, 1000u, 500u) == 10u);
+    int n = 0;
+    while (svoocCurveStep(c, 4471u, 1000u, 500u) != 0u) n++;
+    assert(n == 3);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurveUfcs) == 40u);
+    n = 0;
+    while (svoocCurveStep(c, 4501u, 5500u, 500u) != 0u) n++;
+    assert(n == 5);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurvePps) == 50u && svoocCurveStep(c, 4521u, 5500u, 500u) == 0u);
+    // A cool battery over UFCS: six times above 4080 mV (oplus_chg_ufcs.c:4266)
+    assert(svoocCurveSelect(c, 20u, 800, 4000u, false, kCurveUfcs) == 29u);
+    n = 0;
+    while (svoocCurveStep(c, 4090u, 2900u, 500u) != 0u) n++;
+    assert(n == 5);
+    // "Fast" keeps its currents, not other end voltages
+    assert(svoocCurveSelect(c, 60u, 2500, 4000u, true, kCurveUfcs) == 61u);
+    n = 0;
+    while (svoocCurveStep(c, 4501u, 5500u, 500u, true) != 0u) n++;
+    assert(n == 5 && svoocCurveSelect(c, 60u, 800, 4081u, true, kCurveUfcs) == 0u);
+    // The start: "oplus_spec,ufcs_high_soc_third" = 85
+    assert(directMayStart(85u, false) && !directMayStart(86u, false) && directMayStart(97u, true) && !directMayStart(98u, true));
+}
+
+// A battery that has left its band or a user who has changed the mode counts above 90 %, too.
+static void testCurveFollows(void) {
+    SvoocCurveState c;
+    bool again = false;
+    // 60 % when it began, 92 % now, and it gets warm: 4130 mV is the end above 44 C ("oplus_spec,vooc_warm_full_vol", live.dts)
+    assert(svoocCurveSelect(c, 60u, 4000, 4300u) == 35u);
+    assert(svoocCurveFollow(c, 92u, 4300, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 35u && !again);
+    assert(svoocCurveFollow(c, 92u, 4410, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 0u && again);
+    // From "fast" to stock at 95 %: the rows of a nearly full battery at once
+    assert(svoocCurveSelect(c, 95u, 3000, 4400u, true) == 45u);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, true, kCurveOwn, &again) == 45u && !again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, false, kCurveOwn, &again) == 20u && again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 2000u, 500u, false, kCurveOwn, &again) == 20u && !again);
+    // Out of the cool band above 90 %: chosen again, but not more than now
+    assert(svoocCurveSelect(c, 88u, 800, 4300u) == 10u);
+    assert(svoocCurveFollow(c, 92u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 10u && again && c.band == kBandLittleCool);
+    assert(svoocCurveSelect(c, 80u, 800, 4300u) == 15u);
+    assert(svoocCurveFollow(c, 85u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 17u && again);
+    // Every other adapter keeps its own table
+    assert(svoocCurveSelect(c, 50u, 1800, 4000u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 1400, 4100u, 3000u, 500u, false, kCurveUfcs, &again) == 37u && again && c.kind == kCurveUfcs);
+}
+
+// "strategy_temp_range_t1..t5" (live.dts:24431-24443), more than six looks of one second (oplus_strategy_low_curr_full.c:584-600).
+static void testLowCurrentFull(void) {
+    const auto full = [](int32_t t, uint32_t mv, int32_t ma) {
+        uint32_t ms = 0u;
+        int n = 1;
+        while (!lowCurrentFull(ms, t, mv, ma, 500u)) if (++n > 100) return 0;
+        return n;
+    };
+    assert(full(3000, 4550u, 1926) == 14 && full(3000, 4550u, 1927) == 0);
+    assert(full(3000, 4510u, 1526) == 14 && full(3000, 4509u, 1526) == 0 && full(3000, 4519u, 1600) == 0);
+    assert(full(4000, 4471u, 1000) == 14 && full(4000, 4471u, 1001) == 0 && full(4000, 4488u, 1454) == 14 && full(4000, 4546u, 2554) == 14);
+    assert(full(1400, 4510u, 609) == 14 && full(1400, 4510u, 610) == 0);
+    assert(full(800, 4470u, 260) == 14 && full(800, 4470u, 261) == 0);
+    assert(full(499, 4600u, 0) == 0 && full(4400, 4600u, 0) == 0);     // no table there
+    uint32_t ms = 0u;                                                   // one look that says otherwise begins the count again
+    for (int i = 0; i < 13; ++i) assert(!lowCurrentFull(ms, 3000, 4550u, 1500, 500u));
+    assert(!lowCurrentFull(ms, 3000, 4550u, 3000, 500u) && ms == 0u);
+    for (int i = 0; i < 6; ++i) assert(!lowCurrentFull(ms, 3000, 4550u, 1500, 60000u));   // a long gap counts as one look
+    assert(lowCurrentFull(ms, 3000, 4550u, 1500, 60000u));
+}
+
 int main(void) {
+    testThirdPartyCurves();
+    testCurveFollows();
+    testLowCurrentFull();
     testDirectOver();
     testBusUser();
     testSoccpFramingAndPdo();
