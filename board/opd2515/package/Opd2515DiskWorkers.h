@@ -39,6 +39,17 @@ inline bool forWorkers(uint64_t bytes, int limitKb) {
 
 constexpr uint64_t kPage = 4096u;
 
+// The memory of one request for its own blocks in the store. The same store also writes blocks that are not the request's (the bitmap of the pages
+// that are present, when every write goes through to the medium): those have no memory here and must come from the pointer that was given.
+struct RequestPages {
+    const uint64_t *list = nullptr;
+    uint64_t firstBlock = 0u, count = 0u;
+    const uint64_t *at(uint64_t block, uint32_t blocks) const {
+        if (!list || block < firstBlock || block - firstBlock >= count || blocks > count - (block - firstBlock)) return nullptr;
+        return list + (block - firstBlock);
+    }
+};
+
 }  // namespace opd2515_disk
 
 #ifdef KERNEL

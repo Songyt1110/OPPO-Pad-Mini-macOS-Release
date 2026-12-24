@@ -3144,17 +3144,16 @@ for old, new in (
      '  }\n'),
     ('  StoreOps store; store.cached = writeBack;\n',
      '  StoreOps store; store.cached = writeBack;\n'
-     '  if (bops.zero) { store.pages = pages; store.firstBlock = persist::pageBlock(overlay.pages, first); }\n'),
+     '  if (bops.zero) store.pages = {pages, persist::pageBlock(overlay.pages, first), bytes / 4096};\n'),
     ('  if (!write && bytes > (uint64_t) kStagePages * 4096) {', '  if (!bops.zero && !write && bytes > (uint64_t) kStagePages * 4096) {'),
     ('  giveStage(buf);\n  return *actual == bytes', '  if (buf) giveStage(buf);\n  return *actual == bytes'),
     ('    bool cached = false;\n'
      '    bool read(uint64_t b, uint32_t n, void *d) { ',
      '    bool cached = false;\n'
-     '    const uint64_t *pages = nullptr;   // the memory of the request, page by page; firstBlock is where its first page lies in the store\n'
-     '    uint64_t firstBlock = 0;\n'
-     '    bool read(uint64_t b, uint32_t n, void *d) { if (pages) return opd2515_store_pages(b, n, pages + (b - firstBlock), 0, 0) != 0; '),
+     '    opd2515_disk::RequestPages pages;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 0, 0) != 0; '),
     ('    bool write(uint64_t b, uint32_t n, const void *s) { return cached',
-     '    bool write(uint64_t b, uint32_t n, const void *s) { if (pages) return opd2515_store_pages(b, n, pages + (b - firstBlock), 1, cached ? 0 : 1) != 0; return cached'),
+     '    bool write(uint64_t b, uint32_t n, const void *s) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 1, cached ? 0 : 1) != 0; return cached'),
     ('  static constexpr unsigned kReadExtra = 3;', '  static constexpr uint64_t kNoStage = 16ull << 20;   // no kernel address is this low\n  static constexpr unsigned kReadExtra = 3;'),
 ):
     require(ram_block_patched.count(old) == 1, f'NativeRamBlock directReadWrite anchor changed: {old[:60]!r}')
