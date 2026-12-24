@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 using namespace opd2515_smc;
 
 static bool call(uint32_t key, uint8_t command, size_t bytes, uint8_t *out) {
