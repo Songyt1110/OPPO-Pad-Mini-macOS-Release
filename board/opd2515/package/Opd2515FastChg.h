@@ -45,11 +45,21 @@ enum { kOpdFastChgHold = 1u,      // the adapter restarts between two sessions: 
 uint32_t opd2515_fastchg_note_vbus(int online, int contact);
 int opd2515_fastchg_plug_watch(int on);   // before and after a sleep: the pump tells of a charger being plugged in
 void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa);
-enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u };
+enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u, kOpdChargingNoTemp = 4u };
 uint32_t opd2515_battery_charging_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
 void opd2515_battery_watch(uint32_t on);       // 1: every 500 ms what charging decides by, because a session may begin
 void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
+// The switches and limits of ordinary charging (properties 5, 66, 70, 104) belong to the battery driver, which sends them until the firmware
+// has confirmed them (Opd2515ChargeGuard.h).
+void opd2515_battery_hold_input(uint32_t on);  // 1: direct charging, the charger's input stays off whoever wants it back
+int  opd2515_battery_input_is_off(void);       // confirmed
+void opd2515_battery_set_icl(int32_t ua);      // agreed with a PD charger, -1 = none
+int  opd2515_battery_before_sleep(void);       // a last look and everything confirmed; 1 = there is a charger
+void opd2515_battery_after_sleep(void);
+int  opd2515_battery_guard_line(char *out, uint32_t size);
+int  opd2515_fastchg_sleep(int on);            // 1: ends a session and waits for its end (0 = ended), none begins until 0
+void opd2515_thermal_battery_off(int32_t batCentiC);   // the tablet goes off: the battery is too hot
 
 #ifdef __cplusplus
 }

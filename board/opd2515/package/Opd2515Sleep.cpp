@@ -26,6 +26,7 @@
 #include "Opd2515Sleep.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515UfsPark.h"
+#include "Opd2515ChargeGuard.h"
 extern "C" int sm8845_ufs_reset_now(void);
 extern "C" void sm8845_ufs_link_lost(void);
 // slp trim: supplies that are given back for a deep sleep, one bit per step, off until each is measured and shown to come back. Android's board holds
@@ -63,6 +64,9 @@ extern volatile int32_t armcpu_sleep_last_cpu_off_rc;
 
 void opd2515_buttons_show_plug(void);
 void opd2515_battery_look_for_plug(void);
+int  opd2515_battery_before_sleep(void);
+void opd2515_battery_after_sleep(void);
+int  opd2515_fastchg_sleep(int on);
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 // Is the memory of patch 0071 really ours? Fills it with numbers, or looks whether they are still there. Never while the kernel owns it.
 static void memTry(bool check) {
@@ -153,7 +157,7 @@ volatile uint32_t gPollMs = kPollMs, gPollFixed;   // now, and set by hand (0 = 
 volatile uint32_t gAlarmS;       // wake by the PMIC's clock alarm after so many seconds (tests)
 volatile int32_t  gAlarmRc = 1;
 volatile uint32_t gLongestS = 7200u;   // no sleep is longer: the tablet looks after its battery level and its mail, then sleeps again (0 = no limit)
-volatile uint32_t gLongestOurs;
+volatile uint32_t gLongestOurs, gLongestWas;   // the time was set here; what was planned before
 
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
@@ -588,7 +592,13 @@ void goDown(void) {
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gEntriesBefore = armcpu_sleep_stats.entries;
     gDispRc[0] = gDispOff && gDepth == 3u && !gVotesByHand ? opd2515_dpu_power_save() : 1;
-    if (gLongestS != 0u && armcpu_sleep_wake_after(0, 0u) == 0u) { (void)armcpu_sleep_wake_after(1, gLongestS); gLongestOurs = 1u; }
+    // Charging first, while everything still works: the pumps stop, the charger gets its input back with the limits for this temperature. They
+    // hold through the sleep, but nobody looks at the battery then: with a charger the sleep is short.
+    const int ended = opd2515_fastchg_sleep(1);
+    const bool charger = opd2515_battery_before_sleep() != 0;
+    const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_guard::sleepSeconds(was, gLongestS, charger);
+    if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
+    if (charger || ended != 0) IOLog("opd2515 sleep: with a charger, awake again after %u s%s\n", after, ended != 0 ? ", a charging session did not end" : "");
     // Bluetooth first, then the table: with its controller off the clock buffer of its chip can rest as well.
     gBtFirst = (opd2515_sleep_trim & 4u) != 0u;
     if (gBtFirst) gBtRc = opd2515_bt_sleep(1);
@@ -622,7 +632,9 @@ void comeUp(const char *how) {
     guardOff();
     gPlugRc[1] = opd2515_plug_wake_set(0);
     (void)opd2515_cover_set(0);
-    if (gLongestOurs != 0u) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, 0u); }
+    if (gLongestOurs != 0u) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, gLongestWas); }
+    opd2515_battery_after_sleep();
+    (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back

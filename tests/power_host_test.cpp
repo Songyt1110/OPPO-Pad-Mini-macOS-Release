@@ -193,12 +193,6 @@ static void testThermalProtectionAndShellGears() {
     for (int i = 0; i < 7; ++i) assert(sd.stepDie(1200) == 0u);
     assert(sd.stepDie(1200) == 1u);                             // 8th consecutive tick (96 ms) -> latched die shutdown!
 
-    ThermalShutdownTracker sdBat = {};
-    sdBat.init();
-    assert(sdBat.stepBattery(7000, true) == 0u);                // 1st reading -> not yet
-    assert(sdBat.stepBattery(6900, true) == 0u);                // cooled -> reset
-    assert(sdBat.stepBattery(7050, true) == 0u);
-    assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
 }
 
 static void testCpuGovernorAndBoost() {

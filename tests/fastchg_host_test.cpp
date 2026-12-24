@@ -505,18 +505,18 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
 
     // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
-    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
+    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, 61u, false);
     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
-           pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
-    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
+           pCool.iclUa == 3000000);
+    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, 15u, false);
     assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
-    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
-    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u && pWarm.fccUa == 2000000 && pWarm.fvMv == 4470);
-    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, true, 61u, false);
-    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.fccUa == 1000000 && pHot.fvMv == 4130);
-    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, true, 61u, true);
-    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u && pLim.fccUa == 0);
-    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, true, 0u, false);
+    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, 61u, false);
+    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u);
+    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, 61u, false);
+    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.iclUa == 2000000);
+    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, 61u, true);
+    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u);
+    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
 
     // 6. PPS pre-positioning & closed-loop voltage-step regulation

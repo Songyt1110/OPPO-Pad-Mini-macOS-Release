@@ -386,7 +386,6 @@ constexpr int32_t  kThermalAlertDeciC     = 1050;  // 105.0 C Linux CPU passive 
 constexpr int32_t  kThermalHeavyTripDeciC = 1120;  // 112.0 C state-14 trip
 constexpr int32_t  kThermalFloorTripDeciC = 1140;  // 114.0 C lowest-clock trip
 constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown (8 consecutive 12 ms ticks = 96 ms)
-constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
 constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
 // The user may move the die's shutdown. Below it the limiter in hardware (105 C at most) must have room to work, above it the sensors cut the power
@@ -394,7 +393,6 @@ constexpr uint32_t kThermalRiseMaxStep    = 2u;
 constexpr uint32_t kDieOffMinC = 110u, kDieOffMaxC = 125u;
 inline int32_t dieOffDeciC(uint32_t c) { return c >= kDieOffMinC && c <= kDieOffMaxC ? static_cast<int32_t>(c) * 10 : kThermalShutdownDie; }
 constexpr uint32_t kThermalShutdownTicks  = 8u;
-constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
 
 // OPD2515 8.8-inch tablet shell-temperature gears (hysteresis 2.0 C, battery + 2.0 C bias fallback):
@@ -555,17 +553,13 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
 
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
-    uint8_t  batHotReads;
-    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2
+    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms). The battery's power-off is the battery driver's (Opd2515ChargeGuard.h).
     int32_t  dieThresholdDeciC;
-    int32_t  batThresholdCentiC;
 
-    void init(int32_t dieThr = kThermalShutdownDie, int32_t batThr = kThermalShutdownBatC) {
+    void init(int32_t dieThr = kThermalShutdownDie) {
         dieHotTicks = 0u;
-        batHotReads = 0u;
         latchedReason = 0u;
         dieThresholdDeciC = dieThr;
-        batThresholdCentiC = batThr;
     }
 
     uint8_t stepDie(int32_t hottestDieDeciC) {
@@ -574,16 +568,6 @@ struct ThermalShutdownTracker {
             if (++dieHotTicks >= kThermalShutdownTicks) latchedReason = 1u;
         } else {
             dieHotTicks = 0u;
-        }
-        return latchedReason;
-    }
-
-    uint8_t stepBattery(int32_t batCentiC, bool batValid) {
-        if (latchedReason != 0u) return latchedReason;
-        if (batValid && batCentiC >= batThresholdCentiC) {
-            if (++batHotReads >= kThermalShutdownBatN) latchedReason = 2u;
-        } else {
-            batHotReads = 0u;
         }
         return latchedReason;
     }

@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What has to hold for the battery whether fast charging is on or not, whoever is awake: how much and how far the charger may charge at this
+// temperature, no charging while nobody knows the temperature, the charge limit, and the power-off of a battery that is too hot. It runs in
+// the battery driver's own loop (Opd2515Battery.cpp), by the clock. Kernel-free: tests/charge_guard_host_test.cpp compiles the same code.
+#ifndef OPD2515_CHARGE_GUARD_H
+#define OPD2515_CHARGE_GUARD_H
+
+#include <stdint.h>
+
+#include "Opd2515BatteryWatch.h"
+#include "Opd2515FastChgProto.h"
+
+namespace opd2515_guard {
+
+// ---- One setting of the charger's firmware ----
+// What it should be, and what the firmware has confirmed. A message can be lost, refused, or forgotten by a firmware that restarts: it is
+// sent until it is confirmed.
+struct Keep {
+    int32_t  want, sent, have;
+    bool     used;     // false: nobody has asked for anything, the firmware's own value stays
+    bool     known;    // have is confirmed
+    uint8_t  tries;
+    uint64_t sentAt;   // 0 = not yet
+};
+constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u;
+constexpr uint8_t  kKeepTries = 5u;
+
+static inline uint64_t stamp(uint64_t now) { return now != 0u ? now : 1u; }   // 0 means never
+static inline void keepWant(Keep &k, int32_t v) {
+    if (k.used && k.want == v) return;
+    k.want = v;
+    k.used = true;
+    k.tries = 0u;
+    k.sentAt = 0u;
+}
+static inline void keepAgain(Keep &k) {   // the confirmation is worth nothing any more
+    k.known = false;
+    k.tries = 0u;
+    k.sentAt = 0u;
+}
+static inline bool keepDone(const Keep &k) { return !k.used || (k.known && k.have == k.want); }
+static inline bool keepDue(const Keep &k, uint64_t now) {
+    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
+}
+static inline void keepSent(Keep &k, uint64_t now) {
+    k.sent = k.want;
+    k.known = false;
+    k.sentAt = stamp(now);
+    if (k.tries < 255u) k.tries++;
+}
+static inline void keepAnswer(Keep &k, int32_t res) {
+    if (k.sentAt == 0u || k.known || res != 0) return;
+    k.have = k.sent;
+    k.known = true;
+    k.tries = 0u;
+}
+
+// ---- The guard ----
+enum Setting : uint8_t { kVolt = 0, kCurr, kOutput, kInput, kSettings };   // in the order in which they are sent: the limits before the current
+static inline uint32_t settingProp(unsigned i) {
+    return i == kVolt ? opd2515_fastchg::kPropFvMv : i == kCurr ? opd2515_fastchg::kPropFcc
+         : i == kOutput ? opd2515_fastchg::kPropOutputSusp : opd2515_fastchg::kPropIclOrSusp;
+}
+
+constexpr uint32_t kTempAgeMs  = 15000u;   // three rounds while a charger is there
+constexpr uint32_t kTempLostMs = 30000u;   // so long without a temperature: charging stops
+constexpr uint32_t kTempBackMs = 60000u;   // and so long with one until it goes on: a loose contact comes and goes
+constexpr uint32_t kKeepRunningPct = 20u;  // below it the charger may still run the tablet, only the battery gets nothing
+constexpr int32_t  kHotOffCentiC  = 7000;  // the battery's power-off (OPPO's sys_high_temp_protect 25928.xml; the kernel driver has 72 C)
+constexpr int32_t  kHotNearCentiC = 6000;  // from here on it is read every 500 ms
+constexpr uint32_t kHotReads = 3u, kHotMs = 1000u;
+constexpr int32_t  kOddMa = 100;           // more than this into a battery that is not to be charged
+constexpr uint32_t kOddAfterMs = 5000u;
+constexpr uint8_t  kOddReads = 3u;
+
+struct Guard {
+    Keep     k[kSettings];
+    bool     plug;
+    bool     capped;       // the warm limits' hysteresis
+    bool     noTemp;       // charging stopped because nobody knows the temperature
+    uint64_t lostAt, backAt;
+    uint64_t hotAt;
+    uint8_t  hot, odd[kSettings];
+};
+
+struct Look {
+    uint64_t now;
+    bool     plug;         // a charger or a computer
+    bool     wall;         // a charger for sure: the full current is asked for, not only a lower one
+    bool     screenOn;
+    bool     session;      // direct charging: the pumps go past the charger, whose input is off
+    bool     userOff;      // running from the battery on request
+    bool     atLimit;      // the charge limit
+    bool     sleeping;     // about to sleep: what is not known now stays unknown for minutes
+    bool     newTemp, newCurr;   // read since the last look
+    int32_t  iclUa;        // the input current that was agreed with the charger, -1 = its own
+    opd2515_watch::BatterySample s;
+};
+
+enum Event : uint32_t { kEvNoTemp = 1u, kEvTempBack = 2u, kEvPowerOff = 4u, kEvOdd = 8u };
+
+static inline bool tempKnown(const opd2515_watch::BatterySample &s) {
+    return s.up && s.tempOk && s.ageMs[opd2515_watch::kTemp] <= kTempAgeMs;
+}
+
+static inline void guardLimits(Guard &g, const Look &l, bool known) {
+    if (g.noTemp) {
+        keepWant(g.k[kCurr], 0);
+        return;
+    }
+    if (!known) return;                    // what was set for the last temperature stays until it is known again or charging stops
+    const opd2515_fastchg::BuckThermalLimit lim = opd2515_fastchg::computeBuckThermalLimit(l.s.centiC, l.screenOn, g.capped);
+    g.capped = lim.capped;
+    if (lim.apply || (l.wall && !lim.capped)) {
+        keepWant(g.k[kVolt], lim.fvMv);
+        keepWant(g.k[kCurr], lim.fccUa);
+    }
+}
+
+// Is the battery charged although it was confirmed that it is not? Then the firmware has lost the setting.
+static inline uint32_t guardOdd(Guard &g, const Look &l) {
+    if (!l.newCurr || l.session || !l.plug) return 0u;
+    uint32_t ev = 0u;
+    for (unsigned i = kCurr; i < kSettings; ++i) {
+        Keep &k = g.k[i];
+        const int32_t most = (i == kCurr && k.have > 0) ? k.have / 1000 + 500 : kOddMa;
+        const bool off = i == kCurr || k.have == 0;
+        if (!k.used || !keepDone(k) || !off || l.s.ibatMa <= most || l.now - k.sentAt < kOddAfterMs) { g.odd[i] = 0u; continue; }
+        if (++g.odd[i] < kOddReads) continue;
+        g.odd[i] = 0u;
+        keepAgain(k);
+        ev = kEvOdd;
+    }
+    return ev;
+}
+
+// One look at the battery. What is to be sent afterwards: every k[i] with keepDue.
+static inline uint32_t guardStep(Guard &g, const Look &l) {
+    uint32_t ev = 0u;
+    const bool known = tempKnown(l.s);
+    // Too hot: three readings over a second. Independent of a charger.
+    if (known && l.s.centiC >= kHotOffCentiC) {
+        if (l.newTemp) {
+            if (g.hot == 0u) g.hotAt = l.now;
+            if (g.hot < 255u) g.hot++;
+            if (g.hot >= kHotReads && l.now - g.hotAt >= kHotMs) ev |= kEvPowerOff;
+        }
+    } else if (known) {
+        g.hot = 0u;
+    }
+
+    if (l.plug != g.plug) {
+        g.plug = l.plug;
+        g.capped = false;
+        g.lostAt = 0u;
+        for (unsigned i = 0u; i < kSettings; ++i) keepAgain(g.k[i]);
+        g.k[kVolt].used = g.k[kCurr].used = false;   // the next plug begins with the firmware's own
+    }
+    if (!l.plug) {
+        g.noTemp = false;
+    } else if (!known) {
+        g.backAt = 0u;
+        if (g.lostAt == 0u) g.lostAt = stamp(l.now);
+        if (!g.noTemp && (l.sleeping || l.now - g.lostAt >= kTempLostMs)) { g.noTemp = true; ev |= kEvNoTemp; }
+    } else {
+        g.lostAt = 0u;
+        if (g.noTemp) {
+            if (g.backAt == 0u) g.backAt = stamp(l.now);
+            if (l.now - g.backAt >= kTempBackMs) { g.noTemp = false; ev |= kEvTempBack; }
+        }
+    }
+
+    ev |= guardOdd(g, l);
+    if (l.plug) guardLimits(g, l, known);
+    const bool stop = g.noTemp || l.atLimit;
+    if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
+    const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
+    const bool inputOff = l.session || l.userOff || (g.noTemp && !runOn);
+    if (inputOff || l.iclUa >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : l.iclUa);
+    return ev;
+}
+
+// The limits of ordinary charging mean nothing to the pumps and are not touched under them. Without a charger nobody insists.
+static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t now) {
+    return keepDue(g.k[i], now) && !(session && (i == kVolt || i == kCurr)) && (g.plug || g.k[i].tries < kKeepTries);
+}
+
+// ---- Sleep ----
+constexpr uint32_t kChargingSleepS = 300u;   // nobody watches the battery meanwhile, the firmware keeps to the limits set last
+// After how many seconds the sleep ends. planned: set for this sleep already, 0 = no; longest: the user's longest, 0 = none.
+static inline uint32_t sleepSeconds(uint32_t planned, uint32_t longest, bool charger) {
+    uint32_t s = planned != 0u ? planned : longest;
+    if (charger && (s == 0u || s > kChargingSleepS)) s = kChargingSleepS;
+    return s;
+}
+
+} // namespace opd2515_guard
+
+#endif // OPD2515_CHARGE_GUARD_H

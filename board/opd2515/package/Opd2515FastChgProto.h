@@ -1194,7 +1194,7 @@ static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint3
 
 // Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
 // Only engages when warm (>=41.0 C) or extreme cold (<0 C), and restores once cooled to <=39.0 C,
-// so cool normal charging (including USB host SDP) is left untouched.
+// so cool normal charging (including USB host SDP) is left untouched. The battery driver applies it (Opd2515ChargeGuard.h).
 struct BuckThermalLimit {
     bool    apply; // true = send fccUa & fvMv to SOCCP
     bool    capped;
@@ -1204,7 +1204,7 @@ struct BuckThermalLimit {
 
 static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
                                                        bool currentlyCapped) {
-    BuckThermalLimit lim = {};
+    BuckThermalLimit lim = { false, false, 3300000, 4490 };
     if (batCentiC < 0 || batCentiC >= 5300) {
         lim.apply = true; lim.capped = true; lim.fccUa = 0; lim.fvMv = 4130;
     } else if (batCentiC >= 4500) {
@@ -1222,9 +1222,7 @@ static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool s
         lim.fvMv = 4470;
     } else if (currentlyCapped && batCentiC <= 3900) {
         // Cooled back down with 2.0 C hysteresis -> restore stock defaults
-        lim.apply = true; lim.capped = false;
-        lim.fccUa = 3300000;
-        lim.fvMv = 4490;
+        lim.apply = true;
     } else if (currentlyCapped) {
         // Hold current cap inside 39..41 C hysteresis band
         lim.apply = false; lim.capped = true;
@@ -1335,23 +1333,18 @@ static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], 
 }
 
 struct PdBuckPlan {
-    bool     enableCharging; // true -> ensure kPropOutputSusp = 1
+    bool     enableCharging;
     uint16_t fixedPdMv;      // 5000, 9000, or 12000
     int32_t  iclUa;          // 1000000..3000000
-    int32_t  fccUa;          // 0..3300000
-    int32_t  fvMv;           // 4130..4490
-};
+};   // the battery's own limits (FCC, FV) are the battery driver's: computeBuckThermalLimit
 
 static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
-                                           bool screenOn, uint32_t armedLevel,
-                                           bool limitPaused) {
+                                           uint32_t armedLevel, bool limitPaused) {
     PdBuckPlan p = {};
     if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
         p.enableCharging = false;
         p.fixedPdMv = 5000u;
         p.iclUa = 2000000;
-        p.fccUa = 0;
-        p.fvMv = 4130;
         return p;
     }
     p.enableCharging = true;
@@ -1362,25 +1355,11 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     }
     if (batCentiC >= 4500) {
         p.fixedPdMv = 5000u;
-        p.iclUa = static_cast<int32_t>((iclMa > 2000u ? 2000u : iclMa) * 1000u);
-        p.fccUa = screenOn ? 1000000 : 2000000;
-        p.fvMv = 4130;
-    } else if (batCentiC >= 4300) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 1500000 : 2000000;
-        p.fvMv = 4470;
-    } else if (batCentiC >= 4100) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 2000000 : 2500000;
-        p.fvMv = 4470;
+        if (iclMa > 2000u) iclMa = 2000u;
     } else {
         p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = 3300000;
-        p.fvMv = 4490;
     }
+    p.iclUa = static_cast<int32_t>(iclMa * 1000u);
     return p;
 }
 
