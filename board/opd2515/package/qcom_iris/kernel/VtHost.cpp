@@ -49,6 +49,7 @@
 #include <kern/thread.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "VtRoom.h"
 #include "IrisMedia.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
@@ -186,10 +187,11 @@ constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for thi
 // only much later; each held a 4K decoder on the host (one of the reference decoder's eight) and, copying, 14 CAPTURE buffers of 26.7 MB in
 // the guest -- five of them left VideoToolbox no memory for pixel buffers, its Dbuf answers stopped, no session's frames came
 // out and none went quiet enough to be closed. A new session closes the least recently fed other
-// one with every frame handed over once SoftDeviceSessions are open and that one has had no frame for EvictIdleMs, or whatever
-// its age once HardDeviceSessions are (makeRoom); a session closed so starts again at its next sync sample, or from the frames
+// one with every frame handed over once room is tight and that one has had no frame for EvictIdleMs, or whatever
+// its age once there is none (makeRoom); a session closed so starts again at its next sync sample, or from the frames
 // since its last (MaxReplay).
-constexpr unsigned SoftDeviceSessions = 2, HardDeviceSessions = 3;
+// Counted in macroblocks since the number alone (two, three) let the sessions of four small videos on one page throw each other
+// out at every picture: VtRoom.h.
 constexpr uint32_t EvictIdleMs = 500;
 // A session let go is drained first (its last frames, which the codec keeps for reordering till the stream ends, handed over with
 // pixels): for at most EvictDrainMs, and only one with at most EvictFrames still to hand over. The player gives no dfin till much
@@ -2996,7 +2998,7 @@ void resumeSession(Session *s) {
     s->steps = steps;
 }
 
-// Room for `self`'s device session (SoftDeviceSessions, HardDeviceSessions): the least recently fed other sessions told to let
+// Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
 // theirs go, and waited for -- briefly, and by looking in gTable only: the session may be another process's, gone at any time
 // outside gTableLock. Its worker lets go at its next turn and waits on nothing of this thread's. `force`: the device refused
 // `self`, the least recently fed other session goes whatever the counts. Whether any went.
@@ -3008,10 +3010,12 @@ bool makeRoom(Session *self, bool force = false) {
         const uint64_t now = mach_absolute_time();
         IOLockLock(gTableLock);
         unsigned open = 0;
+        uint64_t blocks = 0;
         Session *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
         for (Session *s : gTable) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
             ++open;
+            blocks += pictureBlocks(s->width, s->height);
             if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
@@ -3025,8 +3029,9 @@ bool makeRoom(Session *self, bool force = false) {
         }
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
-        // dropped or failed alike). Past HardDeviceSessions, the least recently fed of those, idle or not (it starts again).
-        Session *victim = force && !any ? oldest : open >= HardDeviceSessions ? oldestDone : open >= SoftDeviceSessions ? oldestIdle : nullptr;
+        // dropped or failed alike). With no room at all, the least recently fed of those, idle or not (it starts again).
+        const DeviceRoom room = deviceRoom(open, blocks, pictureBlocks(self->width, self->height));
+        Session *victim = force && !any ? oldest : room == DeviceRoom::None ? oldestDone : room == DeviceRoom::Tight ? oldestIdle : nullptr;
         if (victim) {
             IOLockLock(victim->lock);
             victim->evict = true;

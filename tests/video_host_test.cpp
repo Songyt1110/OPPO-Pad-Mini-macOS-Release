@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -380,12 +381,33 @@ static void testAvcInterlaced() {
     assert(!known);
 }
 
+static void testDeviceRoom() {
+    using namespace vtwire;
+    const uint64_t hd = pictureBlocks(1920, 1080), uhd = pictureBlocks(3840, 2160), k8 = pictureBlocks(7680, 4320);
+    assert(hd == 120u * 68u && uhd == 240u * 135u);
+    // The lock screen's 4K clips: as before, idle ones go from the third on, any that owes nothing from the fourth on.
+    assert(deviceRoom(0, 0, uhd) == DeviceRoom::Enough);
+    assert(deviceRoom(1, uhd, uhd) == DeviceRoom::Enough);
+    assert(deviceRoom(2, 2 * uhd, uhd) == DeviceRoom::Tight);
+    assert(deviceRoom(3, 3 * uhd, uhd) == DeviceRoom::None);
+    // Four 1080p videos at once: nobody has to go.
+    assert(deviceRoom(3, 3 * hd, hd) == DeviceRoom::Enough);
+    assert(deviceRoom(4, 4 * hd, hd) == DeviceRoom::Enough);
+    assert(deviceRoom(5, 5 * hd, hd) == DeviceRoom::Tight);
+    // The device's places: never more than seven decoders.
+    assert(deviceRoom(7, 7, 1) == DeviceRoom::None);
+    // One 8K picture alone is allowed, whatever its size.
+    assert(deviceRoom(0, 0, k8) == DeviceRoom::Enough);
+    assert(deviceRoom(1, hd, k8) == DeviceRoom::None);
+}
+
 int main() {
     testHardwareConstants();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
     testAvcInterlaced();
+    testDeviceRoom();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");
     return 0;
 }
