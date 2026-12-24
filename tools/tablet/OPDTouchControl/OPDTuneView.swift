@@ -298,6 +298,7 @@ struct OPDTuneSettingsView: View {
                     note("亮度拉满时用上面板的高亮区间，适合户外。更耗电、更热，长期开会加快屏幕老化。")
                     choice("额外调暗", .screenDim, zero: "关闭", [70, 50, 35, 20], { "亮度的 \($0) %" })
                     choice("护眼色温", .screenKelvin, zero: "关闭", [5500, 4700, 4000, 3300, 2600]) { $0 == 5500 ? "微暖" : $0 == 4700 ? "偏暖" : $0 == 4000 ? "暖" : $0 == 3300 ? "很暖" : "最暖" }
+                    note("系统设置里的「夜览」也会改变屏幕颜色；两个都开时取更暖的一个。")
                     Toggle("合上皮套时熄屏", isOn: on(.cover))
                 }
                 .disabled(!tune.serviceInstalled)
