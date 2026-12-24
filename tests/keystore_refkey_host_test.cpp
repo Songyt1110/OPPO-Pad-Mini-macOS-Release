@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Software reference keys, call 43 (Opd2515KeyStoreRefKey.h). The two blobs were computed with Python's hashlib and hmac from PR #416 of
-// the OnePlus Pad 2 Pro port, not by this code. The curves are a stand-in: this test covers the DER, the blob, the rights and which
+// the OnePlus Pad 2 Pro port, with the installation's secret of its commit b2f808c3, not by this code. The curves are a stand-in: this test covers the DER, the blob, the rights and which
 // function gets what. That corecrypto of the running kernel does the arithmetic can only be seen on the tablet.
 #include <algorithm>
 
@@ -9,7 +9,37 @@
 
 using namespace opd2515_aks;
 
+// The one file of the driver, and what can be wrong with it.
+struct Disk {
+    Bytes bytes = counted(0x80, 32);
+    bool mounted = true, there = true, regular = true, full = false;
+    uint32_t owner = 0, mode = 0600;
+    unsigned made = 0;
+    bool open() {
+        if (mounted && !there) {
+            *this = Disk{{}, true, true, true, full, 0, 0600, made};
+        }
+        return mounted;
+    }
+    bool facts(SecretFile &s) {
+        s = {regular, owner, mode, bytes.size()};
+        return true;
+    }
+    bool read(uint8_t *out, size_t n) {
+        assert(n == bytes.size());
+        std::memcpy(out, bytes.data(), n);
+        return true;
+    }
+    bool write(const uint8_t *in, size_t n) {
+        if (!full) bytes.assign(in, in + n);
+        return !full;
+    }
+    void random(void *out, size_t n) { std::memset(out, static_cast<int>(0xc0 + ++made), n); }
+};
+
 struct Env : HostEnv {
+    Disk disk;
+    bool installSecret(uint8_t out[kInstallBytes]) { return disk.open() && loadSecret(disk, out); }
     std::string log;
     bool fail = false;
     static uint8_t pattern(size_t i) { return static_cast<uint8_t>(i ? i * 5 + 1 : 4); }
@@ -92,9 +122,9 @@ static const Bytes kBlob = unhex(
     "3182013a30090c02656404030102033082012b0c02726b3182012330070c02626302010730070c026b7402010430070c026b7602010130080c03726b"
     "6f02010130170c036b69640410030a11181f262d343b424950575e656c30480c03707562044104060b10151a1f24292e33383d42474c51565b60656a"
     "6f74797e83888d92979ca1a6abb0b5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c413081980c027064048191737a81888f969d"
-    "a4abb2b9c0c7ced5dc0d74f4d48a39e93718a6fbbd1a864e1bc9751eb981bfb8588ba12d0b87ab110ce0d29049b715f1e6b5c5b63e2851331d4d632a"
-    "cd71f1bbfe80db41503a972b852bd395cbafac75c28019a05924cef2f52a052dda75aebb0552c155682bbb010f6ed29e44e6454218c675808ae2f168"
-    "b9f4e48138cffc44f31204d594510c21dad7");
+    "a4abb2b9c0c7ced5dc7071966d4d9a4185d576f2441c36ae8a882615ae8a9b756c8d34335096079faf3a988ba447049a44a360558b97bd95ebbd0eb3"
+    "2c157950aa3f8f09efdc39dd1fbaa96d4d3dcaf45c656e77edfa253751f75a11e6c19e7e7d9416d218262af89e18ea308aae4610fd6bba2de22816cd"
+    "c561c85607c913b33b67fbeeaa2384453de6");
 
 static void vectors() {
     Env env;
@@ -107,7 +137,7 @@ static void vectors() {
     h.init();
     h.update(big.out.data(), big.out.size());
     h.final(digest);
-    assert(big.out.size() == 6445 && Bytes(digest, digest + 32) == unhex("d460059bd7cddded6e20455e8bceff95855d2036e609c1044cea19cff24c2ccd"));
+    assert(big.out.size() == 6445 && Bytes(digest, digest + 32) == unhex("1952e7d15377d5d8b562dfc0be649363ff1085865dd69e1dae3e25cb8b2e8ccd"));
 }
 
 static void operations() {
@@ -213,12 +243,57 @@ static void constraints() {
         assert(make(type, acl({{"osgn", presence}, {"ock", presence}, {"odel", yes}})) == kNoSuchMode);
         assert(make(type, acl({{"osgn", dictionary({{"cbio", dictionary({})}})}})) == kNoSuchMode);
         assert(make(type, acl({{"osgn", yes}, {"prp", yes}})) == kNoSuchMode && make(type, acl({{"osgn", no}})) == kNoSuchMode);
+        assert(make(type, acl({{"osgn", number(1)}})) == kNoSuchMode);
         // A list that cannot be read: no dictionary, there twice, cut.
         assert(make(type, octets(dictionary({{"acl", yes}}))) == kNoSuchMode);
         assert(make(type, octets(dictionary({{"acl", dictionary({})}, {"acl", dictionary({{"prp", yes}})}}))) == kNoSuchMode);
-        assert(make(type, octets({0x31, 0x05, 0x30})) == kNoSuchMode && gCounts.constrained == before + 7);
+        assert(make(type, octets({0x31, 0x05, 0x30})) == kNoSuchMode && gCounts.constrained == before + 8);
         assert(make(type, dictionary({{"acl", dictionary({{"osgn", yes}})}})) == kBadArgument);
     }
+}
+
+// Device key and uid are no secrets. What keeps a stored key shut elsewhere is the file, which only root of this installation has.
+static void installation() {
+    Env env;
+    const auto opens = [&](const Bytes &blob) { return call(env, kUser, kMine, operation("ovk", {{"rk", blob}})).rc == kOk; };
+    assert(opens(kBlob) && env.disk.made == 0);
+    // Another installation on the same tablet, for the same uid: the first key makes the file, and the old key stays shut.
+    env.disk.there = false;
+    const Reply mine = call(env, kUser, kMine, create(4));
+    assert(mine.rc == kOk && env.disk.made == 1 && env.disk.bytes == Bytes(32, 0xc1) && env.disk.mode == 0600 && env.disk.owner == 0);
+    assert(opens(mine.out) && !opens(kBlob) && env.disk.made == 1);
+    // The value never reached the disk.
+    env.disk.bytes.clear();
+    assert(!opens(mine.out) && env.disk.made == 2 && env.disk.bytes.size() == 32);
+    // A file that is not ours alone, or not whole: no keys, and it is left as it is.
+    const Disk good;
+    std::vector<Disk> bad(8, good);
+    bad[0].mode = 0644;
+    bad[1].mode = 0640;
+    bad[2].mode = 0602;
+    bad[3].owner = 501;
+    bad[4].regular = false;
+    bad[5].bytes.resize(3);
+    bad[6].bytes.resize(33);
+    bad[7].bytes.clear();
+    bad[7].mode = 0644;
+    bad.push_back(good);
+    bad[8].bytes.clear();
+    bad[8].full = true;
+    bad.push_back(good);
+    bad[9].mounted = false;
+    for (const Disk &d : bad) {
+        const uint32_t before = gCounts.noSecret;
+        env.disk = d;
+        assert(!opens(kBlob) && call(env, kUser, kMine, create(4)).rc == kFailed && gCounts.noSecret == before + 2);
+        assert(env.disk.bytes == d.bytes && env.disk.mode == d.mode && env.disk.owner == d.owner);
+    }
+    env.disk.mounted = true;   // the Data volume came later
+    assert(opens(kBlob));
+    uint8_t out[kInstallBytes];
+    std::memset(out, 1, sizeof(out));
+    env.disk.owner = 501;
+    assert(!loadSecret(env.disk, out) && Bytes(out, out + sizeof(out)) == Bytes(32));
 }
 
 static void integers() {
@@ -246,5 +321,6 @@ int main() {
     owners();
     refusals();
     constraints();
-    std::puts("PASS: key store reference keys, DER, sealing, owners, constraints and refusals");
+    installation();
+    std::puts("PASS: key store reference keys, DER, sealing, owners, constraints, installation and refusals");
 }
