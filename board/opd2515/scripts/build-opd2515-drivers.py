@@ -3392,6 +3392,7 @@ sources = [
     KITS / 'Opd2515PowerProto.h',
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
+    KITS / 'Opd2515SpeakerTurn.h',
     KITS / 'Opd2515Rproc.h',
     KITS / 'Opd2515WpssProto.h',
     KITS / 'Opd2515RprocProto.h',
