@@ -39,6 +39,7 @@ void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.c
 
 extern kmod_info_t g_kernel_kmod_info;
 
+static volatile uint32_t gPretendBattery;   // s6 pm battery <0|1>
 namespace {
 
 constexpr uint32_t kBattmgrOwner    = 32778u; // 0x800a
@@ -612,6 +613,7 @@ class Opd2515Battery : public IOPMPowerSource {
     // A computer's port gives about 2 W: near the end the battery empties although the cable is in. Then macOS is told that it runs on the
     // battery, so that it warns and sleeps in time.
     uint64_t weakSince = 0;
+    uint64_t pretendAt = 0;
     bool weak = false;
     bool weakSupply(bool plugged, int pct, int ma) {
         const uint64_t now = mach_absolute_time();
@@ -637,13 +639,14 @@ class Opd2515Battery : public IOPMPowerSource {
         const bool present  = !has(1) || vals[1] != 0;
         const bool ownBus   = opd2515_usb_is_own_bus() != 0;
         const bool plugged  = !ownBus && has(10) && vals[10] != 0;
-        const bool ext      = plugged && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
+        const bool pretend  = __atomic_load_n(&gPretendBattery, __ATOMIC_ACQUIRE) != 0u;
+        const bool ext      = plugged && !pretend && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
         const bool full     = has(0) && vals[0] == 4;
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
         const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
-        const bool charging = !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
+        const bool charging = !pretend && !ownBus && ((has(0) && vals[0] == 1) || (ext && !full && fc && ma > 50));
 
         setBatteryInstalled(present);
         setExternalConnected(ext);
@@ -727,6 +730,13 @@ class Opd2515Battery : public IOPMPowerSource {
                                  pct, ext ? 1u : 0u, charging ? 1u : 0u, mv, ma, temp / 100, (temp < 0 ? -temp : temp) % 100);
         }
         updateStatus();
+        if (pretend) {   // and the charger really rests; asked for again before its guard timer gives it back
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - pretendAt, &ns);
+            if (pretendAt == 0 || ns > 100ULL * NSEC_PER_SEC) { pretendAt = mach_absolute_time(); (void)requestChgSuspend(290u); }
+        } else {
+            pretendAt = 0;
+        }
         evalChargeLimitLocked(has(2), ext, static_cast<uint32_t>(pct));
         if (!ext) {
             __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
@@ -1112,6 +1122,13 @@ extern "C" int opd2515_battery_chg_suspend(uint32_t sec) {
         return -19;
     }
     return gBattery->requestChgSuspend(sec);
+}
+
+// Tests with the cable in: macOS is told that there is none.
+extern "C" void opd2515_battery_pretend(int on) {
+    __atomic_store_n(&gPretendBattery, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!on && gBattery) gBattery->requestChgResume();
+    sm8845_usbcon_printf("\r\n[bat] pretending to run on battery: %d\r\n", on);
 }
 
 extern "C" void opd2515_battery_chg_resume(void) {

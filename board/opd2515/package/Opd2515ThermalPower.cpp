@@ -69,6 +69,7 @@ uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
 int  opd2515_battery_chg_suspend(uint32_t sec);
+void opd2515_battery_pretend(int on);
 void opd2515_battery_chg_resume(void);
 void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
@@ -2385,6 +2386,10 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
         const char *p = arg + 14;
         uint32_t sec = parseU32(p);
         dispatchStage7(kCmdBattSuspend, sec ? sec : 35u);
+        return 1;
+    }
+    if (strcmp(arg, "pm battery 1") == 0 || strcmp(arg, "pm battery 0") == 0) {
+        opd2515_battery_pretend(arg[11] == '1');
         return 1;
     }
     if (strcmp(arg, "pm chg_resume") == 0) {

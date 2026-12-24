@@ -1,0 +1,30 @@
+The USB console comes back by itself after a deep sleep: a configured link without frames for 2 s is connected again.
+
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2142,6 +2142,7 @@
+ 	uint64_t uncfg_since = 0;
+ 	uint64_t susp_since = 0;
+ 	uint64_t last_reconn_us = 0;
++	uint64_t still_since = 0;
+ 	uint32_t last_soffn = 0;
+ 
+ 	while (os_atomic_load(&u.state, acquire) == S_RUN ||
+@@ -2246,6 +2247,17 @@
+ 					}
+ 				} else {
+ 					susp_since = 0;
++					/* Link up but no more frames from the host: a deep sleep took the PHY's clock. */
++					if (lnkst != 0u || soffn != last_soffn) {
++						still_since = 0;
++					} else if (still_since == 0) {
++						still_since = now;
++					} else if (now - still_since >= 2000000ULL &&
++					    (last_reconn_us == 0 || now - last_reconn_us >= 10000000ULL)) {
++						still_since = 0;
++						last_reconn_us = now;
++						usbcon_soft_reconnect("frames stopped");
++					}
+ 					last_soffn = soffn;
+ 				}
+ 			}

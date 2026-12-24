@@ -61,7 +61,10 @@ int  opd2515_qmp_send(const char *msg);
 int  opd2515_qmp_send_asleep(const char *msg, uint32_t us);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
+int opd2515_bt_sleep(int sleeping);
 int opd2515_usb_console_sleep(int rest);
+void opd2515_bt_get_hwmon(uint8_t *up, uint8_t *open, uint8_t *failed, uint8_t *ibsOn, uint32_t *ibsPct, uint32_t *cmds, uint32_t *evts, uint32_t *drops,
+                          uint32_t *scoTx, uint32_t *scoRx);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
 int opd2515_dispcold_line(char *out, size_t cap);
@@ -119,8 +122,9 @@ volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8
 volatile uint32_t gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux, gUfsHold;   // what is stopped in the storage controller; hold = no restart when it is lost
 volatile int32_t gUfsRc[2] = {1, 1};
 volatile uint32_t gUfsLink;
-volatile uint32_t gUsbRest;     // the serial console's USB device is stopped for the sleep
+volatile uint32_t gUsbRest = 1u;     // the serial console's USB device is stopped for the sleep
 volatile int32_t gUsbRc[2];
+volatile int32_t gBtRc;
 volatile int32_t gGpuRc = 1;     // the GPU's vote for memory bandwidth: 0 given back, 1 was gone already
 volatile int32_t gAudioRc;       // 0 = the audio chain rested before the last sleep
 
@@ -466,7 +470,15 @@ constexpr RailVote kRailVotes[] = {
 // rebuilt after (Opd2515DispCold.cpp); when that is refused the rail keeps its level.
 uint32_t gDispOff = 1u;   // slp disp, boot-arg opd-sleep-disp
 int gDispRc[2] = {1, 1};   // stored before the last sleep, rebuilt after it
+// C1A_E0 is rfclka1, the reference clock of the Bluetooth and Wi-Fi chip. Without it for a minute the Bluetooth controller never answers
+// again and bluetoothd restarts for good, so it stays while that controller is up.
+uint32_t gBtClock = 1u;    // slp btclk
 volatile uint32_t gVotesByHand;   // the console changed the table
+bool btUp(void) {
+    uint8_t up = 0u;
+    opd2515_bt_get_hwmon(&up, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    return up != 0u;
+}
 void fillVotes(void) {
     if (gDepth != 3u || gVotesByHand) return;
     opd2515_rpmh_sleep_votes_clear();
@@ -478,6 +490,7 @@ void fillVotes(void) {
     }
     for (const RailVote &v : kRailVotes) {
         if (strcmp(v.name, "mmcx.lvl") == 0 && gDispRc[0] != 0) continue;
+        if (gBtClock != 0u && strcmp(v.name, "C1A_E0") == 0 && btUp()) continue;
         if (opd2515_rpmh_sleep_vote_add(v.name, v.off, v.sleep, v.wake) < 0) IOLog("opd2515 sleep: no vote for %s\n", v.name);
     }
     (void)opd2515_rpmh_sleep_votes_wake_as_before();
@@ -529,6 +542,7 @@ void goDown(void) {
     __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
     opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
     gAudioRc = opd2515_audio_sleep(1);
+    gBtRc = opd2515_bt_sleep(1);
     IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
     gParkRc = gGpuPark && gDepth >= 3u ? opd2515_gpu_park(1, 600u) : 1;
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
@@ -555,6 +569,7 @@ void comeUp(const char *how) {
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
     if (slept && root) root->requestUserActive(root, person ? "opd2515 power key" : "opd2515 wake timer");
     if (slept && person) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
     IOLog("opd2515 sleep: woke by %s after %llu ms (slept=%d, %s)\n", wokeBy(reason), counterMs(armcpu_sleep_stats.asleep_ticks), slept, how);
@@ -767,6 +782,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (gWdtVa) sm8845_usbcon_printf("[slp] soc watchdog: en=0x%x sts=0x%x bark=0x%x bite=0x%x\r\n", rd32(gWdtVa, kWdtEn), rd32(gWdtVa, kWdtSts),
                                          rd32(gWdtVa, kWdtBark), rd32(gWdtVa, kWdtBite));
         sm8845_usbcon_printf("[slp] guard=%u armed=%u rc=%d\r\n", gGuard, gGuardArmed, gGuardRc);
+    } else if (strcmp(what, "btclk") == 0) {
+        if (a[0]) gBtClock = a[0] == '1' ? 1u : 0u;
+        sm8845_usbcon_printf("\r\n[slp] bluetooth clock stays in sleep: %u, pins held rc=%d\r\n", gBtClock, gBtRc);
     } else if (strcmp(what, "usb") == 0) {
         if (a[0]) gUsbRest = a[0] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[slp] usb console rests in sleep: %u, last stop=%d start=%d\r\n", gUsbRest, gUsbRc[0], gUsbRc[1]);
@@ -896,7 +914,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         }
         sm8845_usbcon_printf("[slp] %u votes\r\n", n);
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | drain | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes | last]\r\n");
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [mon cxpc|aoss|off | vx | cx | ddr | freq | sample [0|1] | poll [ms] | alarm [s] | drain | sweep [from to] | peek <phys> [words] | raw <off> | wdt | ufs [groups] [hold] | usb [0|1] | btclk [0|1] | crash [now] | rd <res> [off] | vote <res>[+off] <sleep> <wake> | vote clear | votes | last]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
 }

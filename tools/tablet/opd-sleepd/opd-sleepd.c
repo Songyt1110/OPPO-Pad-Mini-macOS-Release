@@ -18,10 +18,12 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <libproc.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -147,6 +149,21 @@ static int lit(uint32_t *state, double since, int dry) {
     return screenWait(was, 5000, state);
 }
 
+// opd-unlockd stops audiomxd (SIGSTOP) while the login window spins it. A media player then waits for audiomxd inside its answer to "going to
+// sleep", and the system waits 30 s for the player. So it runs again just before; opd-unlockd notices that by itself.
+static void freeAudio(void) {
+    pid_t pids[4096];
+    const int n = proc_listallpids(pids, sizeof(pids));
+    for (int i = 0; i < n; ++i) {
+        struct proc_bsdinfo bi;
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != (int)sizeof(bi)) continue;
+        if (strcmp(bi.pbi_comm, "audiomxd") != 0 || bi.pbi_status != SSTOP) continue;
+        kill(pids[i], SIGCONT);
+        usleep(1500000);
+        return;
+    }
+}
+
 int main(int argc, char **argv) {
     uint32_t grace = 10, again = 30, state = 0;
     int ac = 0, dry = 0, c;
@@ -181,6 +198,7 @@ int main(int argc, char **argv) {
             if (!ac && !onBattery()) { say("stays awake", "external power"); continue; }
             if (busy(0, who, sizeof(who))) { say("stays awake", who); continue; }
             if (dry) { say("would sleep", ""); continue; }
+            freeAudio();
             say("sleep", "");
             const IOReturn rc = IOPMSleepSystem(pm);
             if (rc != kIOReturnSuccess) { snprintf(who, sizeof(who), "0x%x", rc); say("refused", who); continue; }

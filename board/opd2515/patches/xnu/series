@@ -57,3 +57,5 @@
 0060-opd2515-kqueue-owner-probe.patch
 0061-opd2515-work-interval-privilege.patch
 0062-opd2515-work-interval-thread-group.patch
+0063-opd2515-sleep-late-clients.patch
+0064-opd2515-usbcon-frames-stopped.patch

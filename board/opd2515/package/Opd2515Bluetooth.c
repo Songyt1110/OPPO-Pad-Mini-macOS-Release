@@ -155,6 +155,8 @@ static uint8_t          gScoSplitBuf[64];
 /* Transport / cdev statistics */
 static volatile uint32_t gStatOpens = 0u, gStatQbtReads = 0u;
 static volatile uint32_t gStatRxBytes = 0u, gStatTxBytes = 0u;
+static uint32_t gRxRestarts = 0u;
+static volatile uint32_t gRestAsk, gRested;
 static volatile uint32_t gStatRxDrops = 0u, gStatRfrHold = 0u, gStatTxFail = 0u;
 static uint32_t gLastActivityMs = 0u;
 
@@ -1600,10 +1602,84 @@ static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
     if ((gTxLen == 0u || hostTxPaused) && !gBootReq && !gStopReq && !gResetReq && !gNvmDumpReq &&
-        !gScanReq && gScoFcReq < 0 && !gFreshClient && !gTxGuard.recover_pending) {
+        !gScanReq && gRestAsk == 0u && gScoFcReq < 0 && !gFreshClient && !gTxGuard.recover_pending) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
     lck_mtx_unlock(gBtLock);
+}
+
+/* ---- Platform sleep ----
+ * While the serial engine loses its power the lines it drives (TX, RFR) are not defined. The controller takes that for bytes and answers nothing
+ * after the wake. So both are plain outputs held high for the sleep (TX idle, "do not send"), as Android's sleep pin state. */
+static uint32_t gRestPins = 2u;                 /* bt rest <0|1|2>: 1 = lines held, 2 = controller switched off and started again after */
+static uint32_t gWokeAtMs = 0u;
+static bool gWokeWatch = false;
+static uint32_t gWakeRecover = 0u;
+
+static void bt_pin_hold(unsigned i, bool hold, uint32_t pull) {
+    uint32_t cfg = bt_rd32(gPads[i], 0x00u) & ~0x3ffu;
+    if (hold) {
+        bt_wr32(gPads[i], 0x04u, 2u);
+        bt_wr32(gPads[i], 0x00u, cfg | (1u << 9) | 3u);   /* function 0, output, pull up */
+    } else {
+        bt_wr32(gPads[i], 0x00u, cfg | (1u << 2) | pull);
+    }
+    (void)bt_rd32(gPads[i], 0x00u);
+}
+
+/* Worker thread only. Returns after the wake. */
+static void bt_rest_worker(void) {
+    const bool up = gCtrlUp && gHwReady && gRestPins == 1u;
+    if (gCtrlUp && gHwReady && gRestPins == 2u) {
+        lck_mtx_lock(gBtLock);
+        gCtrlUp = false;
+        lck_mtx_unlock(gBtLock);
+        bt_hw_shutdown();
+        __atomic_store_n(&gRested, 1u, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) IOSleep(10);
+        bt_hw_recover("started again after a sleep", true);
+        __atomic_store_n(&gRested, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (up) {
+        bt_pin_hold(1u, true, 0u);              /* RFR: the controller stops sending */
+        for (unsigned k = 0; k < 20u; ++k) {    /* what it had begun */
+            while (bt_rd32(gSe, 0x804u) & 0x1ffffffu) pump_chip_feed_byte(NULL, (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu));
+            IODelay(100);
+        }
+        if (gIbs.on && gIbs.tx == 2u) {
+            ibs_tx1_cb(NULL, OPD_BT_IBS_SLEEP_IND);
+            gIbs.tx = 0u;
+            gIbs.slp_out++;
+        }
+        IODelay(100);
+        bt_pin_hold(2u, true, 0u);              /* TX */
+    }
+    __atomic_store_n(&gRested, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) IOSleep(10);
+    if (up) {
+        if ((bt_rd32(gSe, 0x40u) & (1u << 12)) == 0u) {
+            bt_wr32(gSe, 0x648u, 0xffffffffu);
+            bt_wr32(gSe, 0x630u, 1u << 27);     /* S_START_READ */
+            gRxRestarts++;
+        }
+        bt_pin_hold(2u, false, 3u);
+        IODelay(50);
+        bt_pin_hold(1u, false, 1u);
+        gWokeAtMs = bt_now_ms();
+        gWokeWatch = true;
+    }
+    __atomic_store_n(&gRested, 0u, __ATOMIC_RELEASE);
+}
+
+/* From the sleep code: 1 before the processors stop, 0 after the wake. */
+int opd2515_bt_sleep(int sleeping) {
+    __atomic_store_n(&gRestAsk, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!sleeping) return 0;
+    if (!gBtLock) return -1;
+    wakeup(&gWorkerWake);
+    for (unsigned k = 0; k < 150u && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
+    return __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) != 0u ? 0 : -110;
 }
 
 static void bt_worker_thread(void *arg, wait_result_t wr) {
@@ -1644,6 +1720,16 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
 
     uint8_t tmp[256];
     for (;;) {
+        if (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) bt_rest_worker();
+        if (gWokeWatch && gCtrlUp) {
+            if (gIbsEnable && !gIbs.on) {       /* it did not answer since the wake: start it again, bluetoothd is told */
+                gWokeWatch = false;
+                gWakeRecover++;
+                bt_hw_recover("silent after a sleep", true);
+                continue;
+            }
+            if ((uint32_t)(bt_now_ms() - gWokeAtMs) > 120000u) gWokeWatch = false;
+        }
         if (gNvmDumpReq) {
             gNvmDumpReq = false;
             bt_dump_orne_nvm();
@@ -1705,6 +1791,14 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bool busy = false;
             bool rfrHeld = false;
             uint32_t now = bt_now_ms();
+
+            /* 0. A deep sleep can end the UART's receive command (seen 2026-12-23: GENI_STATUS 0, S_CMD_DONE set). The controller then
+             * talks to nobody: no WAKE_ACK, HCI commands time out, bluetoothd restarts for good. Start receiving again. */
+            if ((bt_rd32(gSe, 0x40u) & (1u << 12)) == 0u) {
+                bt_wr32(gSe, 0x648u, 0xffffffffu);
+                bt_wr32(gSe, 0x630u, 1u << 27); /* S_START_READ */
+                if (gRxRestarts++ < 8u) sm8845_usbcon_printf("\r\n[bt] UART receive had stopped, started again (#%u)\r\n", gRxRestarts);
+            }
 
             /* 1. Drain UART RX FIFO -> chip H4 parser -> /dev/cu.BLTH (with HW RFR backpressure!) */
             if (rx_free_space() >= OPD_BT_PKT_MAX) {
@@ -1887,9 +1981,9 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x rxRestarts=%u wakeRecover=%u\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRxRestarts, gWakeRecover);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
@@ -1921,6 +2015,10 @@ static int cmd_bt(const char *line) {
         gResetReq = true;
         wakeup(&gWorkerWake);
         sm8845_usbcon_printf("\r\n[bt] hardware reset requested\r\n");
+        return 1;
+    } else if (strcmp(arg, "rest 0") == 0 || strcmp(arg, "rest 1") == 0 || strcmp(arg, "rest 2") == 0) {
+        gRestPins = (uint32_t)(arg[5] - '0');
+        sm8845_usbcon_printf("\r\n[bt] in sleep: %u (1 lines held, 2 switched off)\r\n", gRestPins);
         return 1;
     } else if (strcmp(arg, "nvm") == 0) {
         gNvmDumpReq = true;

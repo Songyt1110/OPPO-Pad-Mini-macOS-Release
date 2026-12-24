@@ -1,0 +1,29 @@
+Say on the console which client let a sleep wait until the time ran out.
+
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -6216,6 +6216,8 @@
+ 	return tellClientsWithResponse( kIOMessageDeviceWillPowerOff );
+ }
+ 
++extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
++
+ //*********************************************************************************
+ // cleanClientResponses
+ //
+@@ -6309,6 +6311,15 @@
+ IOService::cleanClientResponses( bool logErrors )
+ {
+ 	if (logErrors && fResponseArray) {
++		if (IS_ROOT_DOMAIN && fNotifyClientArray) {
++			for (unsigned int i = 0; i < fResponseArray->getCount(); i++) {
++				OSObject * client = fNotifyClientArray->getObject(i);
++				if (fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL) {
++					sm8845_usbcon_printf("\r\n[pm] sleep: no answer in 30 s from %s\r\n",
++					    getPMRootDomain()->getNotificationClientName(client));
++				}
++			}
++		}
+ 		if (fNotifyClientArray) {
+ 			IOPMInterestContext context;
+ 
