@@ -162,12 +162,18 @@ static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialP
     st.updates = 0u;
 }
 
-// Under-OLED emission leakage compensation:
-// Stock Android dumpsys_sensorservice measured ~65 lux leakage at DBV 1385 (~40% pct -> ~1.6 lux/pct).
+// Under-OLED emission leakage compensation. The brightness percentage is linear in
+// DBV and panel light grows with its 2.2 power. 129 lux at 100% fits readings on
+// OPD2515 at 20/40/60/80% (5/18/42/79 lux). It varies with what the screen shows.
+static inline int32_t oledLeakMilliLux(uint32_t oledPct) {
+    static const int32_t kLeak[11] = { 0, 813, 3740, 9120, 17160, 28070, 41930, 58860, 78950, 102300, 129000 };
+    if (oledPct >= 100u) return kLeak[10];
+    const uint32_t i = oledPct / 10u;
+    return kLeak[i] + (kLeak[i + 1u] - kLeak[i]) * static_cast<int32_t>(oledPct % 10u) / 10;
+}
 static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledPct) {
     if (rawMilliLux <= 0) return 0;
-    const int32_t leakMilli = static_cast<int32_t>(oledPct) * 1600; // 1.6 lux per %
-    const int32_t comp = rawMilliLux - leakMilli;
+    const int32_t comp = rawMilliLux - oledLeakMilliLux(oledPct);
     return comp > 0 ? comp : 0;
 }
 
