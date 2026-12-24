@@ -1597,13 +1597,17 @@ static struct sysctl_oid gOidQbtFirmware = {
 };
 
 /* ---- Background worker & H4 pump thread ---- */
+static OpdBtWork bt_work_locked(void) {
+    return (OpdBtWork){ .ctrl_up = gCtrlUp, .boot = gBootReq, .stop = gStopReq, .scan = gScanReq, .le_test = gLeTestReq, .sco_flow = gScoFcReq };
+}
+
 static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     struct timespec ts;
     ts.tv_sec = (long)(ms / 1000u);
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
-    if ((gTxLen == 0u || hostTxPaused) && !gBootReq && !gStopReq && !gResetReq && !gNvmDumpReq &&
-        !gScanReq && gRestAsk == 0u && gScoFcReq < 0 && !gFreshClient && !gTxGuard.recover_pending) {
+    const OpdBtWork w = bt_work_locked();
+    if (!opd_bt_work_waits(&w, gTxLen, hostTxPaused) && !gResetReq && !gNvmDumpReq && gRestAsk == 0u && !gFreshClient && !gTxGuard.recover_pending) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
     lck_mtx_unlock(gBtLock);
@@ -1782,16 +1786,14 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             wakeup((void *)&gCtrlUp);
             lck_mtx_unlock(gBtLock);
         }
-        /* A request for what is the case already is done. Left standing it keeps bt_worker_sleep_ms from ever sleeping: bluetoothd reads
-         * kern.qbt_power_on while the controller is started again after a deep sleep, and that boot request took a whole core until the next
-         * restart (2026-12-24). */
         lck_mtx_lock(gBtLock);
-        if (gCtrlUp) {
-            gBootReq = false;
-        } else {
-            gStopReq = gScanReq = gLeTestReq = false;
-            gScoFcReq = -1;
-        }
+        OpdBtWork w = bt_work_locked();
+        opd_bt_work_drop_done(&w);
+        gBootReq = w.boot;
+        gStopReq = w.stop;
+        gScanReq = w.scan;
+        gLeTestReq = w.le_test;
+        gScoFcReq = w.sco_flow;
         lck_mtx_unlock(gBtLock);
         if (gScanReq && gCtrlUp) {
             gScanReq = false;

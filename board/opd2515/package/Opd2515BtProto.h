@@ -442,6 +442,30 @@ static inline void opd_bt_txguard_end_recovery(OpdBtTxGuard *g, bool ok) {
     }
 }
 
+/* ---- What the worker thread has been asked to do ----
+ * It must not sleep while something waits that it can do, and must not stay awake for something it cannot: that costs a whole core. */
+typedef struct {
+    bool ctrl_up;
+    bool boot, stop, scan, le_test;
+    int  sco_flow;                      /* -1 = nothing asked */
+} OpdBtWork;
+
+/* Drops what is the case already or cannot be done now. bluetoothd reads kern.qbt_power_on while the controller is started again after a deep
+ * sleep; that boot request came too late, nobody took it back, and the worker never slept again until the next restart (2026-12-24). */
+static inline void opd_bt_work_drop_done(OpdBtWork *w) {
+    if (w->ctrl_up) {
+        w->boot = false;
+    } else {
+        w->stop = w->scan = w->le_test = false;
+        w->sco_flow = -1;
+    }
+}
+
+/* le_test is not looked at: it may wait for the radio (gHwReady), and the worker looks again after each sleep. */
+static inline bool opd_bt_work_waits(const OpdBtWork *w, uint32_t tx_len, bool tx_paused) {
+    return (tx_len != 0u && !tx_paused) || w->boot || w->stop || w->scan || w->sco_flow >= 0;
+}
+
 /* ---- 3. H4 framing helpers & stream framers ---- */
 static inline uint32_t opd_bt_h4_hdr_len(uint8_t type) {
     switch (type) {

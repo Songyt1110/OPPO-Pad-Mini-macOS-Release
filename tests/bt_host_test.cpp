@@ -880,9 +880,27 @@ void test_legacy_le_refused_reset() {
     txpower(0x0c, 4000u + OPD_BT_LE_RESETS_FORGET_MS); assert(opd_bt_le_refused_take(&e, 4000u + OPD_BT_LE_RESETS_FORGET_MS));
 }
 
+// Whatever is asked for in whatever state: after the worker has looked, only what it can do now keeps it awake, and nothing doable is lost.
+void test_requests_never_keep_the_worker_awake_for_nothing() {
+    for (uint32_t bits = 0; bits < 64u; ++bits) {
+        OpdBtWork w = {};
+        w.ctrl_up = bits & 1u; w.boot = bits & 2u; w.stop = bits & 4u; w.scan = bits & 8u; w.le_test = bits & 16u; w.sco_flow = (bits & 32u) ? 1 : -1;
+        const OpdBtWork asked = w;
+        opd_bt_work_drop_done(&w);
+        const bool doable = asked.ctrl_up ? (asked.stop || asked.scan || asked.sco_flow >= 0) : asked.boot;
+        assert(opd_bt_work_waits(&w, 0u, false) == doable);
+        assert(w.ctrl_up == asked.ctrl_up);
+        if (asked.ctrl_up) assert(w.stop == asked.stop && w.scan == asked.scan && w.le_test == asked.le_test && w.sco_flow == asked.sco_flow);
+        else assert(w.boot == asked.boot);
+    }
+    OpdBtWork idle = {}; idle.sco_flow = -1;
+    assert(opd_bt_work_waits(&idle, 12u, false) && !opd_bt_work_waits(&idle, 12u, true) && !opd_bt_work_waits(&idle, 0u, false));
+}
+
 } // namespace
 
 int main() {
+    test_requests_never_keep_the_worker_awake_for_nothing();
     test_rampatch_container_retry();
     test_nvm_patcher();
     test_nvm_iterator();
