@@ -239,6 +239,9 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t pdoReq = 0;
     uint32_t pdoCache[opd2515_fastchg::kPpsMaxPdos];
     uint32_t pdoCount = 0, pdoVmax = 0, pdoImax = 0, pdoValid = 0;
+    static constexpr uint32_t kSaidProps = 128u;    // printed last, per property
+    int32_t soccpSaid[kSaidProps] = {};
+    bool soccpSaidOnce[kSaidProps] = {};
     volatile uint32_t lastSoccpProp = 0xffffffffu;
     volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
     int32_t  oemTempCentiC = 0;
@@ -783,11 +786,13 @@ struct Opd2515Battery : BatteryPollFixture {
         }
         if (type != kTypeRequest || op == kOpNotifyReq) return;
         if (op == opd2515_fastchg::kOpPpsReadBuf) {
+            const uint32_t was = pdoCount * 1000003u + pdoVmax * 1009u + pdoImax;
             if (opd2515_fastchg::parsePpsReadBufResp(msg, len, pdoCache, &pdoCount, &pdoVmax, &pdoImax)) {
                 __atomic_store_n(&pdoValid, 1u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&pdoSeq, 1u, __ATOMIC_ACQ_REL);
-                sm8845_usbcon_printf("[bat] PDO reply op=0x10004 len=%u cnt=%u vmax=%u imax=%u\r\n",
-                                     len, pdoCount, pdoVmax, pdoImax);
+                if (was != pdoCount * 1000003u + pdoVmax * 1009u + pdoImax)
+                    sm8845_usbcon_printf("[bat] PDO reply op=0x10004 len=%u cnt=%u vmax=%u imax=%u\r\n",
+                                         len, pdoCount, pdoVmax, pdoImax);
             }
             return;
         }
@@ -810,7 +815,14 @@ struct Opd2515Battery : BatteryPollFixture {
                 }
                 __atomic_add_fetch(&oemGetSeq, 1u, __ATOMIC_ACQ_REL);
             }
-            if (res != 0 || (prop != 7u && prop != 8u && prop != 16u && prop != kPropUsbIn && prop != 67u)) {
+            // The charging thread asks every few hundred milliseconds: only what is new is worth a line.
+            const bool routine = res == 0 && (prop == 7u || prop == 8u || prop == 16u || prop == kPropUsbIn || prop == 67u);
+            const int32_t said = (res != 0) ? (0x40000000 ^ res) : val;
+            if (!routine && (prop >= kSaidProps || !soccpSaidOnce[prop] || soccpSaid[prop] != said)) {
+                if (prop < kSaidProps) {
+                    soccpSaidOnce[prop] = true;
+                    soccpSaid[prop] = said;
+                }
                 sm8845_usbcon_printf("[bat] RO reply op=0x301 prop=%u res=%d val=%d (0x%x) len=%u\r\n",
                                      prop, res, val, static_cast<uint32_t>(val), len);
             }

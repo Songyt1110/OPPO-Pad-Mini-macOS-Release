@@ -64,6 +64,7 @@ AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
+UFCS_HOST_TEST_CPP = ROOT / "tests/ufcs_host_test.cpp"
 SMC_HOST_TEST_CPP = ROOT / "tests/smc_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
@@ -719,6 +720,7 @@ def gate_c_host_unit_test(
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
+        ("ufcs_host_test", UFCS_HOST_TEST_CPP),
         ("smc_host_test", SMC_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),

@@ -173,7 +173,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
         code="I",
         slug="peripherals",
         title="USB-C xHCI/ECM, DisplayPort Alt Mode, FastChg & Stylus/Pen Charger",
-        path_regex=r"Opd2515(Usb|Xhci|Ethernet|Dp|Aux|FastChg|PenChg|Stylus)|tests/(usb_host_test|dp_host_test|aux_host_test|fastchg_host_test|penchg_host_test|stylus_host_test)",
+        path_regex=r"Opd2515(Usb|Xhci|Ethernet|Dp|Aux|FastChg|Ufcs|PenChg|Stylus)|tests/(usb_host_test|dp_host_test|aux_host_test|fastchg_host_test|ufcs_host_test|penchg_host_test|stylus_host_test)",
         l0_commands=(
             ("public_gate_c_check", (sys.executable, "scripts/preflight_audit.py", "--public", "--gate-c-only")),
         ),

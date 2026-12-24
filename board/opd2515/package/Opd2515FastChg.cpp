@@ -26,6 +26,7 @@
 
 #include "Opd2515PowerProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515UfcsProto.h"
 #include "Opd2515DpProto.h"
 
 extern "C" {
@@ -416,6 +417,7 @@ struct FastChgState {
     volatile uint32_t full = 0u;           // charged as far as fast charging goes
     volatile uint32_t txFails = 0u, garbled = 0u, maxGapMs = 0u, maxAnswerUs = 0u;
     volatile int32_t contact = -1;
+    volatile uint32_t ufcsAsk = 0u;        // "s6 chg ufcs": the worker asks the adapter once
     volatile uint64_t settleUntilMs = 0ULL;
     uint8_t capHold = 61u;                 // svoocHoldThermalCap
     uint32_t ppsReqMv = 0u;
@@ -440,6 +442,7 @@ struct FastChgState {
     uint8_t adcBuf[10];
     uint8_t statBuf[10];
     uint32_t pdoBuf[kPpsMaxPdos];
+    uint8_t ufcsBuf[opd2515_ufcs::kMaxMsg];
     char traceBuf[kTraceCap];
     uint32_t traceLen = 0u;
     char traceOut[kTraceCap];
@@ -1621,6 +1624,161 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel) {
     safeTeardownSession(exitReason);
 }
 
+// ---- UFCS ----
+// Like the stock driver (oplus_hal_sc8547d.c, ufcs_policy_engine.c): the pump's line driver sends, checks and acknowledges.
+struct UfcsLink {
+    BbI2cBus &bus;
+    uint8_t number = 0u;
+    uint32_t flags = 0u;       // seen and not used yet; reading the registers clears them
+    uint32_t errors = 0u;      // every flag of the session, for the log
+};
+
+__attribute__((noinline))
+bool ufcsWaitFlags(UfcsLink &l, uint32_t want, uint32_t ms) {
+    const uint64_t end = nowMs() + ms;
+    for (;;) {
+        uint8_t f[3] = {};
+        if (l.bus.readBlock(kI2cAddrSc8547, opd2515_ufcs::kRegFlag1, f, 3u) != 0) return false;
+        const uint32_t now = opd2515_ufcs::flagWord(f[0], f[1], f[2]);
+        l.flags |= now;
+        l.errors |= now;
+        if ((l.flags & want) != 0u) return true;
+        if (nowMs() >= end) return false;
+        IOSleep(1);
+    }
+}
+
+__attribute__((noinline))
+bool ufcsCtrl1(UfcsLink &l, uint8_t mask, uint8_t value) {
+    uint8_t v = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, &v) != 0) return false;
+    return l.bus.writeReg8(kI2cAddrSc8547, opd2515_ufcs::kRegCtrl1, static_cast<uint8_t>((v & ~mask) | value)) == 0;
+}
+
+// True when the adapter has acknowledged it.
+__attribute__((noinline))
+bool ufcsSend(UfcsLink &l, uint32_t len) {
+    using namespace opd2515_ufcs;
+    IOSleep(kBetweenMs);
+    (void)ufcsWaitFlags(l, 0u, 0u);                       // old flags away
+    l.flags &= kFlagDataReady;
+    if (l.bus.writeReg8(kI2cAddrSc8547, kRegTxLen, static_cast<uint8_t>(len)) != 0) return false;
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (l.bus.writeReg8(kI2cAddrSc8547, static_cast<uint8_t>(kRegTxBuf + i), gFc.ufcsBuf[i]) != 0) return false;
+    }
+    if (!ufcsCtrl1(l, kCtrl1Send, kCtrl1Send)) return false;
+    l.number = static_cast<uint8_t>((l.number + 1u) & 15u);
+    const bool heard = ufcsWaitFlags(l, kFlagSent | kFlagAckTimeout | kFlagSendFail | kFlagHardReset | kFlagConflict, kAnswerMs);
+    const bool ok = heard && (l.flags & kFlagSent) != 0u && (l.flags & (kFlagAckTimeout | kFlagSendFail | kFlagHardReset | kFlagConflict)) == 0u;
+    if (!ok) traceAppendLine("UFCS send %02x failed: flags=0x%x", gFc.ufcsBuf[2], l.flags);
+    return ok;
+}
+
+// The next message into ufcsBuf.
+__attribute__((noinline))
+bool ufcsReceive(UfcsLink &l, opd2515_ufcs::Msg &m, uint32_t ms) {
+    using namespace opd2515_ufcs;
+    if (!ufcsWaitFlags(l, kFlagDataReady | kFlagHardReset, ms) || (l.flags & kFlagHardReset) != 0u) return false;
+    l.flags &= ~kFlagDataReady;
+    uint8_t len = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, kRegRxLen, &len) != 0) return false;
+    if (len > kMaxMsg) len = static_cast<uint8_t>(kMaxMsg);
+    if (len == 0u || l.bus.readBlock(kI2cAddrSc8547, kRegRxBuf, gFc.ufcsBuf, len) != 0) return false;
+    const bool ok = parse(gFc.ufcsBuf, len, m);
+    const uint8_t *b = gFc.ufcsBuf;
+    traceAppendLine("UFCS got %u: %02x%02x %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%s", len, b[0], b[1], b[2], b[3], b[4], b[5],
+                    b[6], b[7], b[8], b[9], b[10], b[11], ok ? "" : " (not understood)");
+    return ok;
+}
+
+__attribute__((noinline))
+bool ufcsAsk(UfcsLink &l, uint8_t command, uint8_t answer, opd2515_ufcs::Msg &m) {
+    if (!ufcsSend(l, opd2515_ufcs::buildCtrl(gFc.ufcsBuf, l.number, command))) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!ufcsReceive(l, m, opd2515_ufcs::kAnswerMs)) break;
+        if (m.type == opd2515_ufcs::kTypeData && m.command == answer) return true;
+    }
+    traceAppendLine("UFCS question %02x without an answer: flags=0x%x", command, l.errors);
+    return false;
+}
+
+// D+/D- to the pump, handshake, and the fastest speed at which a ping is acknowledged.
+__attribute__((noinline))
+bool ufcsConnect(UfcsLink &l) {
+    using namespace opd2515_ufcs;
+    uint8_t r07 = 0u;
+    if (l.bus.readReg8(kI2cAddrSc8547, kScRegChgCtrl, &r07) != 0) return false;
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kScRegChgCtrl, static_cast<uint8_t>(r07 | 0x40u));
+    IOSleep(10);
+    sc8547InitDevice(l.bus, false);
+    // Both lines down for a moment: the adapter forgets what it was doing.
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegDpdm, 0x31u);
+    IOSleep(30);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegDpdm, 0x01u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl1, kCtrl1On);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl2, kCtrl2Clear);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegMask1, 0x01u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegMask2, 0x40u);
+    (void)l.bus.writeReg8(kI2cAddrSc8547, kRegTiming, 0x80u);
+    (void)ufcsWaitFlags(l, 0u, 0u);
+    for (int tries = 0; tries < 2; ++tries) {
+        l.flags = 0u;
+        if (!ufcsCtrl1(l, kCtrl1Handshake, kCtrl1Handshake)) return false;
+        (void)ufcsWaitFlags(l, kFlagHandshakeOk | kFlagHandshakeFail, kHandshakeMs);
+        if ((l.flags & (kFlagHandshakeOk | kFlagHandshakeFail)) == kFlagHandshakeOk) break;
+        traceAppendLine("UFCS no handshake: flags=0x%x", l.flags);
+        if (tries == 1) return false;
+    }
+    for (uint32_t baud = 0u; baud < kBauds; ++baud) {
+        l.flags = 0u;
+        if (!ufcsCtrl1(l, kCtrl1BaudMask, static_cast<uint8_t>(baud << kBaudShift))) return false;
+        if (ufcsSend(l, buildCtrl(gFc.ufcsBuf, l.number, kPing))) {
+            traceAppendLine("UFCS handshake ok, speed %u", 115200u >> baud);
+            return true;
+        }
+    }
+    return false;
+}
+
+// "s6 chg ufcs": what does the adapter offer? The pumps stay off, the voltage stays at 5 V.
+__attribute__((noinline))
+void runUfcsProbe() {
+    using namespace opd2515_ufcs;
+    __atomic_store_n(&gFc.hwTouched, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFc.sessionActive, 1u, __ATOMIC_RELEASE);
+    BbI2cBus mb;
+    const bool bus = mb.begin(kGpioMasterSda, kGpioMasterScl, 2500u);
+    if (bus && was4783SetFastChg(true)) {
+        UfcsLink l{mb};
+        if (ufcsConnect(l)) {
+            Msg m;
+            if (ufcsAsk(l, kGetOutputCaps, kOutputCaps, m)) {
+                Mode modes[kMaxModes];
+                const uint32_t n = parseCaps(m, modes, kMaxModes);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    traceAppendLine("UFCS mode %u: %u..%u mV step %u, %u..%u mA step %u", modes[i].index, modes[i].minMv, modes[i].maxMv,
+                                    modes[i].stepMv, modes[i].minMa, modes[i].maxMa, modes[i].stepMa);
+                }
+            }
+            if (ufcsAsk(l, kGetDeviceInfo, kDeviceInfo, m) && m.len == 8u) {
+                traceAppendLine("UFCS adapter: maker %04x chip %04x hw %04x sw %04x", get16(m.data), get16(m.data + 2), get16(m.data + 4), get16(m.data + 6));
+            }
+            SourceInfo s;
+            if (ufcsAsk(l, kGetSourceInfo, kSourceInfo, m) && parseSourceInfo(m, s)) {
+                traceAppendLine("UFCS adapter: %u mV %u mA, %d C, plug %d C", s.mv, s.ma, s.devC, s.plugC);
+            }
+            (void)ufcsAsk(l, kGetCableInfo, kCableInfo, m);
+            (void)ufcsSend(l, buildCtrl(gFc.ufcsBuf, l.number, kExit));
+        }
+        (void)mb.writeReg8(kI2cAddrSc8547, kRegCtrl1, 0x00u);
+        traceAppendLine("UFCS end, flags of all=0x%x", l.errors);
+    } else {
+        traceAppendLine("UFCS: no way to the pump (bus %u)", bus ? 1u : 0u);
+    }
+    mb.end();
+    safeTeardownSession("ufcs-probe");
+}
+
 __attribute__((noinline))
 void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool tOk, int32_t effTemp,
                       bool screenOn, bool limPaused, uint32_t armedLevel) {
@@ -1721,6 +1879,11 @@ void svoocWorkerEntry(void *, wait_result_t) {
         Opd2515BatteryTelemetry t = {};
         opd2515_battery_get_telemetry(&t);
         if (t.up && t.usbOnline && !isFastChgBlockedByUsbOrDp()) {
+            if (__atomic_exchange_n(&gFc.ufcsAsk, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                runUfcsProbe();
+                IOSleep(1000);
+                continue;
+            }
             int32_t effTemp = t.batCentiC;
             const bool tOk = readEffectiveBatTemp(t, false, &effTemp);
             const bool screenOn = (opd2515_buttons_is_screen_off() == 0);
@@ -2522,6 +2685,10 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
         queryPdoRo();
     } else if (strcmp(sub, "log") == 0) {
         dumpTraceLog();
+    } else if (strcmp(sub, "ufcs") == 0) {
+        const bool runs = __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE) != 0u;
+        if (runs) __atomic_store_n(&gFc.ufcsAsk, 1u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[chg] ufcs: %s\r\n", runs ? "asked, see kern.opd2515_fastchg_log" : "fast charging is off (kern.opd2515_fastchg)");
     } else if (strcmp(sub, "svooc off") == 0) {
         setArmedLevel(0u);
         sm8845_usbcon_printf("\r\n[chg] svooc: OFF (disarmed)\r\n");
@@ -2538,14 +2705,15 @@ extern "C" int opd2515_fastchg_handle_s6_cmd(const char *arg) {
     } else if (strncmp(sub, "soccp ", 6) == 0) {
         const char *p = sub + 6;
         const uint32_t prop = parseU32(p);
-        const int rc = opd2515_battery_soccp_get_ro(prop);
-        sm8845_usbcon_printf("\r\n[chg] soccp RO GET prop=%u (0x%x) send_rc=%d\r\n", prop, prop, rc);
+        int32_t val = 0;
+        const bool ok = fetchSoccpPropRo(prop, &val);
+        sm8845_usbcon_printf("\r\n[chg] soccp RO GET prop=%u (0x%x) -> %s %d (0x%x)\r\n", prop, prop, ok ? "val" : "no answer", val, static_cast<uint32_t>(val));
     } else if (strncmp(sub, "pd ", 3) == 0) {
         const char *p = sub + 3;
         setFixedPdSafe(parseU32(p));
     } else {
         sm8845_usbcon_printf(
-            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
+            "\r\n[chg] usage: s6 chg <probe|adc|dump|pdo|log|ufcs|svooc on [10..61]|svooc off|soccp <prop>|pd <5000|9000|12000>>\r\n");
     }
 
     if (gFc.lock) IOLockUnlock(gFc.lock);
