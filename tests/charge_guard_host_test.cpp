@@ -146,8 +146,10 @@ void testRefused() {
     s.l.plug = true;
     s.l.atLimit = true;
     s.fw.refuse = 1000000;
-    s.steps(20u, 500u);
-    assert(s.fw.got == 5u && keepRefused(s.g.k[kOutput]) && !keepDone(s.g.k[kOutput]));
+    s.step(500u);
+    assert(!guardSettled(s.g));                // worth waiting for before a sleep
+    s.steps(19u, 500u);
+    assert(s.fw.got == 5u && keepRefused(s.g.k[kOutput]) && !keepDone(s.g.k[kOutput]) && guardSettled(s.g));
     s.steps(7200u, 500u);                      // an hour
     assert(s.fw.got >= 5u + 11u && s.fw.got <= 5u + 12u);
     // A new value, a new plug, a firmware that has started again: at once.

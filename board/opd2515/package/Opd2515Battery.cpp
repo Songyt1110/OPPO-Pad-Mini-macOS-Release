@@ -286,6 +286,8 @@ struct Opd2515Battery : BatteryPollFixture {
     bool plugCycle = false;           // only the plug (kPollPlug)
     uint32_t fastCycles = 0u;
     bool cycleAgain = false;          // something happened during a cycle
+    volatile uint32_t wholeAsked = 0u, wholeDone = 0u;   // rounds over all values: asked for, and the last one that began after it and is over
+    uint32_t wholeCycle = 0u;
     bool wasOnline = false, kept = false;
     int32_t wasStatus = -1;
     uint64_t plugWatchUntil = 0ULL;   // nowMs
@@ -740,12 +742,19 @@ public:
         }
         cycleMask = mask;
         plugCycle = mask == kPollPlug;
+        wholeCycle = __atomic_load_n(mask == kPollAll ? &wholeAsked : &wholeDone, __ATOMIC_ACQUIRE);
         if (mask != kPollFast && !wasOnline && !kept) {   // nobody asks for the contact while nothing is plugged in
             cycleMask &= ~(1u << kIdxContact);
             validMask &= ~(1u << kIdxContact);
         }
         cursor = 0;
         pumpNext();
+    }
+
+    // Somebody wants all values as they are now: at once, or right after the round that is under way.
+    void readAnew() {
+        if (cursor < kPollCount) cycleAgain = true;
+        beginCycle();
     }
 
     // "There is VBUS" comes with the plug; "online" only when the charger's type is known. The stock driver goes by the first. An answer that
@@ -782,6 +791,7 @@ public:
         } else if (((validMask >> kIdxOnline) & 1u) != 0u && (vals[kIdxOnline] != 0) != wasOnline) {
             cycleAgain = true;
         }
+        __atomic_store_n(&wholeDone, wholeCycle, __ATOMIC_RELEASE);
         if (cycleAgain) {
             cycleAgain = false;
             beginCycle();
@@ -884,7 +894,7 @@ public:
         if (__atomic_exchange_n(&guardReq, 0u, __ATOMIC_ACQ_REL)) guardCharger();   // the input goes off before the pumps are told of
         pumpFastChgReqs();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
-            if (wasUp && !scanning && !inFlight) beginCycle();
+            readAnew();
             if (wasUp) refreshTimer->setTimeoutMS(refreshPeriod());
         }
         if (__atomic_exchange_n(&plugLookReq, 0u, __ATOMIC_ACQ_REL) && wasUp) onPlugNews(kPlugWoke);
@@ -1523,20 +1533,19 @@ public:
         return k.used && k.want == 0 && opd2515_guard::keepDone(k);
     }
 
-    // Before a sleep, from the power management's thread: all values once more, then until everything set is confirmed; 3 s at most.
+    // Before a sleep, from the power management's thread: all values once more, then until everything set is confirmed or refused; 3 s at most.
     int beforeSleep() {
         if (!wasUp) return wasOnline ? 1 : 0;
-        const uint32_t from = cycles;
         __atomic_store_n(&goingToSleep, 1u, __ATOMIC_RELEASE);
+        const uint32_t ask = __atomic_add_fetch(&wholeAsked, 1u, __ATOMIC_ACQ_REL);
         requestRefresh();
-        bool done = false, again = false;
+        bool read = false, done = false;
         for (unsigned i = 0u; i < 150u && !done; ++i) {
             IOSleep(20);
-            if (cycles != from && !again) { again = true; requestRefresh(); }   // the first may have been under way
-            done = cycles - from >= 2u;
-            for (unsigned k = 0u; k < opd2515_guard::kSettings; ++k) done = done && opd2515_guard::keepDone(guard.k[k]);
+            read = static_cast<int32_t>(__atomic_load_n(&wholeDone, __ATOMIC_ACQUIRE) - ask) >= 0;
+            done = read && opd2515_guard::guardSettled(guard);
         }
-        if (!done) sm8845_usbcon_printf("\r\n[bat] before the sleep: not everything was read or confirmed\r\n");
+        if (!done) sm8845_usbcon_printf("\r\n[bat] before the sleep: %s\r\n", read ? "not every setting is confirmed" : "not everything was read in 3 s");
         return wasOnline || kept ? 1 : 0;
     }
 

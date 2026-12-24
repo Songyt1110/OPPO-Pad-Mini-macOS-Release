@@ -247,6 +247,12 @@ static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t n
     return keepDue(g.k[i], now) && !(session && (i == kVolt || i == kCurr)) && (g.plug || g.k[i].tries < kKeepTries);
 }
 
+// Nothing more to wait for: confirmed, or asked for in vain so often that waiting does not help.
+static inline bool guardSettled(const Guard &g) {
+    for (const Keep &k : g.k) if (!keepDone(k) && !keepRefused(k) && (g.plug || k.tries < kKeepTries)) return false;
+    return true;
+}
+
 // ---- Sleep ----
 constexpr uint32_t kChargingSleepS = 300u;   // nobody watches the battery meanwhile, the firmware keeps to the limits set last
 // After how many seconds the sleep ends. planned: set for this sleep already, 0 = no; longest: the user's longest, 0 = none.
