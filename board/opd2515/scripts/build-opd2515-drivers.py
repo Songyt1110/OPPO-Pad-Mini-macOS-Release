@@ -380,6 +380,10 @@ write_if_changed(OUT / 'OriginalLegacyFramebufferABI.h', header)
 #   - hot-tunable differential CPU copy (opd2515_fb_diff_mode)
 nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
 nld_patches = [
+    (
+        '    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}',
+        '    IOReturn setGammaTable(void *table) override {if(primary && !dpout)opd2515_colour_gamma(table);return kIOReturnSuccess;}',
+    ),
     (   # macOS's Night Shift and True Tone: the panel's display block has the matrix (Opd2515DpuProbe.cpp)
         '    // No color matrix hardware either; the compositor\'s matrix is accepted, as the virtual-machine display accepts it.\n'
         '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}',
@@ -393,6 +397,7 @@ nld_patches = [
         'extern "C" {\n'
         'extern volatile uint32_t opd2515_fb_cpu_fence_wait;\n'
         'void opd2515_colour_matrix(const void *,uint32_t,uint32_t);\n'
+        'void opd2515_colour_gamma(const void *);\n'
         'extern volatile uint32_t opd2515_fb_noblank;\n'
         'extern volatile uint32_t opd2515_fb_diff_mode;\n'
         'extern volatile uint32_t opd2515_fb_direct_enable;\n'

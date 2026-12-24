@@ -60,7 +60,22 @@ static void testDim() {
     assert(dimmed(g, 1u).r >= kFloor);
 }
 
+static void testKelvin() {
+    assert(neutral(fromKelvin(0u)) && neutral(fromKelvin(6940u)) && neutral(fromKelvin(9000u)));
+    assert(same(fromKelvin(2610u), Gains{0x8000u, 0x5f5cu, 0x3333u}) && same(fromKelvin(1000u), fromKelvin(2610u)));   // stock table
+    assert(same(fromKelvin(4290u), Gains{0x8000u, 0x73d7u, 0x5c29u}));
+    Gains before = fromKelvin(2610u);
+    for (uint32_t k = 2611u; k <= 7000u; ++k) {
+        const Gains g = fromKelvin(k);
+        assert(g.r == kOne && g.g >= before.g && g.b >= before.b && g.b <= g.g);
+        assert(g.b - before.b < 200u);   // no visible step
+        before = g;
+    }
+    assert(same(both(fromKelvin(3275u), fromKelvin(0u)), fromKelvin(3275u)));
+}
+
 int main() {
+    testKelvin();
     testEncode();
     testMatrix();
     testPlausible();

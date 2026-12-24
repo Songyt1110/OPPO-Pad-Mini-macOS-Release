@@ -322,7 +322,7 @@ static volatile uint32_t gVblankOptIn = 0u; // Hot-Toggle First: default OFF unl
 // bypassed and the matrix ignored, so both switches did nothing. Registers: Linux dpu_hw_dspp.c, OPPO's sde_hw_reg_dma_v1_color_proc.c.
 static IOSimpleLock *gColourLock = nullptr;
 static opd2515_colour::Gains gColourOs = {opd2515_colour::kOne, opd2515_colour::kOne, opd2515_colour::kOne};   // guarded by gColourLock
-static volatile uint32_t gColourDim = 0u, gColourUse = 1u, gColourCalls = 0u, gColourShown = 0u;
+static volatile uint32_t gColourDim = 0u, gColourKelvin = 0u, gColourUse = 1u, gColourCalls = 0u, gColourShown = 0u;
 
 // Taken over with the next frame; a still picture gets one within 100 ms. Again after every rebuild of the display, which leaves the block bypassed.
 static void colourWrite(void) {
@@ -331,7 +331,8 @@ static void colourWrite(void) {
     IOSimpleLockLock(gColourLock);
     if (__atomic_load_n(&gMdssGone, __ATOMIC_ACQUIRE) == 0u) {
         const opd2515_colour::Gains off = {opd2515_colour::kOne, opd2515_colour::kOne, opd2515_colour::kOne};
-        const opd2515_colour::Gains g = opd2515_colour::dimmed(gColourUse ? gColourOs : off, gColourDim);
+        const opd2515_colour::Gains g = opd2515_colour::dimmed(
+            opd2515_colour::both(gColourUse ? gColourOs : off, opd2515_colour::fromKelvin(gColourKelvin)), gColourDim);
         const uint32_t on = opd2515_colour::neutral(g) ? 0u : 1u;
         if (on != 0u || gColourShown != 0u) {   // never touched while nobody asks for it
             for (uint32_t d = 0u; d < 2u; ++d) {
@@ -1243,8 +1244,8 @@ int opd2515DpuUsbconCmd(const char *line) {
         }
         const uint32_t pcc = 0x107700u;
         const bool up = gDir.mdss && !gMdssGone;
-        sm8845_usbcon_printf("\r\n[colour] use=%u calls=%u macOS=0x%04x 0x%04x 0x%04x dim=%u%% shown=%u | block: on=0x%x r=0x%x g=0x%x b=0x%x, second: on=0x%x r=0x%x\r\n", gColourUse,
-                             gColourCalls, gColourOs.r, gColourOs.g, gColourOs.b, gColourDim, gColourShown, up ? mmioRd32(gDir.mdss, pcc) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x10u) : 0u,
+        sm8845_usbcon_printf("\r\n[colour] use=%u calls=%u macOS=0x%04x 0x%04x 0x%04x dim=%u%% kelvin=%u shown=%u | block: on=0x%x r=0x%x g=0x%x b=0x%x, second: on=0x%x r=0x%x\r\n", gColourUse,
+                             gColourCalls, gColourOs.r, gColourOs.g, gColourOs.b, gColourDim, gColourKelvin, gColourShown, up ? mmioRd32(gDir.mdss, pcc) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x10u) : 0u,
                              up ? mmioRd32(gDir.mdss, pcc + 0x20u) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x30u) : 0u, up ? mmioRd32(gDir.mdss, pcc + 0x8000u) : 0u,
                              up ? mmioRd32(gDir.mdss, pcc + 0x8010u) : 0u);
         return 1;
@@ -1729,6 +1730,19 @@ extern "C" void opd2515_colour_matrix(const void *matrix, uint32_t a, uint32_t b
                          v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], g.r, g.g, g.b, matrix && !q ? " NOT UNDERSTOOD" : "");
 }
 
+// The other way macOS may take: a gamma table, 0xc0c bytes (_kern_SetGammaTable), so 3 x 257 numbers. Only noted so far.
+extern "C" void opd2515_colour_gamma(const void *table) {
+    static uint32_t calls = 0u;
+    const uint32_t *w = static_cast<const uint32_t *>(table);
+    if (!w || ++calls > 12u) return;
+    sm8845_usbcon_printf("\r\n[colour] macOS's gamma table, call %u: %08x %08x %08x .. %08x %08x | %08x %08x .. %08x %08x | %08x %08x .. %08x %08x\r\n", calls,
+                         w[0], w[1], w[2], w[128], w[256], w[257], w[258], w[385], w[513], w[514], w[515], w[642], w[770]);
+}
+
+extern "C" void opd2515_colour_kelvin(uint32_t k) {
+    gColourKelvin = k;
+    colourWrite();
+}
 extern "C" void opd2515_colour_dim(uint32_t percent) {
     gColourDim = percent;
     colourWrite();
