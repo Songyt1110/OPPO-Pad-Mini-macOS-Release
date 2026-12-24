@@ -22,6 +22,7 @@
 #include <pexpert/pexpert.h>
 
 #include "Opd2515Gen8Regs.h"
+#include "Opd2515GpuNull.h"
 #include "Opd2515PowerProto.h"
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
@@ -946,6 +947,7 @@ IOBufferMemoryDescriptor *gTableGroups[(kTablesMax + kTablesPerGroup - 1) / kTab
 uint64_t *gTables[kTablesMax] = {};
 uint64_t gTablePa[kTablesMax] = {};
 unsigned gNumTables = 0;
+uint64_t gClientLow = 0;   // the programs' level-1 entry for the first GiB: the kernel's, with zeros at address 0 (Opd2515GpuNull.h)
 
 int tableNew() {
     if (gNumTables >= kTablesMax) return -1;
@@ -1024,6 +1026,21 @@ void gmuMemoryFree() {
         }
     }
     gNumTables = 0;
+    gClientLow = 0;
+}
+
+// After every block is mapped and before the GPU runs: nothing here changes a table that is in use. Three more pages of the group
+// allocator; without them the programs share the kernel's table, as they always did, and an unbound read stays a page fault.
+void nullRangeMake() {
+    const int zeros = tableNew(), leaf = tableNew(), low = tableNew();
+    const int kernelLow = (gTables[0][0] & 1ULL) ? tableOf(gTables[0][0]) : -1;
+    if (zeros < 0 || leaf < 0 || low < 0 || kernelLow < 0) {
+        IOLog("OPD2515-GPU: no page for the zero range; unbound buffers fault\n");
+        return;
+    }
+    opd2515_gpu_null::leafTable(gTables[leaf], gTablePa[zeros], kPteCore | kPteReadOnly | kPteValid);
+    opd2515_gpu_null::clientTable(gTables[low], gTables[kernelLow], gTablePa[leaf] | kPteValid);
+    gClientLow = gTablePa[low] | kPteValid;
 }
 
 __attribute__((noinline))
@@ -1062,6 +1079,7 @@ bool gmuMemoryMake() {
         }
         toMemory(b->va, b->size);
     }
+    nullRangeMake();
     for (unsigned i = 0; i < gNumTables; ++i) {
         toMemory(reinterpret_cast<vm_offset_t>(gTables[i]), kTableBytes);
     }
@@ -2734,6 +2752,25 @@ inline void ringPkt7(uint32_t opcode, uint32_t words) {
     ringPush(makePkt7(opcode, words));
 }
 
+// Service thread: the bank has no interrupt here, so somebody has to look. Reads the fault, counts it and clears it, so that the next
+// one is seen too. The space is the one the ring was in last, not necessarily the one that faulted.
+opd2515_gpu_null::Faults gFaults = {};
+
+void coreFaultLook() {
+    if (gCoreCb < 0 || !smmuReadable()) return;
+    const uint32_t fsr = rd32(gSmmu + smmuCb(0) + kCbFsr);
+    if (!(fsr & kFsrAll)) return;
+    const uint64_t far = (static_cast<uint64_t>(rd32(gSmmu + smmuCb(0) + kCbFar + 4)) << 32) | rd32(gSmmu + smmuCb(0) + kCbFar);
+    const uint32_t fsynr0 = rd32(gSmmu + smmuCb(0) + kCbFsynr0);
+    wr32(gSmmu + smmuCb(0) + kCbFsr, fsr);
+    const uint64_t va = far & ((1ULL << 39) - 1ULL);
+    const opd2515_gpu_null::Fault kind = opd2515_gpu_null::faultKind(va, fsynr0);
+    if (!opd2515_gpu_null::faultNote(gFaults, kind, fsr, va, fsynr0)) return;
+    sm8845_usbcon_printf("\r\n[gpu] CORE SMMU FAULT (live): %s fsr=0x%x far=0x%llx fsynr0=0x%x curSpace=%u | unbound writes=%u reads=%u real=%u more=%u\r\n",
+                         opd2515_gpu_null::faultName(kind), fsr, (unsigned long long)far, fsynr0, gCurSpace,
+                         gFaults.nullWrites, gFaults.nullReads, gFaults.real, gFaults.more);
+}
+
 bool coreFaulted(const char *when) {
     if (gCoreCb < 0 || !smmuReadable()) return false;
     const uint32_t fsr = rd32(gSmmu + smmuCb(0) + kCbFsr);
@@ -4372,7 +4409,6 @@ void runGpuProbe(void *arg, wait_result_t) {
                     (void)opd2515_agx_publish("opd2515-a829");
 
                     // Stay alive permanently serving AGXAccelerator; also runs hot-toggle GPU DCVS (16ms) & 2s watchdog.
-                    uint32_t lastLoggedFsr = 0;
                     uint32_t stallTicks = 0;
                     uint32_t stallFence = 0;
                     uint32_t ipsPoll = 0;
@@ -4420,6 +4456,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                             __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) {
                             gpuIfpcTick();
                         }
+                        coreFaultLook();
 
                         uint64_t nowAbs = mach_absolute_time(), watchNs = 0ULL;
                         if (nowAbs > lastWatchAbs) absolutetime_to_nanoseconds(nowAbs - lastWatchAbs, &watchNs);
@@ -4428,15 +4465,6 @@ void runGpuProbe(void *arg, wait_result_t) {
 
                         if ((++ipsPoll % 5u) == 0u) {
                             (void)opd2515_dump_ws_crash(0);
-                        }
-                        const uint32_t fsr = smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u;
-                        if ((fsr & kFsrAll) && fsr != lastLoggedFsr) {
-                            lastLoggedFsr = fsr;
-                            sm8845_usbcon_printf(
-                                "\r\n[gpu] CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\r\n",
-                                fsr, rd32(gSmmu + smmuCb(0) + kCbFar + 4),
-                                rd32(gSmmu + smmuCb(0) + kCbFar), rd32(gSmmu + smmuCb(0) + kCbFsynr0), gCurSpace);
-                            wr32(gSmmu + smmuCb(0) + kCbFsr, fsr);
                         }
                         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                         const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
@@ -4450,9 +4478,9 @@ void runGpuProbe(void *arg, wait_result_t) {
                                     const uint32_t int0W = gxOnW ? rdG(RBBM_INT_0_STATUS) : 0u;
                                     const uint32_t cpIntW = gxOnW ? rdG(CP_INTERRUPT_STATUS_GLOBAL) : 0u;
                                     sm8845_usbcon_printf(
-                                        "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
+                                        "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x faults=%u/%u/%u curSpace=%u\r\n",
                                         issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
-                                        rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
+                                        rptrW, wptrW, rbbmW, int0W, cpIntW, gFaults.nullWrites, gFaults.nullReads, gFaults.real, gCurSpace);
                                     if (gxOnW) coreDumpState("watchdog");
                                 }
                             } else {
@@ -4642,8 +4670,8 @@ int opd2515_gpu_space_create(uint32_t *space) {
 
     s.l1 = reinterpret_cast<uint64_t *>(baseVa);
     s.l1Pa = basePa;
-    // Share kernel 0..2 GiB (ring, SQE, scratch, pwrup, GMU)
-    s.l1[0] = gTables[0][0];
+    // Share kernel 0..2 GiB (ring, SQE, scratch, pwrup, GMU), with 1 MiB of zeros in front
+    s.l1[0] = gClientLow != 0ULL ? gClientLow : gTables[0][0];
     s.l1[1] = gTables[0][1];
     // Pre-populate L1[4..7] -> 4x L2 tables covering GPU VA [4 GiB, 8 GiB)
     for (unsigned k = 0; k < 4; ++k) {
@@ -5451,6 +5479,9 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gDisplayWatch.fires, __ATOMIC_RELAXED),
             __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE),
             gCcProbeK[0], gCcProbeK[1], gCcProbeK[2], gCcProbeK[3]);
+        sm8845_usbcon_printf("[gpu] faults: zero range %s, writes to unbound buffers=%u, reads refused there=%u, real=%u (last far=0x%llx fsr=0x%x fsynr0=0x%x), with others behind=%u\r\n",
+                             gClientLow != 0ULL ? "on" : "OFF", gFaults.nullWrites, gFaults.nullReads, gFaults.real, (unsigned long long)gFaults.far, gFaults.fsr,
+                             gFaults.fsynr0, gFaults.more);
         return 1;
     }
     if (strncmp(line, "gpu idle_util", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
