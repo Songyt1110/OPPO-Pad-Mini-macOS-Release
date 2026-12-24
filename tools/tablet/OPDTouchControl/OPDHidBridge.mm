@@ -181,6 +181,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint32_t _mode;
     uint32_t _modeSeq;
     uint32_t _lastActionSeq;
+    BOOL _actionSeqKnown;
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
     int32_t  _displayRotDeg;
@@ -843,9 +844,12 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
         if (seq != 0u && seq != _lastActionSeq) {
-            BOOL hadPrev = (_lastActionSeq != 0u);
+            // The first look only notes where the count stands: that gesture was made before this program started (it may have locked the
+            // screen or restarted the control centre) and must not be carried out once more.
+            const BOOL known = _actionSeqKnown;
+            _actionSeqKnown = YES;
             _lastActionSeq = seq;
-            if (hadPrev || seq >= 1u) {
+            if (known) {
                 if (act == opd2515_touch::kGestKeyShowDesktop) {
                     sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
                 } else if (act == opd2515_touch::kGestKeyLaunchpad) {
@@ -860,6 +864,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             }
         }
     }
+    _actionSeqKnown = YES;   // no gesture so far: the next one counts
     if (aRef) CFRelease(aRef);
     if (sRef) CFRelease(sRef);
 }
