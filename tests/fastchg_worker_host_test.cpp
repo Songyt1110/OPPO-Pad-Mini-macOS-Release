@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The charging thread itself, for hours: Opd2515FastChg.cpp as a whole, its loop, its sessions and its teardown, against a model of what is
+// around it: the clock, the battery driver's loop (with the real Opd2515ChargeGuard.h), the charger's firmware, both charge pumps with their
+// watchdogs, the switch at D+/D-, and adapters that lose VBUS after a session. The other tests look at single rules; here is counted what
+// comes out when they meet: how often a fault is repeated, at what voltage the charger ends up, who gives the input back.
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <functional>
+#include <vector>
+
+#undef NDEBUG
+#include <assert.h>
+
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
+#include "../board/opd2515/package/Opd2515PowerProto.h"
+#include "../board/opd2515/package/Opd2515FastChgProto.h"
+#include "../board/opd2515/package/Opd2515UfcsProto.h"
+#include "../board/opd2515/package/Opd2515DpProto.h"
+#include "../board/opd2515/package/Opd2515PlugTemp.h"
+#include "../board/opd2515/package/Opd2515FastChg.h"
+#include "../board/opd2515/package/Opd2515Usb.h"
+#include "../board/opd2515/package/Opd2515Dp.h"
+
+using namespace opd2515_fastchg;
+
+static bool gSay = false;
+
+// ---- The clock ----
+static uint64_t gUs = 5000000ULL;
+static uint64_t now() { return gUs / 1000ULL; }
+static void tick();                       // every millisecond, whatever the thread is doing
+static void pass(uint64_t us) {
+    const uint64_t to = gUs + us;
+    while (gUs / 1000ULL != to / 1000ULL) {
+        gUs = (gUs / 1000ULL + 1ULL) * 1000ULL;
+        tick();
+    }
+    gUs = to;
+}
+
+// ---- The world ----
+enum Chip : unsigned { kMaster = 0u, kSlave, kSwitch, kChips };
+enum Adapter : uint8_t { kPlain, kVooc, kPdFixed, kPdPps };   // plain: a wall charger that answers to nothing
+
+struct World {
+    // The plug and the charger behind it
+    Adapter  kind = kPlain;
+    bool     in = true, vbus = true;        // the plug's contact; VBUS
+    uint32_t mv = 5000u, mvNext = 0u;
+    uint64_t mvAt = 0u, awayAt = 0u, backAt = 0u;
+    uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
+    uint32_t fallsAfter9 = 0u;              // ms: so long after 9 V the charger falls over
+    uint32_t sessions = 0u, asked9 = 0u, falls = 0u;
+    bool     sessionWas = false;
+    uint32_t ppsMv = 0u;
+
+    // The battery
+    int32_t  centiC = 3000, vbatMv = 3900;
+    uint32_t soc = 40u;
+    bool     tempOddUnderPumps = false;
+    uint8_t  plugCap = 61u;
+
+    // The firmware
+    struct Msg { uint32_t prop; int32_t val; uint64_t at; };
+    std::vector<Msg> answers;
+    struct Said { uint32_t prop; int32_t val; uint64_t at; uint32_t mv; };
+    std::vector<Said> said;                 // everything it was told
+    int32_t  fw[128] = {};
+    uint32_t answerMs = 20u;
+    int32_t  refuse = -1;                   // it answers this property with an error
+    uint32_t getProp = 0u;
+    uint64_t getAt = 0u, pdoAt = 0u;
+
+    // The chips
+    uint8_t  r[kChips][256] = {};
+    uint64_t fedAt[2] = {};
+    uint32_t enables = 0u, watchdogs = 0u;
+    uint32_t pinReg = 0u;
+    bool     pinFired = false;
+
+    // The SuperVOOC adapter
+    uint32_t step = 0u, frames = 0u;
+    uint64_t frameAt = 0u;
+
+    std::vector<std::pair<uint64_t, std::function<void()>>> plans;
+};
+static World W;
+static void at(uint64_t ms, std::function<void()> f) { W.plans.push_back({ now() + ms, std::move(f) }); }
+
+// The battery driver's loop: Opd2515Battery.cpp, as much of it as the thread notices.
+struct Driver {
+    uint64_t next = 0u, wholeAt = 0u;
+    bool     online = false, wasOnline = false, kept = false;
+    int32_t  vbusMv = 0, centiC = 3000, ibatMa = 0;
+    uint64_t vbusAt = 0u, readAt = 0u, sawAt = 0u;
+    bool     tempOk = true;
+    opd2515_guard::Guard guard = {};
+    opd2515_guard::Supply supply = { 0u, -1 };
+    uint32_t inputHeld = 0u, guardReq = 0u, fcActive = 0u, fcWatch = 0u, pumps = 0u;
+    uint32_t want = kNoSetProp, setSeq = 0u, getSeq = 0u, getProp = 0u, pdoSeq = 0u;
+    int32_t  setRes = -1, getVal = 0;
+};
+static Driver D;
+
+static bool pumpOn(unsigned c) { return (W.r[c][kScRegChgCtrl] & 0x80u) != 0u; }
+static uint32_t pumpedMa() {                 // out of the adapter
+    if (!pumpOn(kMaster) || !W.vbus) return 0u;
+    if (W.kind == kVooc) return 2500u;
+    const uint32_t half = 2u * static_cast<uint32_t>(W.vbatMv);
+    return W.mv > half ? (W.mv - half) * 10u : 0u;      // 100 mOhm
+}
+
+// ---- What the kernel gives ----
+// Under names of its own: on a Mac the system's headers may know some of these already.
+#undef __printflike
+#undef NSEC_PER_MSEC
+#undef KERN_SUCCESS
+#undef THREAD_NULL
+#undef THREAD_UNINT
+#undef THREAD_AWAKENED
+#undef THREAD_TIMED_OUT
+#undef THREAD_CONTINUE_NULL
+#undef USER_ADDR_NULL
+#undef SYSCTL_OUT
+#undef OID_AUTO
+#undef SYSCTL_OID_VERSION
+#undef CTLTYPE_INT
+#undef CTLTYPE_STRING
+#undef CTLFLAG_RW
+#undef CTLFLAG_RD
+#undef CTLFLAG_LOCKED
+#undef CTLFLAG_OID2
+#undef CTLFLAG_ANYBODY
+#define mach_absolute_time modelTime
+#define thread_t ModelThread
+#define wait_result_t ModelWait
+#define event_t ModelEvent
+#define kern_return_t ModelReturn
+#define user_addr_t ModelAddr
+#define sysctl_oid ModelOid
+#define sysctl_req ModelReq
+#define __printflike(a, b) __attribute__((format(printf, a, b)))
+struct IOLock { bool held; };
+struct IOSimpleLock { bool held; };
+static IOLock gLocks[4];
+static IOSimpleLock gSimple;
+static unsigned gLockCount = 0u;
+static IOLock *IOLockAlloc() { assert(gLockCount < 4u); return &gLocks[gLockCount++]; }
+static IOSimpleLock *IOSimpleLockAlloc() { return &gSimple; }
+static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
+static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
+static void IOSimpleLockLock(IOSimpleLock *l) { assert(!l->held); l->held = true; }
+static void IOSimpleLockUnlock(IOSimpleLock *l) { assert(l->held); l->held = false; }
+static void IOSleep(uint32_t ms) { pass(ms * 1000ULL); }
+static void IODelay(uint32_t us) { pass(us); }
+static uint64_t mach_absolute_time() { return gUs * 1000ULL; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+
+typedef int thread_storage;
+typedef thread_storage *thread_t;
+typedef int wait_result_t;
+typedef void *event_t;
+typedef int kern_return_t;
+static thread_storage gThread;
+static unsigned gThreadsStarted = 0u;
+constexpr int KERN_SUCCESS = 0, THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1;
+#define THREAD_NULL nullptr
+#define THREAD_CONTINUE_NULL nullptr
+#define NSEC_PER_MSEC 1000000ULL
+static kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *out) { gThreadsStarted++; *out = &gThread; return KERN_SUCCESS; }
+static void thread_deallocate(thread_t) {}
+static void thread_terminate(thread_t) {}
+static thread_t current_thread() { return &gThread; }
+static bool gWoken = false;
+static uint32_t gWaitMs = 0u;
+static void thread_wakeup(event_t) { gWoken = true; }
+static int assert_wait_timeout(event_t, int, uint32_t ms, uint64_t) { gWoken = false; gWaitMs = ms; return 0; }
+static int clear_wait(thread_t, int) { return 0; }
+static wait_result_t thread_block(void *) {
+    for (uint32_t i = 0u; i < gWaitMs && !gWoken; ++i) pass(1000u);
+    return gWoken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
+}
+
+typedef uint64_t user_addr_t;
+constexpr user_addr_t USER_ADDR_NULL = 0u;
+struct sysctl_req { user_addr_t oldptr, newptr; };
+struct sysctl_oid {
+    void *oid_parent;
+    int oid_number, oid_kind;
+    const char *oid_name;
+    int (*oid_handler)(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    const char *oid_fmt, *oid_descr;
+    int oid_version;
+};
+static int sysctl__kern_children;
+constexpr int OID_AUTO = -1, SYSCTL_OID_VERSION = 1, CTLTYPE_INT = 2, CTLTYPE_STRING = 3;
+constexpr int CTLFLAG_RW = 0, CTLFLAG_RD = 0, CTLFLAG_LOCKED = 0, CTLFLAG_OID2 = 0, CTLFLAG_ANYBODY = 0;
+static void sysctl_register_oid(sysctl_oid *) {}
+static int sysctl_io_number(sysctl_req *, int, size_t, void *, int *) { return 0; }
+static char gOut[4096];
+static int SYSCTL_OUT(sysctl_req *, const void *p, size_t len) {
+    if (p != nullptr) memcpy(gOut, p, len < sizeof(gOut) ? len : sizeof(gOut));
+    return 0;
+}
+static bool PE_parse_boot_argn(const char *, void *, size_t) { return false; }
+
+static char gConsole[256];
+static void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
+static void sm8845_usbcon_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(gConsole, sizeof(gConsole), fmt, ap);
+    va_end(ap);
+    if (gSay) printf("    %8.3f %s\n", static_cast<double>(now()) / 1000.0, gConsole);
+}
+static void sm8845_usbcon_register_reset_hook(void (*)(void)) {}
+static int opd2515_buttons_is_screen_off() { return 0; }
+static uint8_t opd2515_thermal_get_charge_pressure() { return 0u; }
+extern "C" int opd2515_usb_is_host_active(void) { return 0; }
+extern "C" int opd2515_usb_is_own_bus(void) { return 0; }
+extern "C" int opd2515_usb_is_ufp_or_dp_active(void) { return 0; }
+extern "C" int opd2515_dp_is_active(void) { return 0; }
+extern "C" void opd2515_cmd_refuse(void) {}
+static void (*gIrq)(void *) = nullptr;
+static bool gIrqMasked = true;
+static int armcpu_spi_share(uint32_t, void (*handler)(void *), void *) { gIrq = handler; return 0; }
+static int armcpu_spi_mask(uint32_t, bool masked) { gIrqMasked = masked; return 0; }
+
+// ---- The wires ----
+struct Window {
+    volatile uint8_t *va = nullptr;
+    bool open(uint64_t, uint64_t) { static volatile uint8_t pin; va = &pin; return true; }
+    void close() { va = nullptr; }
+};
+static uint32_t mmioRd32(volatile uint8_t *, uint64_t off) {   // only the master pump's interrupt line
+    return off == 0x04u ? ((W.r[kMaster][kScRegVoocFlag] != 0u) ? 0u : 1u) : off == 0x0cu ? (W.pinFired ? 1u : 0u) : W.pinReg;
+}
+static void mmioWr32(volatile uint8_t *, uint64_t off, uint32_t v) {
+    if (off == 0x0cu) W.pinFired = false;
+    else if (off == 0x08u) W.pinReg = v;
+}
+
+struct BbI2cBus {
+    unsigned chip = kChips;
+    bool active = false;
+    bool begin(uint32_t sda, uint32_t, uint32_t = 5000u) {
+        chip = sda == kGpioMasterSda ? kMaster : sda == kGpioSlaveSda ? kSlave : kSwitch;
+        active = true;
+        return true;
+    }
+    void end() { active = false; }
+    uint8_t get(uint8_t reg) const {
+        uint8_t *r = W.r[chip];
+        if (chip == kSwitch) return reg == kWasRegDeviceId ? kWasIdWas4783 : reg == kWasRegSwStatus0 ? ((r[kWasRegSwSelect] & 0x80u) != 0u ? 0x0fu : 0x05u) : r[reg];
+        if (reg == kScRegChgCtrl) W.fedAt[chip] = now();
+        if (reg == kScRegDeviceId) return kScId8547D;
+        if (reg == kScRegConvStat) return pumpOn(chip) ? 0x04u : 0x00u;
+        if (reg == kScRegCtrl2Wdt) return r[reg];
+        if (reg >= kScRegAdcIbusHi && reg < kScRegAdcIbusHi + 10u) {
+            const uint32_t ma = pumpedMa() / (pumpOn(kSlave) ? 2u : 1u);
+            const uint32_t raw[5] = { (chip == kMaster || pumpOn(kSlave)) ? ma * 1000u / 1875u : 0u, (W.vbus ? W.mv : 0u) * 100u / 375u, (W.vbus ? W.mv : 0u) / 5u,
+                                      static_cast<uint32_t>(W.vbatMv) * 100u / 125u, chip == kMaster ? static_cast<uint32_t>(W.vbatMv) * 100u / 125u : 5u };
+            const uint32_t v = raw[(reg - kScRegAdcIbusHi) / 2u];
+            return static_cast<uint8_t>(((reg - kScRegAdcIbusHi) & 1u) != 0u ? v : v >> 8);
+        }
+        const uint8_t v = r[reg];
+        if (reg == kScRegVoocFlag || reg == opd2515_ufcs::kRegFlag1) r[reg] = 0u;   // reading clears them
+        return v;
+    }
+    int readReg8(uint8_t, uint8_t reg, uint8_t *out) const { pass(300u); *out = get(reg); return 0; }
+    int readBlock(uint8_t, uint8_t reg, uint8_t *out, uint32_t len) const {
+        pass(100u + 30u * len);
+        for (uint32_t i = 0u; i < len; ++i) out[i] = get(static_cast<uint8_t>(reg + i));
+        return 0;
+    }
+    int writeReg8(uint8_t, uint8_t reg, uint8_t val) const {
+        pass(100u);
+        uint8_t *r = W.r[chip];
+        if (chip != kSwitch && reg == kScRegChgCtrl) {
+            if ((val & 0x40u) != 0u) val = 0u;                                       // reset
+            if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
+        }
+        if (chip == kMaster && reg == opd2515_ufcs::kRegCtrl1 && (val & opd2515_ufcs::kCtrl1Handshake) != 0u) {
+            r[opd2515_ufcs::kRegFlag1] = static_cast<uint8_t>(opd2515_ufcs::kFlagHandshakeFail);   // none of these adapters speaks UFCS
+        }
+        if (chip == kMaster && reg == kScRegVoocCtrl && val == 0x81u) { W.step = 0u; W.frameAt = now() + 60u; }
+        r[reg] = val;
+        return 0;
+    }
+    int writeReg16Pair(uint8_t a, uint8_t reg, uint8_t b0, uint8_t b1) const { (void)writeReg8(a, reg, b0); return writeReg8(a, static_cast<uint8_t>(reg + 1u), b1); }
+};
+
+// ---- What the battery driver offers ----
+static void tell(uint32_t prop, int32_t val) {                    // a SET on its way to the firmware
+    W.said.push_back({ prop, val, now(), W.vbus ? W.mv : 0u });
+    if (gSay) printf("    %8.3f   firmware <- %u = %d (VBUS %u mV)\n", static_cast<double>(now()) / 1000.0, prop, val, W.vbus ? W.mv : 0u);
+    if (static_cast<int32_t>(prop) != W.refuse) {
+        W.fw[prop] = val;
+        if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + 200u; }
+        if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
+        if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
+    }
+    if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
+    W.answers.push_back({ prop, val, now() + W.answerMs });
+}
+extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) { tell(prop, val); return 0; }
+extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) { D.want = prop; return D.setSeq; }
+extern "C" int opd2515_battery_soccp_get_ro(uint32_t prop) { W.getProp = prop; W.getAt = now() + 8u; return 0; }
+extern "C" int opd2515_battery_req_pdo_ro(void) { W.pdoAt = now() + 15u; return 0; }
+extern "C" int opd2515_battery_get_soccp_last(uint32_t prop, int32_t *val, int32_t *res) {
+    if (prop != D.getProp) return -1;
+    *val = D.getVal;
+    *res = 0;
+    return 0;
+}
+extern "C" void opd2515_battery_get_soccp_seqs(uint32_t *get, uint32_t *set, int32_t *res, uint32_t *len, uint32_t *pdo) {
+    if (get) *get = D.getSeq;
+    if (set) *set = D.setSeq;
+    if (res) *res = D.setRes;
+    if (len) *len = 24u;
+    if (pdo) *pdo = D.pdoSeq;
+}
+extern "C" int opd2515_battery_get_pdo_cache(uint32_t out[7], uint32_t *cnt, uint32_t *vmax, uint32_t *imax) {
+    memset(out, 0, 7u * sizeof(*out));
+    out[0] = (100u << 10) | 300u;                                          // 5 V 3 A
+    out[1] = (180u << 10) | 200u;                                          // 9 V 2 A
+    if (W.kind == kPdPps) out[2] = (3u << 30) | (110u << 17) | (33u << 8) | 100u;   // 3.3..11 V 5 A
+    *cnt = W.kind == kPdPps ? 3u : 2u;
+    *vmax = 9000u;
+    *imax = 3000u;
+    return 0;
+}
+extern "C" void opd2515_battery_get_raw_status(int32_t *st, int32_t *type, uint32_t *mask) { *st = 1; *type = 0; *mask = 0u; }
+extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t, uint32_t) { D.fcActive = active; }
+extern "C" uint32_t opd2515_battery_charging_paused(void) { return D.guard.noTemp ? static_cast<uint32_t>(kOpdChargingNoTemp) : 0u; }
+extern "C" uint32_t opd2515_battery_supply(void) { return D.supply.count; }
+extern "C" void opd2515_battery_watch(uint32_t on, uint32_t when) { if (on == 0u || when == D.supply.count) D.fcWatch = on; }
+extern "C" void opd2515_battery_set_pumps(uint32_t on) { D.pumps = on; }
+extern "C" void opd2515_battery_hold_input(uint32_t on) { if (D.inputHeld != on) { D.inputHeld = on; D.guardReq = 1u; } }
+extern "C" int opd2515_battery_input_is_off(void) {
+    const opd2515_guard::Keep &k = D.guard.k[opd2515_guard::kInput];
+    return k.used && k.want == 0 && opd2515_guard::keepDone(k) ? 1 : 0;
+}
+extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {
+    const int32_t was = D.supply.iclUa;
+    if (!opd2515_guard::supplyAgree(D.supply, ua, when) || was != ua) D.guardReq = 1u;
+}
+extern "C" int opd2515_battery_guard_line(char *out, uint32_t size) { return snprintf(out, size, "model"); }
+extern "C" void opd2515_battery_get_plug(Opd2515PlugState *out) {
+    *out = {};
+    out->cap = W.plugCap;
+    out->fine = W.plugCap == 61u ? 1u : 0u;
+    out->ok = 3u;
+}
+static void sample(opd2515_watch::BatterySample &w) {
+    w.up = true;
+    w.plug = D.online;
+    w.tempOk = D.tempOk;
+    for (uint32_t &age : w.ageMs) age = static_cast<uint32_t>(now() - D.readAt);
+    w.socPct = W.soc;
+    w.vbatMv = W.vbatMv;
+    w.ibatMa = D.ibatMa;
+    w.centiC = w.oemCentiC = w.hotCentiC = D.centiC;
+    w.hotOk = true;
+}
+extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *t) {
+    *t = {};
+    t->up = t->valid = t->tempValid = 1u;
+    t->usbOnline = D.online ? 1u : 0u;
+    t->socPct = static_cast<uint8_t>(W.soc);
+    t->vbatMv = W.vbatMv;
+    t->ibatMa = D.ibatMa;
+    t->batCentiC = D.centiC;
+    t->vbusMv = D.vbusMv;
+    t->vbusAtMs = D.vbusAt;
+    sample(t->watch);
+}
+
+#define OPD2515_FASTCHG_HOST_TEST
+#include "../board/opd2515/package/Opd2515FastChg.cpp"
+#undef OPD2515_FASTCHG_HOST_TEST
+
+// ---- One millisecond of the world ----
+static void guardCharger() {                                    // Opd2515Battery.cpp, the same steps
+    using namespace opd2515_guard;
+    Look l = {};
+    l.now = now();
+    l.plug = D.wasOnline || D.kept;
+    l.wall = D.fcWatch != 0u;
+    l.screenOn = true;
+    l.session = D.inputHeld != 0u;
+    if (!l.plug && D.guard.plug) D.fcWatch = 0u;
+    l.newTemp = l.newCurr = D.readAt != D.sawAt;
+    D.sawAt = D.readAt;
+    l.iclUa = D.supply.iclUa;
+    if (W.plugCap == 0u && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
+    sample(l.s);
+    (void)guardStep(D.guard, l);
+    for (unsigned i = 0u; i < kSettings; ++i) {
+        if (!guardDue(D.guard, i, l.session, l.now)) continue;
+        tell(settingProp(i), D.guard.k[i].want);
+        keepSent(D.guard.k[i], l.now);
+    }
+}
+
+static void driverRound() {
+    D.readAt = now();
+    D.centiC = W.centiC;
+    D.tempOk = !(W.tempOddUnderPumps && D.pumps != 0u);
+    D.ibatMa = pumpedMa() != 0u ? static_cast<int32_t>(2u * pumpedMa()) : (W.vbus && W.fw[kPropIclOrSusp] != 0) ? 1500 : -500;
+    if (!W.vbus && D.online) opd2515_guard::supplyGone(D.supply);
+    D.online = W.vbus;
+    const bool fast = (D.fcActive | D.fcWatch) != 0u;
+    if (D.kept || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
+        D.wholeAt = D.vbusAt = now();
+        D.vbusMv = W.vbus ? static_cast<int32_t>(W.mv) : 0;
+        D.wasOnline = D.online;
+        D.kept = (opd2515_fastchg_note_vbus(D.online ? 1 : 0, W.in ? 1 : 0) & kOpdFastChgHold) != 0u;
+    }
+    guardCharger();
+    D.next = now() + (D.kept ? 200u : fast ? 500u : D.wasOnline ? 5000u : 20000u);
+}
+
+static void answered(const World::Msg &m) {
+    using namespace opd2515_guard;
+    const int32_t res = static_cast<int32_t>(m.prop) == W.refuse ? -22 : 0;
+    bool guards = false;
+    for (unsigned i = 0u; i < kSettings; ++i) {
+        if (m.prop != settingProp(i) || D.guard.k[i].sentAt == 0u || D.guard.k[i].known) continue;
+        (void)keepAnswer(D.guard.k[i], res);
+        guards = true;
+    }
+    if (!setAnswerFor(D.want, m.prop, guards)) return;
+    D.setRes = res;
+    D.want = kNoSetProp;
+    D.setSeq++;
+}
+
+static void firmware() {
+    for (size_t i = 0u; i < W.answers.size();) {
+        if (now() < W.answers[i].at) { ++i; continue; }
+        const World::Msg m = W.answers[i];
+        W.answers.erase(W.answers.begin() + static_cast<ptrdiff_t>(i));
+        answered(m);
+    }
+    if (W.getAt != 0u && now() >= W.getAt) {
+        W.getAt = 0u;
+        const bool pd = W.kind == kPdFixed || W.kind == kPdPps;
+        D.getProp = W.getProp;
+        D.getVal = W.getProp == kPropChgType ? (!W.vbus ? 0 : pd ? 6 : 2) : W.getProp < 128u ? W.fw[W.getProp] : 0;
+        D.getSeq++;
+    }
+    if (W.pdoAt != 0u && now() >= W.pdoAt) { W.pdoAt = 0u; D.pdoSeq++; }
+}
+
+static void charger() {
+    if (W.awayAt != 0u && now() >= W.awayAt) {
+        W.awayAt = 0u;
+        W.vbus = false;
+        W.falls++;
+        W.mv = 5000u;
+        W.mvNext = 0u;
+        if (!D.kept && (D.fcActive | D.fcWatch) == 0u) D.next = now() + 20u;                    // the firmware tells of it
+    }
+    if (W.backAt != 0u && now() >= W.backAt) {
+        W.backAt = 0u;
+        W.vbus = W.in;
+        if (!D.kept && D.fcActive == 0u) D.next = now() + 20u;
+    }
+    if (W.mvNext != 0u && now() >= W.mvAt) {
+        W.mv = W.mvNext;
+        W.mvNext = 0u;
+        if (W.mv > 5000u && W.fallsAfter9 != 0u) { W.awayAt = now() + W.fallsAfter9; W.backAt = W.awayAt + 1000u; }
+    }
+    // A session, as the adapter sees it: D+/D- go to the pump and come back.
+    const bool session = gFc.sessionActive != 0u;
+    if (session && !W.sessionWas) W.sessions++;
+    if (!session && W.sessionWas) {
+        if (W.kind != kPdPps) W.mv = 5000u;
+        if (W.awayAfterSession != 0u && W.vbus) { W.awayAt = now() + 300u; W.backAt = W.awayAt + W.awayAfterSession; }
+    }
+    W.sessionWas = session;
+}
+
+static void pumps() {
+    for (unsigned c = kMaster; c <= kSlave; ++c) {
+        if (!pumpOn(c) || (W.r[c][kScRegCtrl2Wdt] & 7u) != 3u || now() - W.fedAt[c] <= 1000u) continue;
+        W.r[c][kScRegChgCtrl] &= 0x7fu;                                     // their own watchdog, 1 s
+        W.watchdogs++;
+    }
+}
+
+// The questions of an OPPO adapter up to charging, then one for the battery's voltage every 46 ms.
+static uint8_t voocQuestion() {
+    const auto frame = [](unsigned m) { return static_cast<uint8_t>((4u << 5) | ((m & 15u) << 1)); };
+    const uint32_t s = W.step++;
+    if (s == 0u) return frame(4u);
+    if (s == 1u) return frame(12u);
+    if (s == 2u) return frame(0u);
+    if (s <= 6u) return frame(gFc.fsm.codeIdLocal >> (4u * (6u - s)));     // its half of the identification
+    if (s == 7u) return frame(5u);
+    if (s <= 9u) return frame(s == 8u ? 2u : 4u);                          // model 0x24
+    if (s == 10u) return frame(13u);
+    if (s <= 16u) return frame(1u);
+    if (s == 17u) return frame(4u);
+    if (s == 18u) { W.mv = 2u * static_cast<uint32_t>(W.vbatMv) + 150u; return frame(2u); }
+    if (!pumpOn(kMaster)) return frame(2u);
+    return (gFc.fsm.sentCurrLevel == 0u || gFc.fsm.adjustState == 1u) ? frame(3u) : frame(1u);
+}
+static void vooc() {
+    uint8_t *r = W.r[kMaster];
+    if (W.kind != kVooc || !W.vbus || r[kScRegVoocCtrl] != 0x81u || (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u || now() < W.frameAt) return;
+    W.frameAt = now() + 46u;
+    W.frames++;
+    r[kScRegVoocRxData] = voocQuestion();
+    r[kScRegVoocFlag] = kVoocFlagRxStart | kVoocFlagRxDone;
+    W.pinFired = true;
+    if (gIrq != nullptr && !gIrqMasked) gIrq(nullptr);
+}
+
+static void tick() {
+    for (size_t i = 0u; i < W.plans.size();) {
+        if (now() < W.plans[i].first) { ++i; continue; }
+        const std::function<void()> f = W.plans[i].second;
+        W.plans.erase(W.plans.begin() + static_cast<ptrdiff_t>(i));
+        f();
+    }
+    charger();
+    pumps();
+    vooc();
+    firmware();
+    if (D.guardReq != 0u) { D.guardReq = 0u; guardCharger(); }
+    if (now() >= D.next) driverRound();
+}
+
+// ---- The tests ----
+static void begin(Adapter kind) {
+    pass(1000000u);
+    W = World{};
+    D = Driver{};
+    gFc = FastChgState{};
+    gPumpIrq = PumpIrq{};
+    gLockCount = 0u;
+    W.kind = kind;
+    W.r[kSwitch][kWasRegSwEnable] = kWasEnDefault;
+    W.r[kSwitch][kWasRegSwSelect] = kWasSelUsb;
+    W.fw[kPropIclOrSusp] = -1;
+    opd2515_fastchg_init();
+}
+// The thread runs so long. The end is the ordinary one: fast charging is switched off.
+static void run(uint64_t seconds) {
+    setArmedLevel(61u);
+    at(seconds * 1000u, [] { setArmedLevel(0u); });
+    svoocWorkerEntry(nullptr, 0);
+    pass(3000000u);                                                        // the battery driver does its part
+    if (gSay) printf("  -- %u sessions, 9 V asked for %u times, VBUS away %u times\n", W.sessions, W.asked9, W.falls);
+}
+static bool logHas(const char *what) {
+    static char log[kTraceCap + 1u];
+    memcpy(log, gFc.traceBuf, gFc.traceLen);
+    log[gFc.traceLen] = '\0';
+    return strstr(log, what) != nullptr;
+}
+
+// Everything in order: the model's adapters get the thread to charge, and it stops when told.
+static void testCharges() {
+    begin(kVooc);
+    uint32_t ma = 0u;
+    at(60000u, [&] { ma = pumpedMa(); });
+    run(90);
+    assert(W.sessions == 1u && ma >= 2000u && W.watchdogs == 0u);
+    assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0 && !pumpOn(kMaster) && !pumpOn(kSlave));
+    assert((W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u && logHas("worker exited"));
+
+    begin(kPdPps);
+    ma = 0u;
+    at(60000u, [&] { ma = pumpedMa(); });
+    run(90);
+    assert(W.sessions == 1u && ma >= 2000u && W.watchdogs == 0u && W.mv == 5000u && W.fw[kPropIclOrSusp] != 0);
+
+    begin(kPdFixed);
+    uint32_t mv = 0u;
+    int32_t icl = 0;
+    at(60000u, [&] { mv = W.mv; icl = W.fw[kPropIclOrSusp]; });
+    run(90);
+    assert(W.asked9 == 1u && mv == 9000u && icl == 2000000 && W.mv == 5000u);
+}
+
+int main(int argc, char **) {
+    gSay = argc > 1;
+    if (gSay) setvbuf(stdout, nullptr, _IONBF, 0u);
+    testCharges();
+    puts("fastchg_worker_host_test: OK");
+    return 0;
+}

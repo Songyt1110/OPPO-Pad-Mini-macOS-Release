@@ -16,6 +16,7 @@
 //   - Lockless emergencyRestoreSync() registered on sm8845_usbcon_register_reset_hook().
 //   - Gunyah EL2 ISV=1 compliant: explicit noinline ldr/str MMIO helpers.
 
+#ifndef OPD2515_FASTCHG_HOST_TEST   // tests/fastchg_worker_host_test.cpp: the same file with a model in place of the kernel and of the wires
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
@@ -46,6 +47,7 @@ uint8_t opd2515_thermal_get_charge_pressure(void);
 int armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context);   // UniXNU drivers/ArmCpu
 int armcpu_spi_mask(uint32_t intid, bool masked);
 }
+#endif
 
 namespace {
 
@@ -53,6 +55,7 @@ using namespace opd2515_fastchg;
 
 volatile uint32_t gChargeFast = 0u;   // kern.opd2515.charge_mode
 
+#ifndef OPD2515_FASTCHG_HOST_TEST
 // ---- Gunyah EL2 ISV=1 Safe MMIO ----
 __attribute__((noinline))
 uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
@@ -267,6 +270,7 @@ struct BbI2cBus {
         return -1;
     }
 };
+#endif
 
 // ---- The pump's interrupt line ----
 // GPIO 61, falling edge, like the stock driver (IRQF_TRIGGER_FALLING). It arrives through the interrupt all pins share: device tree
