@@ -405,6 +405,16 @@ static int run_all() {
               "QMI RESP wrong msgId rejected");
     }
 
+    // ---- 7. Sound path ----
+    {
+        using namespace opd2515_rproc;
+        // The memory goes only when every request was answered.
+        check(maySoundMemoryGo(0u, true, true) && maySoundMemoryGo(0u, true, false) && maySoundMemoryGo(0u, false, false),
+              "sound memory: all confirmed, or never mapped");
+        check(!maySoundMemoryGo(1u, true, true) && !maySoundMemoryGo(1u, true, false) && !maySoundMemoryGo(0u, false, true),
+              "sound memory: stays after a lost answer or without a link");
+    }
+
     return fails;
 }
 

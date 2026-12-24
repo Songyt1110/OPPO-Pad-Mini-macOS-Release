@@ -1817,6 +1817,7 @@ volatile uint32_t gAudResting = 0u;
 bool     gAudRestReady = false;       // the boot-time start came through
 uint32_t gAudRests = 0u, gAudWakes = 0u, gAudWakeFails = 0u, gAudWakeMs = 0u;
 uint64_t gAudIdleSince = 0u, gAudRetryAt = 0u, gMicIdleSince = 0u, gMicRetryAt = 0u;
+volatile uint32_t gArUnconfirmed = 0u; // requests the DSP never answered, and closes and unmaps it refused, since boot
 
 // A6.2 Independent DisplayPort Audio (DISPLAY_PORT-RX-0) state on ADSP AudioReach
 struct DpAudioPipeState {
@@ -2082,6 +2083,7 @@ bool sendArSync(const uint8_t *pkt, uint32_t n, const char *label, ArAnswer *out
     opd2515_glink_send(gGprChan, pkt, n);
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
     bool ok = waitUntil(1500, [&] { return __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE) != seq0; });
+    if (!ok) __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL);
     if (outAns) *outAns = gArLastAns;
     sm8845_usbcon_printf("[rproc] AR %s: %s (op=0x%x resOp=0x%x st=0x%x h=0x%x)\r\n",
                          label, ok ? "OK" : "TIMEOUT",
@@ -2470,7 +2472,7 @@ void audioGraphsDown() {
         }
         if (gAud.playOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(play)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(play)")) __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL);
             gAud.playOpen = false;
         }
         if (gAud.spkStarted) {
@@ -2480,7 +2482,7 @@ void audioGraphsDown() {
         }
         if (gAud.spkOpen) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
-            (void)sendArSync(pkt, n, "GRAPH_CLOSE(spk)");
+            if (!sendArSync(pkt, n, "GRAPH_CLOSE(spk)")) __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL);
             gAud.spkOpen = false;
         }
         if (gAud.prmClkOn) {
@@ -2509,13 +2511,18 @@ void runAudioStop() {
         return;
     }
     audioGraphsDown();
-    uint8_t pkt[GPR_MAX_PACKET];
-    if (gGprChan && gGprUp) {
-        if (gAud.mapHandle) {
-            uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
-            (void)sendArSync(pkt, n, "MEM_UNMAP");
-            gAud.mapHandle = 0;
-        }
+    const bool linkUp = gGprChan && gGprUp;
+    if (opd2515_rproc::maySoundMemoryGo(__atomic_load_n(&gArUnconfirmed, __ATOMIC_ACQUIRE), linkUp, gAud.mapHandle != 0u) && gAud.mapHandle) {
+        uint8_t pkt[GPR_MAX_PACKET];
+        uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
+        if (sendArSync(pkt, n, "MEM_UNMAP")) gAud.mapHandle = 0;
+        else __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL);
+    }
+    if (!opd2515_rproc::maySoundMemoryGo(__atomic_load_n(&gArUnconfirmed, __ATOMIC_ACQUIRE), linkUp, gAud.mapHandle != 0u)) {
+        // The next start finds it mapped and goes on from there.
+        sm8845_usbcon_printf("[rproc] audio stop: %u requests not confirmed by the DSP (link %s), its memory stays mapped\r\n",
+                             gArUnconfirmed, linkUp ? "up" : "down");
+        return;
     }
     audioSmmuDown();
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
@@ -4875,6 +4882,7 @@ extern "C" int opd2515_adsp_send_gpr_sync(const uint8_t *pkt, uint32_t len, cons
         }
         IOSleep(10);
     }
+    __atomic_fetch_add(&gArUnconfirmed, 1u, __ATOMIC_ACQ_REL);
     sm8845_usbcon_printf("[s6] ADSP %s: TIMEOUT\r\n", label ? label : "gpr");
     return -60;
 }

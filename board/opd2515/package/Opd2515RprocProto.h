@@ -189,6 +189,12 @@ static inline bool isSensorStalled(bool accelActive,
     return age >= threshMs;
 }
 
+// The memory of the sound blocks may be taken away from the DSP only when it has confirmed the end of everything that uses it. A
+// DSP that touches it later faults, and that brings the whole SoC down (L-19). No answer, or a no, counts as "still in use".
+static inline bool maySoundMemoryGo(uint32_t unconfirmed, bool linkUp, bool mapped) {
+    return unconfirmed == 0u && (linkUp || !mapped);
+}
+
 // ---- Qualcomm GLINK SSR ("glink_ssr") wire protocol ----
 // Standard 48-byte DO_CLEANUP request and 12-byte CLEANUP_DONE reply exchanged with
 // peer DSPs (e.g. ADSP over pt[01]) so peers tear down direct SMEM GLINK partitions
