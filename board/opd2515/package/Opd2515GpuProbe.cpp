@@ -1818,6 +1818,10 @@ __attribute__((noinline))
 bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
     if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
     if (gHfiLock) IOLockLock(gHfiLock);
+    if (parkedForMe() || !__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi) {   // it went off while this thread waited for the lock
+        if (gHfiLock) IOLockUnlock(gHfiLock);
+        return false;
+    }
     const uint32_t effBwIdx = minBw ? 0u : ((bwIdx < gNumBw) ? bwIdx : (gNumBw > 0u ? gNumBw - 1u : 0u));
     const bool abq = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t maxIb = (gNumBw > 1u) ? gBwKbps[gNumBw - 1u] : opd2515_power::kAdrenoGen8MaxDdrIbKbps;
@@ -2506,6 +2510,14 @@ void submitLock() {
     IOLockLock(gSubmitLock);
     __atomic_fetch_sub(&gParkWaiters, 1u, __ATOMIC_ACQ_REL);
 }
+// For whoever goes on to the GPU's registers: it may have gone off while this thread waited, and not come back (gParkState 4). A read of a
+// block without power never ends, and the orderly restart would not come. False: the lock is not held, and nothing may be touched.
+bool submitLockAwake() {
+    submitLock();
+    if (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gmuReadable()) return true;
+    IOLockUnlock(gSubmitLock);
+    return false;
+}
 IOLock *gSpaceLock = nullptr;
 GpuSpace *gSpaces = nullptr;
 volatile bool gApertureOk = false;
@@ -2968,7 +2980,10 @@ void gpuIfpcTick() {
         __atomic_store_n(&gGpuIfpcOn, 1u, __ATOMIC_RELEASE);
         const bool fast = (__atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
         if (fast) {
-            submitLock();
+            if (!submitLockAwake()) {
+                __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+                return;
+            }
             if (gCoreOob) {
                 const bool prevQ = gWlogQuiet;
                 gWlogQuiet = true;
@@ -2981,13 +2996,14 @@ void gpuIfpcTick() {
         }
         sm8845_usbcon_printf("\r\n[gpu] ifpc ON (mode=%s)\r\n", fast ? "fast-autonomous-0.3ms" : "legacy-120ms");
     } else if (!want && isOn) {
-        submitLock();
+        if (!submitLockAwake()) return;
         (void)coreEnsureOobLocked();
+        const bool gx = (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u;
         IOLockUnlock(gSubmitLock);
         __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("\r\n[gpu] ifpc OFF (collapses=%u wakeups=%u fast_wakes=%u retries=%u fb=%u win=%u%% cum=%u%% gx=%u)\r\n",
                              gIfpcCollapses, gIfpcWakeups, gIfpcFastWakeups, gIfpcFenceRetries, gIfpcFenceFallback,
-                             gIfpcPct, gIfpcCumPct, ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) ? 1u : 0u);
+                             gIfpcPct, gIfpcCumPct, gx ? 1u : 0u);
         return;
     }
     if (!__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE)) return;
@@ -3003,7 +3019,7 @@ void gpuIfpcTick() {
         // Stock-KGSL autonomous per-frame IFPC: ensure OOB_GPU_CLEAR stays released so GMU
         // collapses GX 0.3ms after every frame; after 80ms full idle drop to OPP 1 + MINBW.
         if (gCoreOob) {
-            submitLock();
+            if (!submitLockAwake()) return;
             if (gCoreOob) {
                 const bool prevQ = gWlogQuiet;
                 gWlogQuiet = true;
@@ -3021,7 +3037,7 @@ void gpuIfpcTick() {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
             if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
                 (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
-                submitLock();
+                if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
                 if (iss2 == ret2 && (rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS) & kCxBusyGpu) == 0u &&
@@ -3042,7 +3058,7 @@ void gpuIfpcTick() {
         } else {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
             if (gCoreOob && (nowNs - gIfpcIdleSinceNs) >= 120ULL * NSEC_PER_MSEC) {
-                submitLock();
+                if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
                 const uint32_t rptr2 = gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : gRingAt;
@@ -3064,6 +3080,7 @@ void gpuIfpcTick() {
         }
     }
 
+    if (!gmuReadable()) return;
     const bool gxOn = ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u);
     const uint64_t tot = __atomic_add_fetch(&gIfpcSamples, 1ULL, __ATOMIC_RELAXED);
     const uint64_t off = gxOn ? __atomic_load_n(&gIfpcOffSamples, __ATOMIC_RELAXED)
@@ -4049,6 +4066,14 @@ void parkDown() {   // everything off, in the order of the bring-up tests
     gParkSeen[1] = rdCc(kCxGdsHwCtrl);
 }
 
+// From here on nobody else uses the registers. A vote of another thread (console) is finished first; later ones see the state.
+void parkBegin() {
+    gParkThread = current_thread();
+    if (gHfiLock) IOLockLock(gHfiLock);
+    __atomic_store_n(&gParkState, 1u, __ATOMIC_SEQ_CST);
+    if (gHfiLock) IOLockUnlock(gHfiLock);
+}
+
 // Keeps gSubmitLock when it succeeds.
 void gpuPark() {
     const uint64_t t0 = mach_absolute_time();
@@ -4063,8 +4088,7 @@ void gpuPark() {
     gpuDcvsDisable("sleep");
     __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
     IOLockLock(gSpaceLock);
-    gParkThread = current_thread();
-    __atomic_store_n(&gParkState, 1u, __ATOMIC_SEQ_CST);
+    parkBegin();
     IOSleep(3);   // whoever had just checked the clocks is done with its registers now
     parkNote("nothing yet");
     parkDown();
@@ -4099,9 +4123,20 @@ void gpuUnpark() {
     __atomic_store_n(&gParkState, ok ? 0u : 4u, __ATOMIC_SEQ_CST);
     if (!ok) __atomic_store_n(&gApiUp, false, __ATOMIC_RELEASE);
     IOLockUnlock(gSpaceLock);
-    if (ok) gpuHandOverAgain();
+    if (ok) {
+        gpuHandOverAgain();
+    } else {   // whoever waits for a job goes on, or the restart would wait for them
+        const uint32_t all = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+        gFenceView[kBvFenceOff / 4u] = all;
+        gFenceView[kFenceOff / 4u] = all;
+        settle();
+    }
     gPlan.again = false;
     IOLockUnlock(gSubmitLock);
+    if (!ok) {
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        checkDisplayWatchRetired();
+    }
     gParkMs[1] = msSince(t0);
     if (!ok) gParkRc = -5;
     sm8845_usbcon_printf("\r\n[gpu] back after a sleep: ok=%u in %u ms (tries again %u)\r\n", ok ? 1u : 0u, gParkMs[1], gParkFails);
@@ -4130,8 +4165,8 @@ opd2515_gpu_jobs::Watch gHangWatch = {};
 int gpuShading() {
     constexpr uint32_t kGpuBusyIgnAhbCp = 1u << 22;     // RBBM_STATUS of the A8xx (Mesa, a6xx.xml)
     int busy = -1;
-    submitLock();
-    if (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && gmuReadable() && coreEnsureOobLocked() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u)
+    if (!submitLockAwake()) return busy;
+    if (coreEnsureOobLocked() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u)
         busy = (rdG(RBBM_STATUS) & kGpuBusyIgnAhbCp) != 0u ? 1 : 0;
     IOLockUnlock(gSubmitLock);
     return busy;
@@ -4207,8 +4242,7 @@ void gpuRestartStuck(uint32_t fsr) {
     gpuDcvsDisable("stuck");
     __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
     IOLockLock(gSpaceLock);
-    gParkThread = current_thread();
-    __atomic_store_n(&gParkState, 1u, __ATOMIC_SEQ_CST);
+    parkBegin();
     IOSleep(3);
     parkDown();
     if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
@@ -4230,7 +4264,7 @@ void gpuRestartStuck(uint32_t fsr) {
 }
 
 void gpuQueueEndless() {   // the test: waits for a number that never comes
-    submitLock();
+    if (!submitLockAwake()) return;
     if (coreEnsureOobLocked() && ringRoom(32u)) {
         gFenceView[kTest1Off / 4u] = 0u;
         settle();
@@ -5412,9 +5446,10 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strcmp(arg, "ifpc legacy") == 0) {
         __atomic_store_n(&gGpuIfpcFast, 0u, __ATOMIC_RELEASE);
         if (gSubmitLock && __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
-            submitLock();
-            (void)coreEnsureOobLocked();
-            IOLockUnlock(gSubmitLock);
+            if (submitLockAwake()) {
+                (void)coreEnsureOobLocked();
+                IOLockUnlock(gSubmitLock);
+            }
         }
         gIfpcIdleSinceNs = 0ULL;
         __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
