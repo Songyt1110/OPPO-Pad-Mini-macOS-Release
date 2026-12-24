@@ -36,13 +36,13 @@ final class OPDTuneStore: ObservableObject {
 
     /// What the settings file may hold, with the value the driver starts with.
     enum Key: String, CaseIterable {
-        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound", chargeBypass = "charge.bypass"
+        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound", chargeBypass = "charge.bypass", chargeGap = "charge.gap"
         case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
         case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
-        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", memoryAuto = "memory.auto", memoryHigh = "memory.high"
+        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
         case screenBoost = "screen.boost", screenStill = "screen.still", screenAuto = "screen.auto", cover = "cover"
         case screenDim = "screen.dim", screenKelvin = "screen.kelvin"
-        case soundRest = "sound.rest", wifiSaver = "wifi.saver"
+        case soundRest = "sound.rest", wifiSaver = "wifi.saver", wifiBand = "wifi.band", micGain = "mic.gain"
         case sleepAuto = "sleep.auto", sleepAfter = "sleep.after", sleepAdapter = "sleep.adapter", sleepDepth = "sleep.depth", sleepBluetooth = "sleep.bluetooth"
 
         var stock: Int {
@@ -247,6 +247,7 @@ struct OPDTuneSettingsView: View {
                 choice("GPU 最高频率", .gpuMax, zero: "不限制（1225 MHz）", [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
                 choice("GPU 工作时最低频率", .gpuMin, zero: "自动", [403, 500, 646, 826, 975, 1225], mhz)
                 choice("GPU 开始降频的温度", .gpuTemp, zero: "跟随模式（86 / 满血 98 °C）", [65, 70, 75, 80, 86, 92, 98], celsius)
+                choice("GPU 工作时的内存频率", .gpuMemory, zero: "和安卓一样", [1, 2, 3]) { $0 == 1 ? "低一些（省电）" : $0 == 2 ? "高一些" : "最高" }
                 Picker("内存频率", selection: Binding(get: { tune[.memoryAuto] == 0 ? 2 : tune[.memoryHigh] }, set: {
                     tune.set(.memoryAuto, $0 == 2 ? 0 : 1)
                     tune.set(.memoryHigh, $0 == 1 ? 1 : 0)
@@ -276,6 +277,9 @@ struct OPDTuneSettingsView: View {
                 Picker("充电上限", selection: number(.chargeLimit)) {
                     Text("充满").tag(0)
                     ForEach([95, 90, 85, 80, 75, 70, 65, 60], id: \.self) { Text("\($0) %").tag($0) }
+                }
+                if tune[.chargeLimit] != 0 {
+                    choice("充到上限后，降多少再充", .chargeGap, zero: "5 %", [10, 15, 20]) { "\($0) %" }
                 }
                 Toggle("只用充电器供电，电池不充不放", isOn: on(.chargeBypass))
                 note("长时间插电使用时打开，减少电池老化。电量低于 20 % 时仍会充电。")
@@ -328,6 +332,9 @@ struct OPDTuneSettingsView: View {
                 Toggle("没有声音时关闭音频芯片（省电）", isOn: on(.soundRest))
                 Toggle("Wi-Fi 省电", isOn: on(.wifiSaver))
                 note("关闭 Wi-Fi 省电后延迟更低，适合串流和联机游戏，但更费电。")
+                choice("同名 Wi-Fi 先连哪个", .wifiBand, zero: "5 GHz（更快）", [1, 2]) { $0 == 1 ? "信号最强的" : "2.4 GHz（更远）" }
+                choice("麦克风增益", .micGain, zero: "默认（18 dB）", [6, 12, 24, 30]) { "\($0) dB" }
+                note("频段和增益从下一次连接、下一次录音开始生效。离麦克风很近时调低增益，可以避免破音。")
             }
             .disabled(!tune.serviceInstalled)
 

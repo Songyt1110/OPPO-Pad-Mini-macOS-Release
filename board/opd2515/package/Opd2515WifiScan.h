@@ -78,9 +78,17 @@ inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
 }
 
+// Which access point of a network is taken: a good one at 5 GHz and up, simply the strongest, or 2.4 GHz where there is one (range).
+enum : uint32_t { kBandFast = 0u, kBandStrongest = 1u, kBandLow = 2u };
+inline int bandBonus(uint32_t preference, uint32_t freqMhz, int rssiDbm) {
+    if (preference == kBandStrongest) return 0;
+    if (preference == kBandLow) return freqMhz < 5000u && rssiDbm >= -80 ? 40 : 0;
+    return freqMhz >= 5000u && rssiDbm >= -72 ? 25 : 0;
+}
+
 // A non-null target pins the BSSID, including when a directed scan is needed.
 inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
-                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {
+                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs, uint32_t band = kBandFast) {
     if (!aps || !ssid || !ssidLen || ssidLen > sizeof(aps[0].ssid)) return -1;
     int best = -1;
     int bestScore = 0;
@@ -94,7 +102,7 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
             continue;
         }
         if (!sameSsid) continue;
-        const int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        const int score = ap.rssiDbm + bandBonus(band, ap.freqMhz, ap.rssiDbm);
         if (best < 0 || score > bestScore || (score == bestScore && ap.lastSeenMs > aps[best].lastSeenMs)) {
             best = static_cast<int>(i);
             bestScore = score;

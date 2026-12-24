@@ -5167,6 +5167,8 @@ extern "C" bool opd2515_wifi_enterprise_msk_window_open(void) {
     return open;
 }
 
+static volatile uint32_t gWifiBand = 0u;   // s6 tune wifi.band, opd2515_a80211::kBand...
+
 __attribute__((noinline))
 void wifiDoConnect(const PendingConnectReq &req) {
     gWifi.staBaForJoin = __atomic_load_n(&gWifi.allowStaBa, __ATOMIC_ACQUIRE);
@@ -5195,7 +5197,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
         if (gWifi.lock) IOLockLock(gWifi.lock);
         const uint64_t nowMs = wifiNowMs();
         const int found = opd2515_a80211::selectJoinBss(gWifi.aps, gWifi.numAps, req.ssid, req.ssidLen,
-                                                       req.hasBssid ? req.bssid : nullptr, nowMs);
+                                                       req.hasBssid ? req.bssid : nullptr, nowMs, gWifiBand);
         if (found >= 0) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
             ageMs = nowMs - ap.lastSeenMs;
@@ -6809,6 +6811,8 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
     }
     return false;
 }
+
+extern "C" void opd2515_wifi_tune_band(uint32_t preference) { gWifiBand = preference; }   // from the next connection on
 
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (!subcmd || !subcmd[0]) return;

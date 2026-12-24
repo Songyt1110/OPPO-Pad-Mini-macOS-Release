@@ -2124,6 +2124,8 @@ bool swrSdcaWrite8(volatile uint8_t *swr, uint32_t dev, uint32_t addr, uint8_t d
     return swrFifoWrite8(swr, dev, wire, data, pg.cmdId);
 }
 
+volatile uint32_t gMicGainDb = 0u;   // s6 tune mic.gain; 0 = 18 dB
+
 bool swrSdcaUpdate8(volatile uint8_t *swr, uint32_t dev, uint32_t addr, uint8_t mask, uint8_t bits, SwrPager &pg) {
     int32_t cur = swrSdcaRead8(swr, dev, addr, pg);
     if (cur < 0) return false;
@@ -2463,9 +2465,10 @@ void runMicCapture(bool liveContinuous) {
                    swrFifoWrite8(swr.va, wcdDev, 0x62u, 0x02u, pg.cmdId) &&
                    swrFifoWrite8(swr.va, wcdDev, 0x72u, 0x02u, pg.cmdId) &&
                    swrFifoWrite8(swr.va, wcdDev, 0x4cu, 0x02u, pg.cmdId);
-        // +18 dB analog gain (0x0e=ADC1, 0x0f=ADC2, 0x10=ADC3; stock default=0x20=0dB, bump slightly if needed via swr w)
-        if (useAmic1) ok = ok && swrSdcaUpdate8(swr.va, wcdDev, 0x4018000eu, 0x1fu, 12u, pg);
-        if (useAmic4) ok = ok && swrSdcaUpdate8(swr.va, wcdDev, 0x40180010u, 0x1fu, 12u, pg);
+        // Analog gain, 1.5 dB a step, 0..20 (0x0e=ADC1, 0x0f=ADC2, 0x10=ADC3; the stock system records with 0 dB)
+        const uint32_t gainStep = gMicGainDb != 0u ? gMicGainDb * 2u / 3u : 12u;
+        if (useAmic1) ok = ok && swrSdcaUpdate8(swr.va, wcdDev, 0x4018000eu, 0x1fu, gainStep, pg);
+        if (useAmic4) ok = ok && swrSdcaUpdate8(swr.va, wcdDev, 0x40180010u, 0x1fu, gainStep, pg);
 
         int32_t ps0 = -1, ps2 = -1;
         for (unsigned r = 0; r < 25u; ++r) {
@@ -3388,3 +3391,5 @@ extern "C" void opd2515_stage6_init(void) {
     opd2515_flash_init();
     opd2515_camera_init();
 }
+
+extern "C" void opd2515_mic_tune_gain(uint32_t db) { gMicGainDb = db; }

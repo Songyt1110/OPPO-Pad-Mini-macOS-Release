@@ -33,11 +33,13 @@ typedef struct { const char *key; long lo, hi, stock; const char *set, *zero; } 
 static const Knob knobs[] = {
     { "charge.mode",     0, 1, 0,    "kern.opd2515.charge_mode=%ld", NULL },
     { "charge.limit",    0, 95, 0,   "kern.opd2515.charge_limit=%ld", NULL },
+    { "charge.gap",      0, 30, 0,   "s6 tune charge.gap %ld", NULL },     // percent below the limit where charging starts again, 0 = 5
     { "charge.current",  0, 61, 61,  "kern.opd2515_fastchg=%ld", NULL },   // 100 mA on the cable, 0 = no fast charging
     { "charge.bypass",   0, 1, 0,    "s6 tune charge.bypass %ld", NULL },
     { "gpu.max",         0, 1225, 0, "gpu cap %ld", NULL },
     { "gpu.min",         0, 1225, 0, "s6 tune gpu.min %ld", NULL },
     { "gpu.temp",        0, 98, 0,   "s6 tune gpu.temp %ld", NULL },
+    { "gpu.mem",         0, 3, 0,    "s6 tune gpu.mem %ld", NULL },        // memory clock with the GPU: 0 stock, 1 less, 2 more, 3 most
     { "cpu.max0",        0, 3801, 0, "s6 tune cpu.max0 %ld", NULL },
     { "cpu.max1",        0, 3801, 0, "s6 tune cpu.max1 %ld", NULL },
     { "cpu.min",         0, 2400, 0, "s6 tune cpu.min %ld", NULL },
@@ -57,6 +59,8 @@ static const Knob knobs[] = {
     { "cover",           0, 1, 1,    "kern.opd2515.hall_enable=%ld", NULL },
     { "sound.rest",      0, 1, 1,    "rproc audio rest %ld", NULL },
     { "wifi.saver",      0, 1, 1,    "s6 wifi ps on", "s6 wifi ps off" },
+    { "wifi.band",       0, 2, 0,    "s6 tune wifi.band %ld", NULL },      // 0 rather 5 GHz, 1 the strongest, 2 rather 2.4 GHz
+    { "mic.gain",        0, 30, 0,   "s6 tune mic.gain %ld", NULL },       // dB, 0 = 18
     { "sleep.depth",     1, 3, 3,    "kern.opd2515.sleep_depth=%ld", NULL },
     { "sleep.bluetooth", 0, 1, 1,    "bt rest 2", "bt rest 0" },
 };

@@ -2408,6 +2408,10 @@ static void powerModeApply(void) {
 extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
 
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
+extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
+extern "C" void opd2515_battery_set_charge_gap(uint32_t percent);
+extern "C" void opd2515_mic_tune_gain(uint32_t db);
+extern "C" void opd2515_wifi_tune_band(uint32_t preference);
 extern "C" void opd2515_backlight_boost(uint32_t on);
 extern "C" void opd2515_colour_dim(uint32_t percent);
 extern "C" void opd2515_colour_kelvin(uint32_t k);
@@ -2441,9 +2445,13 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
     { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
     { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
+    { "gpu.mem",    1u,    3u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 more, 3 most
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "screen.boost", 1u,  1u,     nullptr,       opd2515_backlight_boost },   // full brightness goes into the panel's high brightness range
     { "charge.bypass", 1u, 1u,     nullptr,       opd2515_battery_set_bypass },   // the charger feeds the tablet, the battery rests
+    { "charge.gap", 2u,    30u,    nullptr,       opd2515_battery_set_charge_gap },   // percent below the charge limit where charging starts again
+    { "mic.gain",   1u,    30u,    nullptr,       opd2515_mic_tune_gain },     // dB before the converter, from the next recording on
+    { "wifi.band",  1u,    2u,     nullptr,       opd2515_wifi_tune_band },    // 1 the strongest access point, 2 rather 2.4 GHz
     { "screen.kelvin", 2600u, 6900u, nullptr,     opd2515_colour_kelvin },     // the stock system's colour temperatures
     { "screen.dim", 10u,   100u,   nullptr,       opd2515_colour_dim },        // percent of the light that is left, below the lowest brightness
 };

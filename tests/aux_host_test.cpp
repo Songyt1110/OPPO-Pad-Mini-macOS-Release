@@ -53,6 +53,14 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionNone);
     // Drop to 75 -> resume
     assert(chargeLimitEval(st, true, true, 75u, false) == kChgActionResume);
+    {   // the owner's own distance below the limit
+        ChargeLimitState own = {};
+        chargeLimitInit(own, true, 80u);
+        own.gapPct = 20u;
+        assert(chargeLimitEval(own, true, true, 80u, false) == kChgActionPause);
+        assert(chargeLimitEval(own, true, true, 61u, false) == kChgActionNone);
+        assert(chargeLimitEval(own, true, true, 60u, false) == kChgActionResume);
+    }
     assert(!st.paused);
     // Pause again at 82, then unplug -> auto-resume
     assert(chargeLimitEval(st, true, true, 82u, false) == kChgActionPause);

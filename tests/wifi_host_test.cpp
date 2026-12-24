@@ -1732,6 +1732,18 @@ static void testJoinBssSelection() {
     b.rssiDbm = -73;
     a.rssiDbm = -50;
     assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now) == 1);
+
+    // The owner's band: a (index 1) is 5 GHz and near, b (index 0) is 2.4 GHz and farther.
+    a.freqMhz = 5180, a.rssiDbm = -45, a.lastSeenMs = now;
+    b.freqMhz = 2437, b.rssiDbm = -65, b.lastSeenMs = now;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandFast) == 1);
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandStrongest) == 1);
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandLow) == 0);
+    a.rssiDbm = -70;
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandFast) == 1);
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandStrongest) == 0);
+    b.rssiDbm = -85;   // 2.4 GHz out of reach: never at the price of the connection
+    assert(selectJoinBss(aps, 2, ssid, sizeof(ssid), nullptr, now, kBandLow) == 1);
 }
 
 static void testScanCacheRefresh() {

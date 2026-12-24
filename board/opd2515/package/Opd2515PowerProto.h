@@ -1657,6 +1657,20 @@ inline uint32_t adrenoGbifCurAbMbps(uint64_t ramBeats, uint64_t spanNs) {
     return (ab > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ab);
 }
 
+// Which memory step goes with a GPU step: what the device tree says, or what the owner prefers. gpuBwDcvsStep still raises it when the
+// measured traffic asks for more, so "less" costs speed only where a load is new.
+enum : uint32_t { kGpuMemStock = 0u, kGpuMemLess = 1u, kGpuMemMore = 2u, kGpuMemMost = 3u };
+inline uint32_t gpuBwPreferred(uint32_t stockIdx, uint32_t count, uint32_t preference) {
+    if (stockIdx == 0u || count < 2u) return stockIdx;   // no vote stays no vote
+    const uint32_t top = count - 1u;
+    switch (preference) {
+    case kGpuMemLess: return stockIdx > 3u ? stockIdx - 2u : (stockIdx > 1u ? stockIdx - 1u : 1u);
+    case kGpuMemMore: return stockIdx + 2u < top ? stockIdx + 2u : top;
+    case kGpuMemMost: return top;
+    default:          return stockIdx;
+    }
+}
+
 struct GpuBwDcvsState {
     uint32_t curBwIdx;
     uint32_t gxCapOpp;       // memory-bound GX ceiling (0 = uncapped)

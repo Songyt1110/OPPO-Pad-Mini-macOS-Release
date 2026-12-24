@@ -1777,6 +1777,8 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
+
 static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
     uint32_t bwIdx = 0u;
     if (opp < gNumGpu) {
@@ -1785,7 +1787,7 @@ static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
             if (gBwKbps[i] > gGpuKbps[opp]) { bwIdx = i; break; }
         }
     }
-    return bwIdx;
+    return opd2515_power::gpuBwPreferred(bwIdx, gNumBw, gGpuMemPref);
 }
 
 __attribute__((noinline))
@@ -4571,6 +4573,7 @@ int opd2515_gpu_sleep_vote(void) {
 // Thread context. on = 1: switch the GPU off and keep it off, waits up to ms for it; 0 = the next frame may have it again.
 // 0 = off (or allowed again), 1 = no GPU service, negative = it stayed on.
 void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
+void opd2515_gpu_tune_mem(uint32_t preference) { gGpuMemPref = preference; }
 
 int opd2515_gpu_park(int on, uint32_t ms) {
     if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return 1;

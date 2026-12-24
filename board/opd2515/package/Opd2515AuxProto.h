@@ -79,6 +79,7 @@ struct ChargeLimitState {
     uint32_t pauseCount;
     uint32_t resumeCount;
     bool     bypass;        // the user's "run from the charger": paused at any charge, not only at the limit
+    uint8_t  gapPct;        // charging starts again so far below the limit; 0 = kChgLimitHystPct
 };
 
 enum ChargeLimitAction : uint8_t {
@@ -124,8 +125,8 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         st.pauseCount++;
         return kChgActionPause;
     }
-    const uint32_t resumeFloor = (st.limitPct > kChgLimitHystPct)
-                               ? (st.limitPct - kChgLimitHystPct) : 50u;
+    const uint32_t gap = st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    const uint32_t resumeFloor = (st.limitPct > gap) ? (st.limitPct - gap) : 50u;
     if (!st.paused && socPct >= st.limitPct) {
         st.paused = true;
         st.pauseCount++;

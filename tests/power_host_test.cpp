@@ -815,6 +815,15 @@ static void testWave3BGen8BwDcvs() {
     assert((voteW & 0x1ffu) == 0x10au); // bwIdx=10 + AB_VALID=1
     assert((voteW >> 16) == 0xda56u);   // (63700 * 65536000) / (4 * 18671875) = 55894 = 0xda56
 
+    // The owner's memory preference: no vote stays no vote, never outside the table, less <= stock <= more <= most.
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        const uint32_t less = gpuBwPreferred(i, 11u, kGpuMemLess), more = gpuBwPreferred(i, 11u, kGpuMemMore), most = gpuBwPreferred(i, 11u, kGpuMemMost);
+        assert(gpuBwPreferred(i, 11u, kGpuMemStock) == i);
+        assert(less <= i && i <= more && more <= most && most <= 10u);
+        assert(i == 0u ? most == 0u : (less >= 1u && most == 10u));
+    }
+    assert(gpuBwPreferred(9u, 11u, kGpuMemLess) == 7u && gpuBwPreferred(9u, 11u, kGpuMemMore) == 10u);
+
     // 2. Disabled mode is strict pass-through (zero behavioral change)
     GpuBwDcvsState st = {};
     st.init();
