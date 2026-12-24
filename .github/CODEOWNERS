@@ -6,3 +6,32 @@
 /scripts/ @GuangYiDing
 /board/opd2515/ @GuangYiDing
 /releases/ @GuangYiDing
+
+# Deep sleep / wake, CPU-GPU performance & thermal scheduling, and GPU core drivers
+/board/opd2515/package/Opd2515Lpm* @Songyt1110 @GuangYiDing
+/board/opd2515/package/Opd2515ThermalPower.cpp @Songyt1110 @GuangYiDing
+/board/opd2515/package/Opd2515Agx* @Songyt1110 @GuangYiDing
+/board/opd2515/package/Opd2515GpuProbe.cpp @Songyt1110 @GuangYiDing
+/board/opd2515/package/Opd2515Gen8Regs.h @Songyt1110 @GuangYiDing
+/board/opd2515/configs/gpu-firmware.pins @Songyt1110 @GuangYiDing
+/board/opd2515/configs/NativeAdrenoMetal.primelist @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0013-opd2515-cpu-idle-helper.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0014-opd2515-psci-cpu-idle.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0029-upstream-macos-gpu-bundles-sandbox-map.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0032-opd2515-usbcon-host-suspend-and-pm.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0033-opd2515-arm64-amp-edge-scheduler.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0034-opd2515-ufs-ddr-qos-guard.patch @Songyt1110 @GuangYiDing
+/board/opd2515/patches/xnu/0042-opd2515-hide-zero-cpu-frequency-sysctls.patch @Songyt1110 @GuangYiDing
+/tests/lpm_host_test.cpp @Songyt1110 @GuangYiDing
+/tests/power_thermal_sim_host_test.cpp @Songyt1110 @GuangYiDing
+/tests/agx_bo_hold_host_test.cpp @Songyt1110 @GuangYiDing
+
+# Apple ecosystem (AirDrop / AWDL, Keychain / AKS, /Library/Apple)
+/board/opd2515/package/Opd2515WifiAwdl* @GuangYiDing
+/board/opd2515/package/Opd2515AwdlProto.h @GuangYiDing
+/board/opd2515/package/KeyStoreProbe.cpp @GuangYiDing
+/board/opd2515/package/Opd2515KeyStore* @GuangYiDing
+/board/opd2515/patches/xnu/0015-opd2515-awdl-allow-wifip2pd.patch @GuangYiDing
+/tools/tablet/opd-materialize-library-apple.sh @GuangYiDing
+/tests/awdl_host_test.cpp @GuangYiDing
+/tests/keystore_* @GuangYiDing

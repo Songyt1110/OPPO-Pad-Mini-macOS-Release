@@ -249,6 +249,139 @@ static inline bool opd_join_gen_complete(OpdJoinGenTracker *t, uint32_t gen) {
     return true;
 }
 
+// SMEM 626 is a single C string. Other remoteprocs may use multi-string items.
+static inline size_t opd_crash_text(char *dst, size_t cap, const uint8_t *src, size_t len, bool single) {
+    if (!dst || !cap) return 0;
+    size_t n = 0, last = 0;
+    for (size_t i = 0; src && i < len && n < cap - 1; ++i) {
+        const uint8_t b = src[i];
+        if (!b && single) break;
+        if (b >= 32 && b < 127) {
+            dst[n++] = (char)b;
+            last = n;
+        } else if (n && dst[n - 1] != ' ') {
+            dst[n++] = ' ';
+        }
+    }
+    dst[last] = 0;
+    return last;
+}
+
+// Numeric metadata only. One slot per milestone: a burst of e.g. foreign-channel
+// or GET_POWER events cannot evict the last successful scan or the first GET.
+enum OpdFaultEvent {
+    WF_REQUEST, WF_CACHE_HIT, WF_COALESCED, WF_JOIN_GUARD, WF_FRESH_LINK_GUARD,
+    WF_COVERAGE_HIT, WF_AWDL_DATA_GUARD, WF_WMI_SUBMIT, WF_WMI_STARTED,
+    WF_FOREIGN_CHANNEL, WF_HOME_CHANNEL, WF_COMPLETED, WF_ABORTED, WF_START_FAILED,
+    WF_TIMEOUT, WF_ADDBA, WF_REO, WF_WMI_REO, WF_MGMT, WF_ADDBA_DONE,
+    WF_SLAVE, WF_WLAN, WF_FAULT, WF_FATAL, WF_RESET, WF_LINK_LOST, WF_RESTART, WF_QMI, WF_QMI_DONE,
+    WF_QMI_FAILED, WF_WMI_READY, WF_DP_READY, WF_GET_POWER, WF_GET_OFF,
+    WF_SET_POWER, WF_DISCONNECT, WF_AVAILABLE_OPEN, WF_AVAILABLE_READY,
+    WF_POWER_CHANGED, WF_ASSOC_REQUEST, WF_ASSOC_DONE, WF_RESULT, WF_COUNT
+};
+
+static inline OpdFaultEvent opd_scan_milestone(uint32_t type, uint32_t reason) {
+    switch (type) {
+    case 1: return WF_WMI_STARTED;
+    case 2: return reason == 0 ? WF_COMPLETED : WF_ABORTED;
+    case 4: return WF_HOME_CHANNEL;
+    case 8: return WF_FOREIGN_CHANNEL;
+    case 0x10: return WF_START_FAILED;
+    default: return WF_COUNT;
+    }
+}
+
+// a..d: scan milestones = request, scan ID, vdev, flags/frequency/reason;
+// ADDBA = TID, window, submission bits (REO/WMI/response), descriptor;
+// MGMT = descriptor, completion status; REO = cmd, execution status;
+// QMI = message, transaction, result, error; GET = returned, raw, visible, errno.
+struct OpdFaultMark {
+    uint64_t ms, awdlDataMs;
+    uint32_t order, a, b, c, d;
+    uint32_t staMhz, awdlMhz, awdlUp, ps;
+};
+
+enum OpdRingKind : uint32_t { WF_NONE, WF_CE_TX, WF_CE_RX, WF_REO_RING, WF_WBM, WF_TCL, WF_MGMT_RX };
+
+struct OpdRingSample {
+    uint32_t kind, index, source, failure, dma, reg, sw, words, stride;
+};
+
+struct OpdWifiFault {
+    uint64_t ms, ringMs, rxMs, txMs;
+    uint32_t epoch, rings;
+    OpdRingSample ring;
+    OpdFaultMark marks[WF_COUNT];
+};
+
+struct OpdWifiRecorder {
+    OpdWifiFault live, saved;
+    uint32_t order;
+    bool active;
+
+    void freeze(uint64_t now) {
+        if (active) return;
+        live.ms = now;
+        live.epoch = saved.epoch + 1u;
+        saved = live;
+        memset(&saved.marks[WF_FAULT], 0, (WF_COUNT - WF_FAULT) * sizeof(OpdFaultMark));
+        memset(&live, 0, sizeof(live));
+        active = true;
+    }
+
+    void invalid(uint64_t now, const OpdRingSample &sample) {
+        freeze(now);
+        if (!saved.rings) {
+            saved.ring = sample;
+            saved.ringMs = now;
+        }
+        if (saved.rings != UINT32_MAX) ++saved.rings;
+    }
+
+    void note(OpdFaultEvent ev, OpdFaultMark m) {
+        if (ev >= WF_COUNT) return;
+        m.order = ++order;
+        if (ev == WF_FAULT || ev == WF_FATAL || ev == WF_RESET) freeze(m.ms);
+        if (!active) {
+            if (ev == WF_ADDBA) live.marks[WF_ADDBA_DONE] = {};
+            if (ev == WF_MGMT && live.marks[WF_ADDBA].order && live.marks[WF_ADDBA].d == m.a)
+                live.marks[WF_ADDBA_DONE] = m;
+            live.marks[ev] = m;
+            // Keep the first association after notification alongside the fault.
+            if (saved.epoch && (ev == WF_ASSOC_REQUEST || ev == WF_ASSOC_DONE) &&
+                !saved.marks[ev].order) saved.marks[ev] = m;
+            return;
+        }
+        // The first ring may go bad before SMP2P signals 0x106 then 0x107.
+        if ((ev == WF_SLAVE || ev == WF_WLAN) && !saved.marks[WF_FATAL].order &&
+            !saved.marks[WF_RESTART].order) saved.marks[ev] = m;
+        if (ev < WF_FAULT) return; // do not overwrite pre-fault scan/BA/SMP2P
+        if (ev == WF_GET_POWER && !m.a && !saved.marks[WF_GET_OFF].order)
+            saved.marks[WF_GET_OFF] = m;
+        if ((ev == WF_FAULT || ev == WF_FATAL || ev == WF_GET_POWER || ev == WF_QMI_FAILED ||
+             ev == WF_AVAILABLE_OPEN) && saved.marks[ev].order) return;
+        saved.marks[ev] = m;
+        if (ev == WF_RESULT) active = false;
+    }
+};
+
+void opd_wifi_fault_init(void);
+void opd_wifi_fault_note(OpdFaultEvent ev, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0);
+int opd_wifi_format_fault(char *buf, uint32_t cap);
+
+static inline const char *opd_fault_label(const char *const *labels, size_t count, uint32_t index) {
+    return index < count ? labels[index] : "unknown";
+}
+
+// snprintf can fail or report more bytes than fit. Reserve the terminator.
+static inline uint32_t opd_fault_advance(uint32_t pos, uint32_t cap, int n) {
+    if (!cap) return 0;
+    if (pos >= cap) return cap - 1u;
+    if (n <= 0) return pos;
+    uint32_t room = cap - 1u - pos;
+    return pos + ((uint32_t)n < room ? (uint32_t)n : room);
+}
+
 // ---- 5. Stage-6 Wi-Fi diag summary (Stage6 -> Wifi) ----
 typedef struct {
     uint32_t healthBits;   // subset of OPD_WHEALTH_*

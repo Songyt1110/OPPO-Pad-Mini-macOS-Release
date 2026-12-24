@@ -106,10 +106,25 @@ inline bool validRingOffset(uint32_t offset, uint32_t words, uint32_t stride) {
     return stride != 0 && offset < words && offset % stride == 0;
 }
 
+enum RingSource : uint32_t { RingValid, RingBar, RingDma, RingSoftware };
+enum RingFailure : uint32_t { RingNone, RingAllOnes, RingRange, RingAlignment, RingGeometry };
+
+inline RingFailure ringFailure(uint32_t offset, uint32_t words, uint32_t stride) {
+    if (validRingOffset(offset, words, stride)) return RingNone;
+    if (offset == UINT32_MAX) return RingAllOnes;
+    if (!stride || !words) return RingGeometry;
+    return offset >= words ? RingRange : RingAlignment;
+}
+
+inline RingSource invalidRingHead(uint32_t dma, uint32_t reg, uint32_t tail, uint32_t words, uint32_t stride) {
+    if (!validRingOffset(reg, words, stride)) return RingBar;
+    if (!validRingOffset(dma, words, stride)) return RingDma;
+    return validRingOffset(tail, words, stride) ? RingValid : RingSoftware;
+}
+
 inline bool readRingHead(uint32_t dma, uint32_t reg, uint32_t tail,
                          uint32_t words, uint32_t stride, uint32_t &head) {
-    if (!validRingOffset(reg, words, stride) || !validRingOffset(dma, words, stride) ||
-        !validRingOffset(tail, words, stride)) return false;
+    if (invalidRingHead(dma, reg, tail, words, stride) != RingValid) return false;
     head = dma != tail ? dma : reg;
     return true;
 }

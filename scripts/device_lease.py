@@ -639,11 +639,16 @@ def renew_lease(
     if not token or token == "bypass":
         return True
     key = _resource_key(resource, build_root)
-    now = _now()
     with _coord_lock(key) as state_path:
+        # Sample time after acquiring the lock so waiting cannot extend a
+        # lease whose TTL elapsed while another process held the lock.
+        now = _now()
         state = _read_json(state_path, {"leases": {}, "queue": []})
+        changed = _prune_state(state, now)
         info = state.get("leases", {}).get(token)
         if not info:
+            if changed:
+                _atomic_write_json(state_path, state)
             return False
         eff_ttl = float(ttl_sec if ttl_sec is not None else info.get("ttl_sec", 180.0))
         info["renewed_at"] = now
@@ -908,18 +913,22 @@ class DeviceLease:
             self._prev_env = os.environ.get(env_var)
             os.environ[env_var] = self.token
             eff_ttl = float(self.ttl_sec if self.ttl_sec is not None else DEFAULT_TTL[self.mode])
-            interval = max(2.0, min(30.0, eff_ttl / 3.0))
+            interval = max(0.01, min(30.0, eff_ttl / 3.0))
             self._stop_evt = threading.Event()
 
             def _hb() -> None:
                 while self._stop_evt and not self._stop_evt.wait(interval):
                     try:
-                        renew_lease(
+                        renewed = renew_lease(
                             self.token,
                             resource=self.resource,
                             build_root=self.build_root,
                             ttl_sec=eff_ttl,
                         )
+                        if not renewed:
+                            print(f"[{self.resource}-lease] Lease no longer active; stopping heartbeat.",
+                                  file=sys.stderr, flush=True)
+                            return
                     except Exception:
                         pass
 

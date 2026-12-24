@@ -33,6 +33,8 @@ enum Opd2515WifiResult {
     OPD_WIFI_RES_FAIL    = 1,
     OPD_WIFI_RES_TIMEOUT = 2,
     OPD_WIFI_RES_BAD_KEY = 3,
+    // L2 association accepted for enterprise; EAP/4-way completion still pending.
+    OPD_WIFI_RES_ASSOC_ACCEPTED = 4,
 };
 
 struct Opd2515WifiBss {
@@ -64,7 +66,7 @@ struct Opd2515WifiStatus {
     bool     inMission;
     bool     dpReady;
     bool     eapolDone;
-    uint8_t  akmSuite;   // 0=Open, 2=WPA2-PSK, 6=WPA2-SHA256, 8=WPA3-SAE
+    uint8_t  akmSuite;   // 0=Open, 1=WPA2-EAP/802.1X, 2=WPA2-PSK, 6=WPA2-SHA256, 8=WPA3-SAE
     uint8_t  pmfActive;  // 1 if 802.11w PMF active
     uint8_t  phyMode;    // 0=legacy, 1=11n, 2=11ac, 3=11ax(HE)
     uint8_t  bwMhz;      // 20, 40, 80, 160
@@ -102,18 +104,25 @@ void opd2515_wifi_net_dump_stats(void);
 void opd2515_wifi_net_on_client_opened(void);
 void opd2515_wifi_net_note_manual_join(void);
 void opd2515_wifi_net_on_manual_leave(void);
+bool opd2515_wifi_net_retry_pending(void);
+bool opd2515_wifi_net_retry_offline(void);
+uint32_t opd2515_wifi_net_begin_recovery(void);
+void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready);
+void opd2515_wifi_set_recovering(bool active);
 
 // Implemented in Opd2515Wifi.cpp:
 void opd2515_wifi_autostart(void);
 void opd2515_wifi_set_callbacks(const struct Opd2515WifiNetCallbacks *cb);
+int  opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32_t descriptorLen);
+bool opd2515_wifi_enterprise_msk_window_open(void);
 void opd2515_wifi_get_status(struct Opd2515WifiStatus *out);
 void opd2515_wifi_get_mac(uint8_t out[6]);
 bool opd2515_wifi_get_country(char out[3]);
 int  opd2515_wifi_bss_count(void);
 bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out);
-int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs);
+int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs, uint32_t requestSeq);
 int  opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uint8_t *ssidLens, uint32_t numSsids,
-                                 bool wildcard, const uint32_t *freqs, uint32_t numFreqs);
+                                 bool wildcard, const uint32_t *freqs, uint32_t numFreqs, uint32_t requestSeq);
 bool opd2515_wifi_scan_covers(const uint32_t *freqs, uint32_t count, uint64_t now);
 void opd2515_wifi_forget_scan_coverage(void);
 void opd2515_wifi_req_abort_scan(void);

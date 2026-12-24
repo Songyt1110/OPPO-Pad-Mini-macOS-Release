@@ -21,6 +21,36 @@
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
 #include "OPDUnlockCore.h"
+#include "OPDIdleDisplayStatus.h"
+#include <notify.h>
+
+void OPDObserveIdleLock(void (^handler)(void)) {
+    static dispatch_once_t once;
+    static int token;
+    dispatch_once(&once, ^{
+        notify_register_dispatch(opd_idle::kNotification, &token,
+            dispatch_queue_create("org.unixnu.opdtouch.idle-lock", DISPATCH_QUEUE_SERIAL),
+            ^(int) { handler(); });
+    });
+}
+
+BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
+    using namespace opd_idle;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    Hardware hw{};
+    uint64_t idle = 0;
+    const uint64_t issued = [intent[@"seq"] unsignedLongLongValue];
+    return issued && [session[@"kCGSSessionAuditIDKey"] isEqual:intent[@"audit"]] &&
+           [session[@"kCGSSessionOnConsoleKey"] boolValue] &&
+           [session[@"kCGSessionLoginDoneKey"] boolValue] &&
+           ![session[@"CGSSessionScreenIsLocked"] boolValue] &&
+           readHardware(hw) && hw.mode() == 2 && guardHardware(hw) == Reject::None &&
+           hw.modeToken == [intent[@"modeToken"] unsignedLongLongValue] &&
+           hw.epoch == [intent[@"epoch"] unsignedLongLongValue] &&
+           hw.activity == [intent[@"activity"] unsignedLongLongValue] &&
+           readIdle(idle) && idle >= kIntentMs / 1000 && // also catch fresh USB HID input
+           uptimeMs() - issued < kIntentMs;
+}
 
 extern "C" void opd_reload_control_center(void);
 

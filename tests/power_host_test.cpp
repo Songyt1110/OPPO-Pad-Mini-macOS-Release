@@ -2,6 +2,7 @@
 // Directly #includes production header board/opd2515/package/Opd2515PowerProto.h.
 
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 
@@ -960,7 +961,118 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+#include "../board/opd2515/package/Opd2515Rproc.h"
+
+// Exercise the driver's workloop methods with only transport, timer and
+// publication side effects replaced. No duplicate model of the transitions.
+namespace battery_test {
+struct BatteryPollFixture {
+    struct Inbox {
+        unsigned signals = 0;
+        void interruptOccurred(void *, void *, int) { ++signals; }
+    } source;
+    Inbox *inbox = &source;
+    struct Timer {
+        uint32_t ms = 0;
+        void cancelTimeout() { ms = 0; }
+        void setTimeoutMS(uint32_t n) { ms = n; }
+    } req, refresh;
+    Timer *reqTimer = &req, *refreshTimer = &refresh;
+    OpdGlinkHandle *chan = nullptr;
+    uint64_t clockMs = 10;
+    int rc = -1;
+    unsigned sent = 0, finished = 0;
+    uint64_t nowMs() const { return clockMs; }
+    int opd2515_glink_send(OpdGlinkHandle *, const void *, uint32_t) { ++sent; return rc; }
+    void finishCycle() { ++finished; }
+    void notifyGlinkOwnersState(int) {}
+    void sm8845_usbcon_printf(const char *, ...) {}
+};
+#define OPD2515_BATTERY_POLL_HOST_TEST
+#include "../board/opd2515/package/Opd2515Battery.cpp"
+#undef OPD2515_BATTERY_POLL_HOST_TEST
+
+static void testPoll() {
+    Opd2515Battery b{};
+    b.validMask = 0x3fffu;
+    b.vals[2] = 8100;
+    b.setChannelUp(true);
+    auto fire = [&] {
+        assert(b.req.ms && b.inFlight != b.retryPending);
+        b.clockMs += b.req.ms;
+        b.req.cancelTimeout();
+        b.handleTimeout();
+    };
+    for (unsigned delay : {50u, 100u, 200u, 400u, 400u, 400u, 400u}) {
+        assert(b.retryPending && b.cursor == 0 && b.req.ms == delay);
+        unsigned sent = b.sent;
+        b.beginCycle();
+        assert(b.sent == sent); // notifications cannot bypass backoff
+        fire();
+    }
+    assert(b.sendErr == 8 && b.sendDrop == 1 && b.cursor == 1 && b.req.ms == 200);
+    assert(b.lastSendRc == -1 && b.lastSendOp == 0x30 && b.lastSendProp == 0);
+    while (b.retryPending && b.sendErr <= 14 * 8) fire();
+    assert(b.cursor == 14 && !b.inFlight && !b.retryPending && !b.finished);
+    assert(b.sendDrop == 14 && b.validMask == 0x3fff && b.vals[2] == 8100);
+    b.beginCycle();
+    b.rc = 0;
+    fire();
+    assert(!b.retryPending && !b.retryCount && b.inFlight && b.req.ms == 1500);
+    assert(b.cursor == 0 && b.reqArm == 1 && b.reqStartMs == b.clockMs);
+    b.clockMs += 4499;
+    b.beginCycle();
+    assert(!b.recoverStall && !b.timeouts);
+    ++b.clockMs;
+    b.beginCycle();
+    assert(b.recoverStall == 1 && b.timeouts == 1 && b.cursor == 1 && b.inFlight);
+    assert(b.validMask == 0x3ffe);
+    b.inFlight = false;
+    b.req.cancelTimeout();
+    b.beginCycle();
+    assert(b.recoverStall == 2 && b.cursor == 1 && b.inFlight && b.req.ms == 1500);
+    b.rc = -1;
+    fire();
+    assert(b.retryPending && b.cursor == 2);
+    b.clockMs += 5000;
+    b.beginCycle(); // lost retry timer must not invalidate the cached SOC
+    assert(b.recoverStall == 3 && b.retryCount == 2 && b.req.ms == 100);
+    assert(b.cursor == 2 && (b.validMask & 4u) && b.vals[2] == 8100);
+    b.setChannelUp(false);
+    assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == 14);
+    b.rc = 0;
+    b.setChannelUp(true);
+    assert(b.chanDownCnt == 1 && b.chanUpCnt == 2 && b.cursor == 0 && b.inFlight);
+    b.rc = -1;
+    b.startScan();
+    assert(b.scanning && b.retryPending && !b.inFlight && b.cursor == 14);
+    b.clockMs += 5000;
+    b.recoverOverdueRequest();
+    assert(b.recoverStall == 4 && b.retryPending && b.req.ms == 100);
+    for (unsigned i = 0; i < 7; ++i) fire();
+    assert(b.scanProp == 1 && b.retryPending && b.req.ms == 50);
+    b.rc = 0;
+    for (unsigned i = 0; i < 37 && b.scanning; ++i) fire();
+    assert(!b.scanning && b.cursor == 0 && b.inFlight && b.req.ms == 1500 && !b.finished);
+    b.scanReq = 1;
+    assert(!b.scanning && b.inFlight);
+    b.processPollRequests();
+    assert(b.scanning && !b.scanReq && b.inFlight);
+    // DOWN and UP between two workloop callbacks must cancel the old scan.
+    Opd2515Battery::onState(&b, 0);
+    Opd2515Battery::onState(&b, 1);
+    assert(b.scanning && b.source.signals == 2 && b.chanChanged == 3);
+    b.processPollRequests();
+    assert(!b.chanChanged && b.chanDownCnt == 2 && b.chanUpCnt == 3);
+    assert(!b.scanning && b.wasUp && b.inFlight && b.cursor == 0);
+    Opd2515Battery::onState(&b, 0);
+    b.processPollRequests();
+    assert(!b.scanning && !b.req.ms && b.cursor == 14);
+}
+} // namespace battery_test
+
 int main() {
+    battery_test::testPoll();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);

@@ -96,7 +96,7 @@ class WorktreeSupportTests(unittest.TestCase):
                 ["bash", "scripts/setup_worktree.sh", "--default-output-img"],
                 cwd=wt_dir,
             ).stdout.strip()
-            self.assertEqual(img, "out/opd2515-wt-fix-issue-48_test.img")
+            self.assertRegex(img, r"^out/opd2515-wt-fix-issue-48_test-[0-9a-f]{12}\.img$")
 
             # Idempotent re-run keeps existing valid links.
             res2 = _run(["bash", "scripts/setup_worktree.sh"], cwd=wt_dir)
@@ -117,6 +117,40 @@ class WorktreeSupportTests(unittest.TestCase):
             )
             self.assertIn("linked=1 kept=3", res4.stdout)
             self.assertEqual((wt_dir / "inputs").resolve(), (parent / "inputs").resolve())
+
+    def test_default_images_are_distinct_for_colliding_worktree_labels(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            shutil.copy2(SETUP_WORKTREE_SH, repo / "scripts/setup_worktree.sh")
+            _run(["git", "init", "-q", "-b", "main"], cwd=repo)
+            _run(["git", "config", "user.email", "test@example.invalid"], cwd=repo)
+            _run(["git", "config", "user.name", "Test"], cwd=repo)
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-qm", "init"], cwd=repo)
+
+            first = root / "one" / "same"
+            second = root / "two" / "same"
+            for path, branch in ((first, "fix/issue"), (second, "fix-issue")):
+                path.parent.mkdir()
+                _run(["git", "worktree", "add", "-q", "-b", branch, str(path), "main"], cwd=repo)
+
+            def output(path: Path) -> str:
+                return _run(["bash", "scripts/setup_worktree.sh", "--default-output-img"], cwd=path).stdout.strip()
+
+            a, b = output(first), output(second)
+            self.assertNotEqual(a, b)
+            self.assertEqual(a, output(first))
+            from_main = _run(
+                ["bash", "scripts/setup_worktree.sh", "--root", str(first), "--default-output-img"],
+                cwd=repo,
+            ).stdout.strip()
+            self.assertEqual(a, from_main)
+
+            for path in (first, second):
+                _run(["git", "switch", "-q", "--detach", "main"], cwd=path)
+            self.assertNotEqual(output(first), output(second))
 
     def test_build_scripts_wire_unixnu_device_and_cache_key(self):
         build_sh = BUILD_AND_AUDIT_SH.read_text(encoding="utf-8")

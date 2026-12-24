@@ -80,6 +80,9 @@ void testAutoBrightness() {
     }
     assert(compensateUnderOledLux(10000, 50u) == 0);
     assert(compensateUnderOledLux(200000, 100u) == 71000);
+    // A reading at or below zero is dark, and the subtraction cannot overflow
+    assert(compensateUnderOledLux(0, 55u) == 0);
+    assert(compensateUnderOledLux(INT32_MIN, 100u) == 0);
     assert(luxToBrightnessPct(0) == 8u);
     assert(luxToBrightnessPct(200000) == 46u);
     assert(luxToBrightnessPct(5000000) == 100u);

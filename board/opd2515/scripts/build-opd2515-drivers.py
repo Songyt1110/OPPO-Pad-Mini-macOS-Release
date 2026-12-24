@@ -404,6 +404,10 @@ nld_patches = [
         'extern bool opd2515_dpu_flushed(void);\n'
         'extern bool opd2515_dpu_set_fps(uint32_t hz);\n'
         'extern uint32_t opd2515_dpu_get_fps(void);\n'
+        'extern int opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);\n'
+        'extern void opd2515_dpu_vblank_arm(bool enable);\n'
+        'extern bool opd2515_dpu_vblank_teardown(void);\n'
+        'extern uint64_t opd2515_dpu_vblank_last_abs(void);\n'
         'extern uint32_t opd2515_disp_idle_pace_ns(uint64_t nowAbs);\n'
         'extern volatile uint32_t opd2515_ui_vrr_en;\n'
         '}',
@@ -527,7 +531,14 @@ nld_patches = [
     ),
     (
         '        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);',
-        '        vsyncTimer->wakeAtTime(vsyncNext);if(!dpout)native_legacy_vsync_observed(0,vsyncHz);',
+        '        if(!dpout && gopHwVblank) {\n'
+        '            opd2515_dpu_vblank_arm(true);\n'
+        '            uint64_t wd=0;nanoseconds_to_absolutetime(opd2515_disp::kVblankWatchdogNs,&wd);\n'
+        '            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);\n'
+        '        } else {\n'
+        '            vsyncTimer->wakeAtTime(vsyncNext);\n'
+        '        }\n'
+        '        if(!dpout)native_legacy_vsync_observed(0,vsyncHz);',
     ),
     (
         '        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}',
@@ -673,6 +684,7 @@ nld_patches = [
     (
         '    void stopVsync() {',
         '''    void stopVsync() {
+        teardownHwVblank();
         if(sleepFrameTimer) {
             sleepFrameTimer->cancelTimeout();
             if(auto *loop=getWorkLoop())loop->removeEventSource(sleepFrameTimer);
@@ -684,6 +696,7 @@ nld_patches = [
         '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;',
         '''        if(sleepFrameTimer)sleepFrameTimer->cancelTimeout();
         sleepRetiredUs=0;
+        if(!dpout && gopHwVblank && !vsyncWanted())opd2515_dpu_vblank_arm(false);
         if(!dpout)native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;''',
     ),
     (
@@ -755,7 +768,8 @@ nld_patches = [
         '        if(!idlePaceTimer) {\n'
         '            idlePaceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::idlePaceFired);\n'
         '            if(idlePaceTimer && loop->addEventSource(idlePaceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(idlePaceTimer);}\n'
-        '        }',
+        '        }\n'
+        '        initHwVblank();',
     ),
     (
         '    void flip(uint32_t iova,uint32_t stride) {\n'
@@ -768,6 +782,7 @@ nld_patches = [
         '    void flip(uint32_t iova,uint32_t stride) {\n'
         '        shownStride=stride;\n'
         '        if(!opd2515_dpu_flip(iova,stride)){directOn=false;}\n'
+        '        else if(!dpout && gopHwVblank){opd2515_dpu_vblank_arm(true);}\n'
         '    }',
     ),
     (
@@ -1174,8 +1189,149 @@ nld_patches = [
     ),
     (
         '        if(!retireSwap(request,true,confirmedTime))return;',
-        '        if(!retireSwap(request,true,confirmedTime))return;\n'
+        '        if(!retireSwap(request,true,confirmedTime)) {\n'
+        '            removeValidated(request);\n'
+        '            if(stagedRequest) {\n'
+        '                if(stagedReady)flipStagedNow();\n'
+        '                return;\n'
+        '            }\n'
+        '            transferred=false;\n'
+        '            timedKickDeferred=false;\n'
+        '            const OriginalLegacySwapRequest *head=pendingSwapRequest();\n'
+        '            if(head && head!=request)kickSwapQueue();\n'
+        '            return;\n'
+        '        }\n'
         '        if(confirmedTime)lastIdlePaceAbs=confirmedTime;',
+    ),
+    # Optional DPU 13.0 hardware VBlank IRQ (opt-in via dpu-hw-vblank=1, built-in !dpout only)
+    # plus retireSwap() failure wedge recovery (aligned with UniXNU/GopFramebuffer PR #16).
+    (
+        '    bool directOn=false,directBoot=true;',
+        '''    bool directOn=false,directBoot=true;
+    IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
+    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
+    static void hwVblankCallback(void *ctx) {
+        auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+        if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
+    }
+    static void hwVblankFired(OSObject *owner,IOInterruptEventSource *,int) {
+        static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
+    }
+    void initHwVblank() {
+        if(dpout || gopHwVblank)return;
+        unsigned hwVb=0;
+        PE_parse_boot_argn("dpu-hw-vblank",&hwVb,sizeof(hwVb));
+        if(hwVb==0)return;
+        IOWorkLoop *loop=getWorkLoop();
+        if(!loop)return;
+        if(!vblankWakeSource) {
+            vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
+            if(!vblankWakeSource || loop->addEventSource(vblankWakeSource)!=kIOReturnSuccess) {
+                OSSafeReleaseNULL(vblankWakeSource);
+                return;
+            }
+            vblankWakeSource->enable();
+        }
+        if(opd2515_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
+            gopHwVblank=true;
+            loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+                auto *d=static_cast<NativeLegacyDisplay *>(owner);
+                if(d && !d->dpout && d->gopHwVblank && d->vsyncArmed && d->vsyncWanted() && d->vsyncTimer) {
+                    opd2515_dpu_vblank_arm(true);
+                    uint64_t wd=0;nanoseconds_to_absolutetime(opd2515_disp::kVblankWatchdogNs,&wd);
+                    d->vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
+                }
+                return kIOReturnSuccess;
+            },this);
+        } else {
+            vblankWakeSource->disable();
+            loop->removeEventSource(vblankWakeSource);
+            OSSafeReleaseNULL(vblankWakeSource);
+        }
+    }
+    void teardownHwVblank() {
+        if(!dpout && gopHwVblank) {
+            (void)opd2515_dpu_vblank_teardown();
+            gopHwVblank=false;
+        }
+        if(vblankWakeSource) {
+            vblankWakeSource->disable();
+            if(auto *loop=getWorkLoop())loop->removeEventSource(vblankWakeSource);
+            OSSafeReleaseNULL(vblankWakeSource);
+        }
+    }
+    void hwVblankTick() {
+        if(dpout || !gopHwVblank)return;
+        const uint64_t hwTs=opd2515_dpu_vblank_last_abs();
+        const uint64_t now=hwTs?hwTs:mach_absolute_time();
+        if(gopVsyncPll)vsyncPllAnchor=now;
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+            native_legacy_vsync_observed(1,vsyncHz);
+            vsyncNext=now+vsyncInterval;
+            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
+            uint64_t wd=0;nanoseconds_to_absolutetime(opd2515_disp::kVblankWatchdogNs,&wd);
+            vsyncTimer->wakeAtTime(now+wd);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+        } else if(vsyncArmed && !vsyncWanted()) {
+            vsyncArmed=false;
+            if(vsyncTimer)vsyncTimer->cancelTimeout();
+            native_legacy_vsync_observed(2,vsyncHz);
+        }
+        if(!vsyncWanted() && !latchRequest) {
+            opd2515_dpu_vblank_arm(false);
+        }
+    }''',
+    ),
+    (
+        '                if(d->retireSwap(req,true,rel.retireTime)) {\n'
+        '                    if(d->stagedRequest) {\n'
+        '                        if(d->stagedReady)d->flipStagedNow();\n'
+        '                    } else {\n'
+        '                        d->transferred=false;\n'
+        '                        d->timedKickDeferred=false;\n'
+        '                        d->kickSwapQueue();\n'
+        '                    }\n'
+        '                }',
+        '                const bool retired=d->retireSwap(req,true,rel.retireTime);\n'
+        '                if(!retired)d->removeValidated(req);\n'
+        '                if(d->stagedRequest) {\n'
+        '                    if(d->stagedReady)d->flipStagedNow();\n'
+        '                } else {\n'
+        '                    d->transferred=false;\n'
+        '                    d->timedKickDeferred=false;\n'
+        '                    const auto *head=d->pendingSwapRequest();\n'
+        '                    if(retired || (head && head!=req))d->kickSwapQueue();\n'
+        '                }',
+    ),
+    (
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n'
+        '        unsigned retire=0,cpuPresent=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+        '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+        '        if(!(retire==1 || cpuPresent==1 || force))return false;',
+        '    bool retirementEnabled(bool force) const {\n'
+        '        if(force)return true;\n'
+        '        unsigned retire=0,cpuPresent=0;\n'
+        '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+        '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+        '        return retire==1 || cpuPresent==1;\n'
+        '    }\n'
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n'
+        '        if(!retirementEnabled(force))return false;',
+    ),
+    (
+        '        if(!retireSwap(request,force,confirmedTime))return;',
+        '        if(!retireSwap(request,force,confirmedTime)) {\n'
+        '            if(!opd2515_disp::shouldReleaseWedgedSwap(retirementEnabled(force),false))return;\n'
+        '            removeValidated(request);\n'
+        '            transferred=false;\n'
+        '            timedKickDeferred=false;\n'
+        '            const OriginalLegacySwapRequest *head=pendingSwapRequest();\n'
+        '            if(head && head!=request)kickSwapQueue();\n'
+        '            return;\n'
+        '        }',
     ),
     (
         '        if(hz<=60 || hz>240)return true;\n'
@@ -3018,6 +3174,10 @@ sources = [
     dpu_probe_src,
     hw_survey_src,
     buttons_src,
+    KITS / 'Opd2515IdleDisplay.h',
+    KITS / 'Opd2515IdleDisplayProto.h',
+    KITS / 'Opd2515Dp.h',
+    KITS / 'Opd2515Sensors.h',
     *qcom_srcs,
     KITS / 'Opd2515FwSlot.h',
     fw_src,
@@ -3027,8 +3187,10 @@ sources = [
     wifi_net_src,
     wifi_awdl_src,
     KITS / 'Opd2515Wifi.h',
+    KITS / 'Opd2515WifiRecoveryProto.h',
     KITS / 'Opd2515WifiProto.h',
     KITS / 'Opd2515WifiDpProto.h',
+    KITS / 'Opd2515WifiDiagProto.h',
     KITS / 'Opd2515WifiScan.h',
     KITS / 'Opd2515Wpa2.h',
     KITS / 'Opd2515AwdlProto.h',
@@ -3056,6 +3218,7 @@ sources = [
     audio_dev_src,
     KITS / 'Opd2515AudioVolume.h',
     KITS / 'Opd2515Rproc.h',
+    KITS / 'Opd2515WpssProto.h',
     geni_spi_src,
     touch_probe_src,
     touch_hid_src,

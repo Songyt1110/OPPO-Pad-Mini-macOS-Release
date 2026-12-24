@@ -103,6 +103,14 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
     return best;
 }
 
+// Apple80211 AUTH_UPPER values returned by IOC_AUTH_TYPE.  The macOS 27
+// eapolclient association gate accepts the EAP/802.1X family below; 0x0080 is
+// the observed WPA2-Enterprise member required before CIPHER_KEY/MSK delivery.
+constexpr uint32_t kAuthUpperWpa2Psk       = 0x0010u;
+constexpr uint32_t kAuthUpperWpa3Sae       = 0x0040u;
+constexpr uint32_t kAuthUpperWpa2Enterprise = 0x0080u;
+constexpr uint32_t kAuthUpperEapFamilyMask = 0x8000u | 0x4000u | 0x0800u | 0x0080u | 0x0004u | 0x0001u;
+
 // A completion alone does not say whether any BSS was refreshed. Access
 // under the Wi-Fi lock. Cached replies never begin a firmware scan.
 struct ScanCacheRefresh {
@@ -258,6 +266,23 @@ struct AssocReqLegacy {
 static_assert(sizeof(AssocReqLegacy) == 592 && __builtin_offsetof(AssocReqLegacy, network) == 0x0c &&
               __builtin_offsetof(AssocReqLegacy, network.bssid) == 0x30,
               "AssocReqLegacy ABI layout");
+
+// Apple80211 SET(APPLE80211_IOC_CIPHER_KEY=3) descriptor used by macOS
+// eapolclient after WPA2-Enterprise EAP success. The 64-byte MSK starts at
+// offset 0x10; RSN PMK is the first 32 bytes. Disassembly of the macOS 27
+// eapolclient confirms a 0x94-byte Apple80211Set payload with this layout.
+struct Apple80211CipherKey {
+    uint32_t version;
+    uint32_t key_length;
+    uint32_t cipher;
+    uint16_t flags;
+    uint16_t index;
+    uint8_t  key[128];
+    uint8_t  tail[0x94u - 0x10u - 128u];
+};
+static_assert(sizeof(Apple80211CipherKey) == 0x94u, "Apple80211CipherKey ABI size");
+static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 0x04u, "key_length offset");
+static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 0x10u, "key offset");
 
 struct AssocReq27 {
     uint32_t    version;

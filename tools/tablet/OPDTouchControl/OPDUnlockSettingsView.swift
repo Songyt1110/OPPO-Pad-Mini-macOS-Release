@@ -135,6 +135,18 @@ final class OPDUnlockDaemonClient {
     /// subsequent `com.apple.screenIsLocked` / Power-key lock triggers incur 0 ms I/O.
     static func primeCacheAsync() {
         _ = sacSwitchToLoginWindowFn
+        OPDObserveIdleLock {
+            // The daemon binds the one-shot claim to this executable, UID and
+            // audit session. Never do socket I/O on the main dispatch queue.
+            if getCachedAuthDBEnabled() == nil { _ = send(["cmd": "status"]) }
+            guard getCachedAuthDBEnabled() != nil,
+                  let intent = send(["cmd": "claim_idle_lock"]),
+                  intent["ok"] as? Bool == true else { return }
+            DispatchQueue.main.async {
+                guard OPDIdleLockIsCurrent(intent) else { return }
+                triggerLockScreen()
+            }
+        }
         DispatchQueue.global(qos: .utility).async {
             _ = send(["cmd": "status"])
         }

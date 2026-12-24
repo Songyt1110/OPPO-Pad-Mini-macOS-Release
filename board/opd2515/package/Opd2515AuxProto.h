@@ -164,6 +164,7 @@ static inline int32_t oledLeakMilliLux(uint32_t oledPct) {
     return kLeak[i] + (kLeak[i + 1u] - kLeak[i]) * static_cast<int32_t>(oledPct % 10u) / 10;
 }
 static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledPct) {
+    if (rawMilliLux <= 0) return 0;
     const int32_t comp = rawMilliLux - oledLeakMilliLux(oledPct);
     return comp > 0 ? comp : 0;
 }

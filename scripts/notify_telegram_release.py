@@ -154,6 +154,7 @@ def format_release_html(
     max_len: int = TELEGRAM_MAX_LEN,
 ) -> str:
     """Build a compact, Telegram-safe HTML release announcement within max_len chars."""
+    max_len = min(max_len, TELEGRAM_MAX_LEN)
     badge = "🧪" if prerelease else "🎉"
     kind = "尝鲜版发布" if prerelease else "正式发布"
     title_text = f"OPPO Pad Mini (OPD2515) 原生 macOS 27.3 — {tag} {kind}！"
@@ -182,16 +183,6 @@ def format_release_html(
         f'📢 官方频道：{html.escape(channel_url, quote=False)} ｜ 💬 交流群：{html.escape(group_url, quote=False)}'
     )
 
-    groups = extract_highlights(body)
-    highlight_lines: list[str] = []
-    if groups:
-        highlight_lines.append("✨ <b>本次更新亮点</b>")
-        for heading, bullets in groups:
-            if heading:
-                highlight_lines.append(f"\n<b>{md_inline_to_tg_html(heading)}</b>")
-            for b in bullets:
-                highlight_lines.append(f"• {md_inline_to_tg_html(b)}")
-
     def assemble(hl_lines: list[str]) -> str:
         parts = [header]
         if hl_lines:
@@ -202,20 +193,34 @@ def format_release_html(
         parts.append(footer)
         return "\n\n".join(parts)
 
-    msg = assemble(highlight_lines)
-    # Trim bullets from the end if the rendered text exceeds Telegram's 4096-character limit
-    trimmed = False
-    while tg_visible_len(msg) > max_len and len(highlight_lines) > 2:
-        highlight_lines.pop()
-        # Drop dangling section subheading if last item is a bold heading
-        while len(highlight_lines) > 1 and highlight_lines[-1].startswith("\n<b>"):
-            highlight_lines.pop()
-        trimmed = True
-        msg = assemble(highlight_lines + ["• …（更多详情请点击下方发布页查看）"])
+    # Reserve the title, upgrade guidance, contributor credit and release link
+    # before adding optional highlights. Never return an unsendable message.
+    base_message = assemble([])
+    if tg_visible_len(base_message) > max_len:
+        raise ValueError(f"Mandatory release announcement exceeds Telegram's {max_len}-character limit")
 
-    if trimmed and tg_visible_len(msg) > max_len:
-        msg = assemble([])
-    return msg
+    highlight_title = "✨ <b>本次更新亮点</b>"
+    highlight_lines: list[str] = []
+    omitted = False
+    for heading, bullets in extract_highlights(body):
+        pending_heading = [f"\n<b>{md_inline_to_tg_html(heading)}</b>"] if heading else []
+        for bullet in bullets:
+            candidate = (highlight_lines or [highlight_title]) + pending_heading + [
+                f"• {md_inline_to_tg_html(bullet)}"
+            ]
+            if tg_visible_len(assemble(candidate)) <= max_len:
+                highlight_lines = candidate
+                pending_heading = []
+            else:
+                omitted = True
+
+    # Keep later short highlights even if an earlier item was too large.
+    # Add a release-page hint only if the complete rendered message still fits.
+    if omitted:
+        candidate = (highlight_lines or [highlight_title]) + ["• …（更多详情请点击下方发布页查看）"]
+        if tg_visible_len(assemble(candidate)) <= max_len:
+            highlight_lines = candidate
+    return assemble(highlight_lines)
 
 
 def telegram_api_call(

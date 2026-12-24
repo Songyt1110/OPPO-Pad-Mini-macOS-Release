@@ -148,52 +148,90 @@ FORBIDDEN_SRC_EXTS = {
 }
 
 
-def pack_compliant_source_tarball(repo_root: Path, out_tar: Path) -> tuple[int, str]:
-    """Pack a clean 100% open-source tarball from git HEAD (excluding proprietary/large binary blobs)."""
-    # Use git ls-files so only tracked open-source files are packaged (excludes gitignored work/inputs/out)
-    files = subprocess.check_output(["git", "-C", str(repo_root), "ls-files", "-z"]).split(b"\x00")
+def _resolve_head(repo_root: Path) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"],
+        text=True,
+    ).strip()
+
+
+def _read_commit_file(repo_root: Path, commit: str, rel: str) -> bytes | None:
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{commit}:{rel}"],
+        capture_output=True, check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def pack_compliant_source_tarball(
+    repo_root: Path, out_tar: Path, *, commit: str | None = None,
+) -> tuple[int, str]:
+    """Pack the committed source tree, excluding proprietary/large release assets."""
+    commit = commit or _resolve_head(repo_root)
+    files = subprocess.check_output(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", "-z", commit],
+    ).split(b"\x00")
     rel_paths = [f.decode("utf-8") for f in files if f]
     required_notices = {"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"}
-    present = set(rel_paths)
-    missing = required_notices - present
+    missing = required_notices - set(rel_paths)
     if missing:
         raise RuntimeError(f"Repository missing required compliance notice files: {sorted(missing)}")
 
-    with tarfile.open(out_tar, "w:gz") as tf:
-        for rel in sorted(rel_paths):
-            # Exclude releases/ binary tarballs & screenshots to keep source OTA tiny (~2 MiB)
-            if rel.startswith(("releases/", "assets/screenshots/")):
-                continue
-            if any(rel.startswith(p) for p in FORBIDDEN_SRC_PREFIXES):
-                raise RuntimeError(f"Forbidden path tracked in repository: {rel}")
-            if Path(rel).suffix.lower() in FORBIDDEN_SRC_EXTS:
-                raise RuntimeError(f"Forbidden binary extension tracked in repository: {rel}")
-            fp = repo_root / rel
-            if fp.is_file():
-                tf.add(fp, arcname=rel)
+    for rel in rel_paths:
+        if rel.startswith(("releases/", "assets/screenshots/")):
+            continue
+        if any(rel.startswith(p) for p in FORBIDDEN_SRC_PREFIXES):
+            raise RuntimeError(f"Forbidden path tracked in repository: {rel}")
+        if Path(rel).suffix.lower() in FORBIDDEN_SRC_EXTS:
+            raise RuntimeError(f"Forbidden binary extension tracked in repository: {rel}")
+
+    # git archive reads the same immutable commit, including committed modes.
+    # It does not pick up locally edited, staged, deleted or untracked files.
+    with tempfile.TemporaryDirectory(prefix=".opd-source-", dir=out_tar.parent) as td:
+        archive = Path(td).resolve() / out_tar.name
+        subprocess.run(
+            ["git", "-C", str(repo_root), "archive", "--format=tar.gz",
+             f"--output={archive}", commit, "--", ".",
+             ":(exclude)releases/", ":(exclude)assets/screenshots/"],
+            check=True,
+        )
+        with tarfile.open(archive, "r:gz") as tf:
+            missing = required_notices - {m.name for m in tf if m.isfile()}
+        if missing:
+            raise RuntimeError(f"Source archive missing required compliance notices: {sorted(missing)}")
+        archive.replace(out_tar)
     return out_tar.stat().st_size, sha256_file(out_tar)
 
 
-def extract_unixnu_commit_from_setup(repo_root: Path) -> str:
-    setup = repo_root / "scripts" / "setup_build.sh"
-    if not setup.is_file():
+def extract_unixnu_commit_from_setup(repo_root: Path, *, commit: str | None = None) -> str:
+    if commit is None:
+        setup = repo_root / "scripts" / "setup_build.sh"
+        content = setup.read_bytes() if setup.is_file() else None
+    else:
+        content = _read_commit_file(repo_root, commit, "scripts/setup_build.sh")
+    if content is None:
         return ""
-    for line in setup.read_text(encoding="utf-8").splitlines():
+    for line in content.decode("utf-8").splitlines():
         if line.strip().startswith("UNIXNU_COMMIT="):
             return line.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
 
 
-def copy_compliance_notices(repo_root: Path, out_dir: Path) -> None:
+def copy_compliance_notices(repo_root: Path, out_dir: Path, *, commit: str | None = None) -> None:
     for src_rel, dst_name in (
         ("LICENSE", "LICENSE"),
         ("NOTICE", "NOTICE"),
         ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
         ("releases/efi/LICENSE", "EFI-LICENSE.txt"),
     ):
-        src = repo_root / src_rel
-        if src.is_file():
-            shutil.copy2(src, out_dir / dst_name)
+        if commit is None:
+            src = repo_root / src_rel
+            if src.is_file():
+                shutil.copy2(src, out_dir / dst_name)
+        else:
+            content = _read_commit_file(repo_root, commit, src_rel)
+            if content is not None:
+                (out_dir / dst_name).write_bytes(content)
 
 
 def build_compliant_ota_release(
@@ -222,7 +260,8 @@ def build_compliant_ota_release(
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
-    copy_compliance_notices(repo_root, out_dir)
+    source_commit = _resolve_head(repo_root) if mode == "source-build" else None
+    copy_compliance_notices(repo_root, out_dir, commit=source_commit)
 
     comp_entries: list[dict[str, object]] = []
     if unixnu_efi is not None and unixnu_efi.is_file():
@@ -275,21 +314,16 @@ def build_compliant_ota_release(
     if mode == "source-build":
         src_asset = f"opd2515-{release}-src.tar.gz"
         src_tar = out_dir / src_asset
-        src_size, src_sha = pack_compliant_source_tarball(repo_root, src_tar)
-        full_commit = git_sha
-        try:
-            full_commit = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()
-        except Exception:
-            pass
+        src_size, src_sha = pack_compliant_source_tarball(repo_root, src_tar, commit=source_commit)
         source_build_obj = {
             "repo_url": "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release.git",
             "ref": release,
-            "commit": full_commit,
+            "commit": source_commit,
             "source_tarball_asset": src_asset,
             "source_tarball_sha256": src_sha,
             "source_tarball_size": src_size,
             "unixnu_fork_url": "https://github.com/GuangYiDing/UniXNU.git",
-            "unixnu_commit": extract_unixnu_commit_from_setup(repo_root),
+            "unixnu_commit": extract_unixnu_commit_from_setup(repo_root, commit=source_commit),
             "kernel_args": kernel_args,
             "requires_local_firmware_pins": [
                 "board/opd2515/configs/gpu-firmware.pins",

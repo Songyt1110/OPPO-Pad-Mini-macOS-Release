@@ -138,26 +138,26 @@ static void testAuxAndDpcd() {
     assert(caps.enhancedFrame && caps.tps3Supported && caps.tps4Supported && caps.downspread && caps.extCapsPresent);
 }
 
+static const uint8_t kDellEdid[256] = {
+    0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x10,0xac,0x11,0x20,0x45,0x58,0x36,0x35,
+    0x0c,0x1f,0x01,0x04,0xc5,0x35,0x1e,0x78,0x3a,0xa3,0xa5,0xa7,0x56,0x51,0x9c,0x22,
+    0x0f,0x50,0x54,0xa5,0x4b,0x00,0x71,0x4f,0x81,0x80,0xa9,0xc0,0xd1,0xc0,0x01,0x01,
+    0x01,0x01,0x01,0x01,0x01,0x01,0x02,0x3a,0x80,0x18,0x71,0x38,0x2d,0x40,0x58,0x2c,
+    0x45,0x00,0x0f,0x28,0x21,0x00,0x00,0x1e,0x00,0x00,0x00,0xfd,0x00,0x38,0x4c,0x1e,
+    0x53,0x11,0x00,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,0x00,0x44,
+    0x45,0x4c,0x4c,0x20,0x44,0x32,0x34,0x32,0x31,0x48,0x0a,0x20,0x00,0x00,0x00,0xff,
+    0x00,0x42,0x52,0x46,0x48,0x4b,0x33,0x33,0x0a,0x20,0x20,0x20,0x20,0x20,0x01,0x2e,
+    0x02,0x03,0x1d,0xf3,0x49,0x90,0x04,0x03,0x02,0x90,0x00,0x12,0x13,0x1f,0x23,0x09,
+    0x07,0x07,0x67,0x03,0x0c,0x00,0x10,0x00,0x02,0x3a,0xe2,0x0f,0x01,0x01,0x1d,0x80,
+    0x18,0x71,0x1c,0x16,0x20,0x58,0x2c,0x25,0x00,0x0f,0x28,0x21,0x00,0x00,0x9e,0x01,
+    0x1d,0x00,0x72,0x51,0xd0,0x1e,0x20,0x6e,0x28,0x55,0x00,0x0f,0x28,0x21,0x00,0x00,
+    0x1e,0x8c,0x0a,0xd0,0x8a,0x20,0xe0,0x2d,0x10,0x10,0x3e,0x96,0x00,0x0f,0x28,0x21,
+    0x00,0x00,0x18,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x5e
+};
+
 static void testRealCapturedDellD2421hEdid() {
-    // Exact 256-byte EDID captured live on OPD2515 stock Android (`capture/dp-groundtruth/post_plug/ipc_drm_dp_aux.txt`)
-    static const uint8_t kDellEdid[256] = {
-        0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x10,0xac,0x11,0x20,0x45,0x58,0x36,0x35,
-        0x0c,0x1f,0x01,0x04,0xc5,0x35,0x1e,0x78,0x3a,0xa3,0xa5,0xa7,0x56,0x51,0x9c,0x22,
-        0x0f,0x50,0x54,0xa5,0x4b,0x00,0x71,0x4f,0x81,0x80,0xa9,0xc0,0xd1,0xc0,0x01,0x01,
-        0x01,0x01,0x01,0x01,0x01,0x01,0x02,0x3a,0x80,0x18,0x71,0x38,0x2d,0x40,0x58,0x2c,
-        0x45,0x00,0x0f,0x28,0x21,0x00,0x00,0x1e,0x00,0x00,0x00,0xfd,0x00,0x38,0x4c,0x1e,
-        0x53,0x11,0x00,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,0x00,0x44,
-        0x45,0x4c,0x4c,0x20,0x44,0x32,0x34,0x32,0x31,0x48,0x0a,0x20,0x00,0x00,0x00,0xff,
-        0x00,0x42,0x52,0x46,0x48,0x4b,0x33,0x33,0x0a,0x20,0x20,0x20,0x20,0x20,0x01,0x2e,
-        0x02,0x03,0x1d,0xf3,0x49,0x90,0x04,0x03,0x02,0x90,0x00,0x12,0x13,0x1f,0x23,0x09,
-        0x07,0x07,0x67,0x03,0x0c,0x00,0x10,0x00,0x02,0x3a,0xe2,0x0f,0x01,0x01,0x1d,0x80,
-        0x18,0x71,0x1c,0x16,0x20,0x58,0x2c,0x25,0x00,0x0f,0x28,0x21,0x00,0x00,0x9e,0x01,
-        0x1d,0x00,0x72,0x51,0xd0,0x1e,0x20,0x6e,0x28,0x55,0x00,0x0f,0x28,0x21,0x00,0x00,
-        0x1e,0x8c,0x0a,0xd0,0x8a,0x20,0xe0,0x2d,0x10,0x10,0x3e,0x96,0x00,0x0f,0x28,0x21,
-        0x00,0x00,0x18,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x5e
-    };
     const EdidSummary e = parseEdid(kDellEdid, sizeof(kDellEdid));
     assert(e.valid);
     assert(std::strcmp(e.mfg, "DEL") == 0);
@@ -371,6 +371,232 @@ static void testDpAudioHelpersAndAudioReach() {
     assert(nWr == 68u);
 }
 
+struct MockBridge {
+    const uint8_t *src;
+    uint8_t  blockBase;
+    uint32_t curOff;
+    uint32_t motReadIdx;
+    uint32_t offsetWrites;
+    uint32_t segReads;
+    uint32_t motReads;
+    uint32_t segAttempts;
+    uint32_t segFailAttempts;
+    bool     segAlwaysCorrupt;
+    bool     motWorks;
+    bool     motIgnoresOffset;
+    bool     motActive;
+    bool     abortOnDelay;
+    uint32_t delayCalls;
+    uint32_t lastDelayMs;
+    uint32_t lastSegTries;
+};
+
+static bool mockWriteOffset(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
+    (void)tries;
+    MockBridge *m = static_cast<MockBridge *>(ctx);
+    m->offsetWrites++;
+    m->curOff = off;
+    if (noStop) {
+        m->motActive = true;
+        m->motReadIdx = 0u;
+    } else {
+        m->motActive = false;
+        if (off == m->blockBase) m->segAttempts++;
+    }
+    return true;
+}
+
+static bool mockRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
+    MockBridge *m = static_cast<MockBridge *>(ctx);
+    const bool mot = m->motActive;
+    if (mot) {
+        m->motReads++;
+    } else {
+        m->segReads++;
+        m->lastSegTries = tries;
+    }
+    bool good = false;
+    uint32_t srcOff = m->curOff;
+    if (mot) {
+        good = m->motWorks;
+        if (m->motIgnoresOffset) {
+            srcOff = m->motReadIdx * 16u;
+            m->motReadIdx++;
+        }
+    } else {
+        good = (m->segAttempts > m->segFailAttempts) && !m->segAlwaysCorrupt;
+    }
+    if (good && srcOff + 16u <= 256u) {
+        std::memcpy(dst, m->src + srcOff, 16u);
+    } else {
+        std::memset(dst, 0xff, 16u);
+    }
+    m->curOff += 16u;
+    if (!noStop) m->motActive = false;
+    return true;
+}
+
+static bool mockDelayMs(void *ctx, uint32_t ms) {
+    MockBridge *m = static_cast<MockBridge *>(ctx);
+    m->delayCalls++;
+    m->lastDelayMs = ms;
+    return !m->abortOnDelay;
+}
+
+static void testEdidBlockBridgeRetry() {
+    // Independent vector: real 256-byte Dell D2421H EDID captured on stock OPD2515
+    // (base block 0..127 header+checksum; CTA-861 extension block 128..255 checksum).
+    assert(edidBlockContentOk(kDellEdid, true));
+    assert(edidBlockContentOk(kDellEdid + 128u, false));
+
+    // Header/extension-tag/checksum validation edge cases.
+    uint8_t bad[128];
+    std::memcpy(bad, kDellEdid, 128u);
+    bad[127] ^= 0x01u;
+    assert(!edidBlockContentOk(bad, true));        // corrupted base checksum
+    assert(!edidBlockContentOk(bad, false));
+    std::memcpy(bad, kDellEdid + 128u, 128u);
+    bad[127] ^= 0x01u;
+    assert(!edidBlockContentOk(bad, false));       // corrupted extension checksum
+    std::memset(bad, 0x00, 128u);
+    assert(!edidBlockContentOk(bad, true));
+    assert(!edidBlockContentOk(bad, false));       // all-0x00 extension readback rejected
+    std::memset(bad, 0xff, 128u);
+    assert(!edidBlockContentOk(bad, true));        // all-0xFF readback
+    assert(!edidBlockContentOk(bad, false));       // 128*0xFF checksum != 0
+    // Repeated Base Block returned for an extension read (checksum is valid, must reject)
+    assert(!edidBlockContentOk(kDellEdid, false));
+    // Broken base header with fixed checksum: base rejects header, checksum-only accepts
+    std::memcpy(bad, kDellEdid, 128u);
+    bad[0] = 0x01u;
+    uint8_t sum = 0u;
+    for (int j = 0; j < 127; ++j) sum = static_cast<uint8_t>(sum + bad[j]);
+    bad[127] = static_cast<uint8_t>(0u - sum);
+    assert(!edidBlockContentOk(bad, true));
+    assert(edidBlockContentOk(bad, false));
+    // Other valid non-zero extension tags (e.g. DisplayID 0x70) with fixed checksum
+    std::memcpy(bad, kDellEdid + 128u, 128u);
+    bad[0] = 0x70u;
+    sum = 0u;
+    for (int j = 0; j < 127; ++j) sum = static_cast<uint8_t>(sum + bad[j]);
+    bad[127] = static_cast<uint8_t>(0u - sum);
+    assert(edidBlockContentOk(bad, false));
+
+    // Red: legacy MOT chained read alone fails on a bridge that does not support MOT
+    // (all chained 16-byte reads return 0xFF), even when the sink EDID is valid.
+    MockBridge legacy = {};
+    legacy.src = kDellEdid;
+    legacy.blockBase = 0x00u;
+    legacy.motWorks = false;
+    EdidBlockIo legacyIo = { &legacy, mockWriteOffset, mockRead16, mockDelayMs };
+    uint8_t legacyBuf[128];
+    std::memset(legacyBuf, 0x5a, sizeof(legacyBuf));
+    assert(!readEdidBlockLegacyMot(legacyIo, 0x00u, legacyBuf, true));
+    assert(legacy.motReads == 8u && legacy.segReads == 0u);
+
+    // Green: AG9311-style bridge fails MOT first, then is still loading EDID for the
+    // first 2 segmented attempts (0xFF fails checksum), then returns the real Dell EDID.
+    MockBridge bridge = {};
+    bridge.src = kDellEdid;
+    bridge.blockBase = 0x00u;
+    bridge.segFailAttempts = 2;
+    bridge.motWorks = false;
+    EdidBlockIo io = { &bridge, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats stats = {};
+    uint8_t base[128];
+    std::memset(base, 0x00, sizeof(base));
+    assert(readEdidBlockRobust(io, 0x00u, base, true, &stats));
+    assert(std::memcmp(base, kDellEdid, 128u) == 0);
+    assert(stats.motAttempts == 1u && stats.segAttempts == 3u && stats.segRetries == 2u);
+    assert(bridge.motReads == 8u);
+    assert(bridge.segAttempts == 3u);
+    assert(bridge.offsetWrites == 1u + 3u * 8u);
+    assert(bridge.segReads == 3u * 8u);
+    assert(bridge.lastSegTries == 8u);             // auxTry tries=8 margin retained
+    assert(bridge.delayCalls == 2u && bridge.lastDelayMs == kEdidBlockRetryMs);
+
+    // Fast path: normal DP sink supporting MOT succeeds on the first legacy read with
+    // zero segmented reads, zero retries and zero extra delay/AUX traffic.
+    MockBridge normal = {};
+    normal.src = kDellEdid;
+    normal.blockBase = 0x00u;
+    normal.motWorks = true;
+    normal.segAlwaysCorrupt = true;
+    EdidBlockIo normalIo = { &normal, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats normalStats = {};
+    uint8_t normalBuf[128];
+    std::memset(normalBuf, 0x00, sizeof(normalBuf));
+    assert(readEdidBlockRobust(normalIo, 0x00u, normalBuf, true, &normalStats));
+    assert(std::memcmp(normalBuf, kDellEdid, 128u) == 0);
+    assert(normalStats.motAttempts == 1u && normalStats.segAttempts == 0u && normalStats.segRetries == 0u);
+    assert(normal.motReads == 8u && normal.segReads == 0u);
+    assert(normal.delayCalls == 0u);
+
+    // Extension block after AG9311 fallback: MOT fails, segmented read succeeds once.
+    MockBridge ext = {};
+    ext.src = kDellEdid;
+    ext.blockBase = 0x80u;
+    ext.motWorks = false;
+    EdidBlockIo extIo = { &ext, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats extStats = {};
+    uint8_t extBuf[128];
+    std::memset(extBuf, 0x00, sizeof(extBuf));
+    assert(readEdidBlockRobust(extIo, 0x80u, extBuf, false, &extStats));
+    assert(std::memcmp(extBuf, kDellEdid + 128u, 128u) == 0);
+    assert(extStats.motAttempts == 1u && extStats.segAttempts == 1u && extStats.segRetries == 0u);
+    assert(ext.motReads == 8u && ext.segReads == 8u && ext.segAttempts == 1u);
+    assert(ext.offsetWrites == 1u + 8u);
+
+    // Repeated-start DP sink whose MOT read ignores offset 0x80 and returns Block 0:
+    // extension content check must reject it (duplicate Base Block) and fall back to
+    // segmented reads that fetch the real CTA-861 extension block.
+    MockBridge dup = {};
+    dup.src = kDellEdid;
+    dup.blockBase = 0x80u;
+    dup.motWorks = true;
+    dup.motIgnoresOffset = true;
+    EdidBlockIo dupIo = { &dup, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats dupStats = {};
+    uint8_t dupBuf[128];
+    std::memset(dupBuf, 0x00, sizeof(dupBuf));
+    assert(readEdidBlockRobust(dupIo, 0x80u, dupBuf, false, &dupStats));
+    assert(std::memcmp(dupBuf, kDellEdid + 128u, 128u) == 0);
+    assert(dupStats.motAttempts == 1u && dupStats.segAttempts == 1u && dupStats.segRetries == 0u);
+    assert(dup.motReads == 8u && dup.segReads == 8u);
+
+    // Bounded failure: MOT fails and all 6 segmented retries fail -> returns false,
+    // retries capped at kEdidBlockAttempts with kEdidBlockRetryMs spacing.
+    MockBridge dead = {};
+    dead.src = kDellEdid;
+    dead.blockBase = 0x00u;
+    dead.segFailAttempts = 100;
+    dead.motWorks = false;
+    EdidBlockIo deadIo = { &dead, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats deadStats = {};
+    uint8_t deadBuf[128];
+    assert(!readEdidBlockRobust(deadIo, 0x00u, deadBuf, true, &deadStats));
+    assert(deadStats.motAttempts == 1u && deadStats.segAttempts == kEdidBlockAttempts);
+    assert(deadStats.segRetries == kEdidBlockAttempts - 1u);
+    assert(dead.delayCalls == kEdidBlockAttempts - 1u);
+    assert(dead.offsetWrites == 1u + kEdidBlockAttempts * 8u);
+    assert(dead.segReads == kEdidBlockAttempts * 8u && dead.motReads == 8u);
+
+    // Abort semantics: if the retry delay callback reports HPD lost, stop retrying
+    // immediately instead of waiting through the remaining attempts.
+    MockBridge unplug = {};
+    unplug.src = kDellEdid;
+    unplug.blockBase = 0x00u;
+    unplug.segFailAttempts = 100;
+    unplug.motWorks = false;
+    unplug.abortOnDelay = true;
+    EdidBlockIo unplugIo = { &unplug, mockWriteOffset, mockRead16, mockDelayMs };
+    EdidBlockStats unplugStats = {};
+    uint8_t unplugBuf[128];
+    assert(!readEdidBlockRobust(unplugIo, 0x00u, unplugBuf, true, &unplugStats));
+    assert(unplugStats.segAttempts == 1u && unplugStats.segRetries == 1u);
+    assert(unplug.delayCalls == 1u);
+}
+
 int main() {
     testWas4783Arbitration();
     testQmpComCoexistence();
@@ -382,6 +608,7 @@ int main() {
     testDpoIntfTiming();
     testMsaAndLinkBudget();
     testDpAudioHelpersAndAudioReach();
-    std::printf("dp_host_test: ALL PASS (10/10 suites)\n");
+    testEdidBlockBridgeRetry();
+    std::printf("dp_host_test: ALL PASS (11/11 suites)\n");
     return 0;
 }

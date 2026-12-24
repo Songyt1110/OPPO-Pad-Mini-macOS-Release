@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +36,22 @@ SAMPLE_RELEASE_BODY = """# v0.5.2 — OPPO Pad Mini (OPD2515) 原生 macOS 27.3
 - **[@kogekiplay](https://github.com/kogekiplay)** — #46
 - **[@NEORUAA](https://github.com/NEORUAA)** — duplicate should dedup
 """
+
+
+class VisibleTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def visible_text(message: str) -> str:
+    parser = VisibleTextParser()
+    parser.feed(message)
+    parser.close()
+    return "".join(parser.parts)
 
 
 class TestNotifyTelegramRelease(unittest.TestCase):
@@ -79,6 +96,39 @@ class TestNotifyTelegramRelease(unittest.TestCase):
         )
         self.assertLessEqual(ntr.tg_visible_len(msg), 1200)
         self.assertIn("releases/tag/v0.9.0", msg)
+
+    def test_one_oversized_ungrouped_bullet_keeps_release_announcement(self) -> None:
+        url = "https://github.com/example/repo/releases/tag/v1.0"
+        body = "## What's New\n- " + ("<&>内容" * 1000)
+        msg = ntr.format_release_html(tag="v1.0", name="v1.0", url=url, body=body)
+        plain = visible_text(msg)
+        self.assertLessEqual(len(plain), 4096)
+        self.assertIn(url, plain)
+        self.assertIn("--init-data", plain)
+        self.assertIn("更多详情", plain)
+
+    def test_oversized_group_does_not_discard_later_short_highlights(self) -> None:
+        body = "## What's New\n### Long group\n- " + ("很长" * 1000)
+        body += "\n### Short group\n- **Useful fix**: a & b\n"
+        msg = ntr.format_release_html(
+            tag="v1.0", name="v1.0", url="https://github.com/example/repo/releases/tag/v1.0",
+            body=body, max_len=1000,
+        )
+        plain = visible_text(msg)
+        self.assertLessEqual(len(plain), 1000)
+        self.assertIn("Short group", plain)
+        self.assertIn("Useful fix: a & b", plain)
+        self.assertNotIn("Long group", plain)
+        self.assertIn("更多详情", plain)
+
+    def test_impossible_limit_is_rejected_and_api_limit_is_never_exceeded(self) -> None:
+        url = "https://github.com/example/repo/releases/tag/v1.0"
+        with self.assertRaisesRegex(ValueError, "limit"):
+            ntr.format_release_html(tag="v1.0", name="v1.0", url=url, body="", max_len=10)
+
+        body = "## What's New\n- " + ("x" * 7000)
+        msg = ntr.format_release_html(tag="v1.0", name="v1.0", url=url, body=body, max_len=10000)
+        self.assertLessEqual(len(visible_text(msg)), 4096)
 
     def test_resolve_targets_skips_linked_group_duplicate(self) -> None:
         targets = ntr.resolve_targets(

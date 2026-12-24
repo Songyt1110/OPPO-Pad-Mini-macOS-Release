@@ -224,6 +224,89 @@ struct OPDKeyboardSettingsView: View {
 
 // MARK: - 3. Display & Sensors
 
+extension Notification.Name {
+    static let opdRefreshIdleDisplay = Notification.Name("org.unixnu.OPDTouchControl.refreshIdleDisplay")
+}
+
+@available(macOS 26.0, *)
+private struct OPDIdleDisplaySection: View {
+    @State private var mode: Int?
+    @State private var busy = false
+    @State private var refreshPending = false
+    @State private var feedback: String?
+
+    var body: some View {
+        Section("显示休眠") {
+            Toggle("闲置自动息屏（跟随系统锁定屏幕）", isOn: Binding(
+                get: { mode == 2 },
+                set: { update(enabled: $0) }
+            ))
+            .disabled(busy || mode == nil)
+
+            Text("默认关闭。开启后，屏幕会按「系统设置 → 锁定屏幕」设定的时间进入 OLED 5-lane ULPS 息屏。远控或视频播放要求保持亮屏、外接显示器或使用摄像头时会自动延后。按电源键即可唤醒。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if mode == 1 {
+                Text("当前为观察模式，只记录闲置事件，不会自动息屏。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let feedback {
+                HStack {
+                    Text(feedback).font(.caption).foregroundStyle(.red)
+                    Spacer()
+                    Button("重新读取") { update() }.disabled(busy)
+                }
+            }
+        }
+        .onAppear { update() }
+        .onReceive(NotificationCenter.default.publisher(for: .opdRefreshIdleDisplay)) { _ in
+            if busy { refreshPending = true } else { update() }
+        }
+    }
+
+    private func update(enabled: Bool? = nil) {
+        guard !busy else { return }
+        let previous = mode
+        if let enabled { mode = enabled ? 2 : 0 }
+        busy = true
+        feedback = nil
+        Task.detached(priority: .userInitiated) {
+            let request: [String: Any] = enabled.map {
+                ["cmd": "set_idle_display_enable", "enabled": $0]
+            } ?? ["cmd": "status"]
+            let reply = OPDUnlockDaemonClient.send(request)
+            let actual = reply?["idleDisplayMode"] as? Int
+            let ready = reply?["ok"] as? Bool == true &&
+                reply?["idleDisplayAvailable"] as? Bool != false
+            let error = reply?["error"] as? String
+            await MainActor.run {
+                busy = false
+                defer {
+                    if refreshPending {
+                        refreshPending = false
+                        update()
+                    }
+                }
+                guard ready, let actual, (0...2).contains(actual),
+                      enabled == nil || actual == (enabled == true ? 2 : 0) else {
+                    mode = previous
+                    switch error {
+                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试。"
+                    case "idle_display_save_failed": feedback = "无法保存息屏偏好，已恢复原设置。"
+                    case "idle_display_restore_pending": feedback = "无法保存息屏偏好，正在重试恢复原设置。请稍后重新读取。"
+                    case "idle_display_write_failed": feedback = "无法更改内核息屏设置，请稍后重试。"
+                    default: feedback = enabled == nil ? "无法读取息屏状态，请检查 OPD 解锁服务和内核版本。"
+                                                       : "未能确认更改，请重新读取息屏状态。"
+                    }
+                    return
+                }
+                mode = actual
+            }
+        }
+    }
+}
+
 @available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
@@ -274,6 +357,8 @@ struct OPDDisplaySensorsSettingsView: View {
                     set: { telemetry.setHallEnable($0) }
                 ))
             }
+
+            OPDIdleDisplaySection()
         }
         .formStyle(.grouped)
         .onAppear {

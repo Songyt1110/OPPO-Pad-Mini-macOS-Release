@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -383,6 +384,267 @@ inline void computeTouchPerfPercentiles(
     p50 = scratch[(n - 1u) * 50u / 100u];
     p95 = scratch[(n - 1u) * 95u / 100u];
     p99 = scratch[(n - 1u) * 99u / 100u];
+}
+
+// -----------------------------------------------------------------------------
+// Goodix GT9966 HBP Frame Header Validation, IC/WDT Reset Classification, and
+// SPI DFS Clock Plan (clean-room integer-only helpers shared with Gate C tests)
+// -----------------------------------------------------------------------------
+inline bool goodixChecksum16LeValid(const uint8_t *buf, size_t len) {
+    if (!buf || len < 2u) return false;
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i + 2u < len; ++i) {
+        sum += buf[i];
+    }
+    const uint16_t expected = static_cast<uint16_t>(
+        static_cast<uint16_t>(buf[len - 2u]) |
+        static_cast<uint16_t>(static_cast<uint16_t>(buf[len - 1u]) << 8u));
+    return static_cast<uint16_t>(sum & 0xffffu) == expected;
+}
+
+enum GoodixHbpProto : uint8_t {
+    kHbpProtoAuto     = 0u,
+    kHbpProtoLegacy14 = 1u, // 14-byte header: len@[6..7], flags@9 (0x10 uplink, 0x80 reset), csum@[12..13]
+    kHbpProtoNew16    = 2u, // 16-byte header: len@[3..4], flags@7 (0x01 reset), csum@[14..15]
+};
+
+enum GoodixHbpHdrStatus : uint8_t {
+    kHbpHdrOk          = 0u,
+    kHbpHdrNotReady    = 1u, // hdr[0] != 0x80 (no new frame ready)
+    kHbpHdrBadChecksum = 2u, // sync 0x80 present, but 16-bit LE checksum mismatch
+    kHbpHdrBadLength   = 3u, // non-reset frame length outside [16, maxFrameLen]
+};
+
+struct GoodixHbpHeader {
+    GoodixHbpHdrStatus status;
+    GoodixHbpProto     proto;
+    uint8_t            frameType;
+    uint8_t            flags;
+    uint16_t           frameLen;
+    uint16_t           seqTag;
+    bool               hasUplink;
+    bool               hasReset;
+};
+
+// Parse and validate a 16-byte Goodix GT9966 HBP header against one concrete protocol candidate.
+inline GoodixHbpHeader parseGoodixHbpHeaderAs(
+    const uint8_t *hdr,
+    GoodixHbpProto cand,
+    uint16_t maxFrameLen
+) {
+    GoodixHbpHeader out = {};
+    out.proto = cand;
+    if (!hdr || hdr[0] != 0x80u) {
+        out.status = kHbpHdrNotReady;
+        return out;
+    }
+
+    if (cand == kHbpProtoLegacy14) {
+        if (!goodixChecksum16LeValid(hdr, 14u)) {
+            out.status = kHbpHdrBadChecksum;
+            return out;
+        }
+        out.frameType = hdr[1];
+        out.frameLen  = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[6]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[7]) << 8u));
+        out.flags     = hdr[9];
+        out.hasUplink = (hdr[9] & 0x10u) != 0u;
+        out.hasReset  = (hdr[9] & 0x80u) != 0u;
+        out.seqTag    = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[12]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[13]) << 8u));
+    } else if (cand == kHbpProtoNew16) {
+        if (!goodixChecksum16LeValid(hdr, 16u)) {
+            out.status = kHbpHdrBadChecksum;
+            return out;
+        }
+        out.frameType = hdr[1];
+        out.frameLen  = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[3]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[4]) << 8u));
+        out.flags     = hdr[7];
+        out.hasUplink = false;
+        out.hasReset  = (hdr[7] & 0x01u) != 0u;
+        out.seqTag    = static_cast<uint16_t>(
+            static_cast<uint16_t>(hdr[14]) |
+            static_cast<uint16_t>(static_cast<uint16_t>(hdr[15]) << 8u));
+    } else {
+        out.status = kHbpHdrBadChecksum;
+        return out;
+    }
+
+    if (!out.hasReset && (out.frameLen < 16u || (maxFrameLen > 0u && out.frameLen > maxFrameLen))) {
+        out.status = kHbpHdrBadLength;
+        return out;
+    }
+    out.status = kHbpHdrOk;
+    return out;
+}
+
+// Parse and checksum-verify a 16-byte Goodix GT9966 HBP frame header.
+// Auto-locks `lockedProto` on the first fully valid header (14B legacy first, then 16B new),
+// only after both checksum and frameLen validation succeed so a corrupted first frame or a
+// 14B checksum collision on a 16B header cannot lock onto the wrong protocol.
+// Reset-flag headers are allowed through even when frameLen == 0 so IC reset status
+// at touch_data/ges_addr (0x10274) is always inspected and cleared.
+inline GoodixHbpHeader parseGoodixHbpHeader(
+    const uint8_t *hdr,
+    GoodixHbpProto &lockedProto,
+    uint16_t maxFrameLen
+) {
+    GoodixHbpHeader out = {};
+    out.proto = lockedProto;
+    if (!hdr || hdr[0] != 0x80u) {
+        out.status = kHbpHdrNotReady;
+        return out;
+    }
+
+    if (lockedProto == kHbpProtoAuto) {
+        GoodixHbpHeader h14 = parseGoodixHbpHeaderAs(hdr, kHbpProtoLegacy14, maxFrameLen);
+        if (h14.status == kHbpHdrOk) {
+            lockedProto = kHbpProtoLegacy14;
+            return h14;
+        }
+        GoodixHbpHeader h16 = parseGoodixHbpHeaderAs(hdr, kHbpProtoNew16, maxFrameLen);
+        if (h16.status == kHbpHdrOk) {
+            lockedProto = kHbpProtoNew16;
+            return h16;
+        }
+        if (h14.status == kHbpHdrBadLength) {
+            h14.proto = kHbpProtoAuto;
+            return h14;
+        }
+        if (h16.status == kHbpHdrBadLength) {
+            h16.proto = kHbpProtoAuto;
+            return h16;
+        }
+        out.status = kHbpHdrBadChecksum;
+        return out;
+    }
+
+    return parseGoodixHbpHeaderAs(hdr, lockedProto, maxFrameLen);
+}
+
+enum GoodixResetEvent : uint8_t {
+    kGoodixResetNone     = 0u,
+    kGoodixResetNormal   = 1u, // 0x01: normal status packet, no fault recovery needed
+    kGoodixResetError    = 2u, // 0x04: IC/firmware error reset
+    kGoodixResetWatchdog = 3u, // 0x08: IC watchdog reset
+    kGoodixResetOther    = 4u, // non-0x01 abnormal reset reason
+};
+
+struct GoodixResetInfo {
+    GoodixResetEvent kind;
+    uint8_t          rawCode;
+    bool             needsRecovery;
+};
+
+// Classify the 8-byte status packet read from GT9966 touch_data/ges_addr (0x10274)
+// when an HBP header raises its reset flag.
+inline GoodixResetInfo classifyGoodixResetEvent(const uint8_t *statusBuf) {
+    GoodixResetInfo info = {};
+    if (!statusBuf) return info;
+    info.rawCode = statusBuf[3];
+    if (statusBuf[0] != 0x40u || statusBuf[2] != 0x06u) {
+        info.kind = kGoodixResetNone;
+        info.needsRecovery = false;
+        return info;
+    }
+    if (info.rawCode == 0x01u) {
+        info.kind = kGoodixResetNormal;
+        info.needsRecovery = false;
+    } else if (info.rawCode == 0x04u) {
+        info.kind = kGoodixResetError;
+        info.needsRecovery = true;
+    } else if (info.rawCode == 0x08u) {
+        info.kind = kGoodixResetWatchdog;
+        info.needsRecovery = true;
+    } else {
+        info.kind = kGoodixResetOther;
+        info.needsRecovery = true;
+    }
+    return info;
+}
+
+constexpr uint32_t kGoodixSpiMinSafeHz    = 4800000u;
+constexpr uint32_t kGoodixSpiDfs0FastHz   = 9600000u;
+constexpr uint32_t kGoodixSpiDefaultMaxHz = 10000000u; // Conservative default cap (10 MHz)
+constexpr uint32_t kGoodixSpiHbpMaxHz     = 19000000u; // Stock OPD2515 HBP DTS max (19 MHz, opt-in)
+
+struct GoodixSpiCandidate {
+    uint32_t targetHz;
+    uint32_t sclkHz;
+    uint32_t actualHz;
+    uint32_t dfsIdx;
+};
+
+inline bool findBestGoodixSpiDfs(
+    const uint64_t *dfsHz,
+    uint32_t capHz,
+    uint32_t minActualHz,
+    GoodixSpiCandidate &out
+) {
+    if (!dfsHz || capHz <= minActualHz) return false;
+    uint32_t bestDfs = 0u;
+    uint32_t bestSclk = 0u;
+    uint32_t bestActual = minActualHz;
+    for (uint32_t i = 1u; i < 8u; ++i) {
+        const uint64_t hz = dfsHz[i];
+        if (hz < 10000000ULL || hz > 200000000ULL) continue;
+        const uint32_t sclk = static_cast<uint32_t>(hz);
+        uint32_t div = (sclk + capHz - 1u) / capHz;
+        if (div == 0u) div = 1u;
+        const uint32_t actual = sclk / div;
+        if (actual <= capHz && actual > bestActual) {
+            bestActual = actual;
+            bestSclk = sclk;
+            bestDfs = i;
+        }
+    }
+    if (bestDfs == 0u) return false;
+    out.targetHz = capHz;
+    out.sclkHz   = bestSclk;
+    out.actualHz = bestActual;
+    out.dfsIdx   = bestDfs;
+    return true;
+}
+
+// Build a descending-speed SPI clock upgrade plan capped at maxSpeedHz (clamped to
+// [4.8 MHz, 19.0 MHz]), ending with 9.6 MHz and 4.8 MHz DFS[0] fallbacks.
+inline uint32_t buildGoodixSpiPlan(
+    const uint64_t *dfsHz,
+    uint32_t maxSpeedHz,
+    GoodixSpiCandidate out[4]
+) {
+    if (maxSpeedHz > kGoodixSpiHbpMaxHz) maxSpeedHz = kGoodixSpiHbpMaxHz;
+    if (maxSpeedHz < kGoodixSpiMinSafeHz) maxSpeedHz = kGoodixSpiMinSafeHz;
+
+    uint32_t n = 0u;
+    GoodixSpiCandidate top = {};
+    bool hasTop = false;
+    if (maxSpeedHz > kGoodixSpiDfs0FastHz) {
+        hasTop = findBestGoodixSpiDfs(dfsHz, maxSpeedHz, kGoodixSpiDfs0FastHz, top);
+        if (hasTop) {
+            out[n++] = top;
+        }
+    }
+    // In opt-in >10 MHz mode, add an intermediate <=10 MHz DFS step before 9.6 MHz.
+    if (maxSpeedHz > kGoodixSpiDefaultMaxHz) {
+        GoodixSpiCandidate mid = {};
+        if (findBestGoodixSpiDfs(dfsHz, kGoodixSpiDefaultMaxHz, kGoodixSpiDfs0FastHz, mid)) {
+            if (!hasTop || mid.actualHz < top.actualHz) {
+                out[n++] = mid;
+            }
+        }
+    }
+    if (maxSpeedHz >= kGoodixSpiDfs0FastHz && n < 4u) {
+        out[n++] = { kGoodixSpiDfs0FastHz, 19200000u, kGoodixSpiDfs0FastHz, 0u };
+    }
+    if (n < 4u) {
+        out[n++] = { kGoodixSpiMinSafeHz, 19200000u, kGoodixSpiMinSafeHz, 0u };
+    }
+    return n;
 }
 
 } // namespace opd2515_touch

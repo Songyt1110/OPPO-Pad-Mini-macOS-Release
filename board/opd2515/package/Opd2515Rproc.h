@@ -34,6 +34,9 @@ OpdGlinkHandle *opd2515_glink_register(OpdGlinkEdgeId edge, const char *name,
 // Queues a message to send on an open GLINK channel (0 on success, <0 on full/error).
 int opd2515_glink_send(OpdGlinkHandle *h, const void *data, uint32_t length);
 
+void opd2515_rproc_pmic_tx_stats(uint32_t *cur, uint32_t *maxQ, uint32_t *fullCnt);
+void opd2515_battery_format_diag(char *buf, uint32_t bufSize);
+
 // Entry points
 void opd2515_rproc_init(void);
 void opd2515_battery_init(void);
@@ -72,6 +75,8 @@ int  opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint32_t src_p
 int  opd2515_wpss_trigger_boot(void);
 int  opd2515_wpss_trigger_stop(void);
 int  opd2515_wpss_restart(void);
+uint32_t opd2515_wpss_generation(void);
+int  opd2515_wpss_wlfw_current(uint32_t generation, uint32_t node, uint32_t port);
 void opd2515_wpss_dump_crash_reason(void);
 int  opd2515_wpss_is_fatal(void);
 int  opd2515_wpss_smp2p_soc_wake(int wake);

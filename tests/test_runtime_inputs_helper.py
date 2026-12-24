@@ -17,6 +17,8 @@ import unittest
 import uuid
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/prepare_runtime_inputs.py"
@@ -180,6 +182,40 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             self.assertIn("data-128g.dbr", updated)
             self.assertNotIn("data-306g.dbr", updated)
 
+    def test_failed_import_preparation_preserves_previous_runtime_and_config(self) -> None:
+        for failure in ("root policy", "configuration"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                unixnu = root / "UniXNU"
+                runtime = unixnu / self.mod.RUNTIME_REL
+                runtime.mkdir(parents=True)
+                toml = unixnu / "unixnu.local.toml"
+                previous = {
+                    runtime / "opd2515-gpu-addon.bin": b"previous GPU addon",
+                    runtime / "opd2515-owner-trust-gpu.bundle": b"previous trust bundle",
+                    runtime / "data-128g.dbr": b"previous Data seed",
+                    toml: b'[build]\ndata_ramdisk = "previous.dbr"\n',
+                }
+                for path, data in previous.items():
+                    path.write_bytes(data)
+                payload = root / "esp" / "EFI/UniXNU/Payloads"
+                payload.mkdir(parents=True)
+                make_synthetic_addon(payload / "kernel-stable.macho.gpuaddon", [
+                    ("GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal", 0o755, b"METAL"),
+                ])
+                make_synthetic_trust_bundle(payload / "kernel-stable.macho.trustcache", [[b"x" * 20]])
+                make_synthetic_dbr(payload / "scratch-data.img", 128, self.mod.DEFAULT_VOLUME_UUID)
+
+                args = SimpleNamespace(esp_dir=root / "esp", esp_img=None, boot_img=None,
+                                       unixnu=unixnu, slot="stable")
+                operation = "ensure_root_policies" if failure == "root policy" else "update_local_toml_key"
+                with patch.object(self.mod, operation, side_effect=OSError("injected preparation failure")):
+                    with self.assertRaisesRegex(OSError, "injected preparation failure"):
+                        self.mod.cmd_import_from_esp(args)
+                for path, data in previous.items():
+                    self.assertEqual(path.read_bytes(), data, str(path))
+                self.assertEqual(set(runtime.iterdir()), set(previous) - {toml})
+
     def test_find_opd_camera_binary_matches_kit_layout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cam_dir = Path(td)
@@ -292,6 +328,45 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             hdr_p.write_bytes(bad)
             with self.assertRaises(ValueError):
                 self.mod.validate_root_policies(policy_dir)
+
+    def test_cached_root_policy_rejects_invalid_rsa_signatures_and_repairs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_unixnu = Path(td) / "UniXNU"
+            fake_unixnu.mkdir()
+            original = self.mod.ensure_root_policies(fake_unixnu)
+            policy_dir = fake_unixnu / self.mod.ROOT_POLICY_REL
+            hdr_path = policy_dir / "OS/manifest.header.bin"
+            header = hdr_path.read_bytes()
+            signature_offset = self.mod.VROOT_HEADER_BYTES
+            signature = header[signature_offset:]
+            changed = bytearray(signature)
+            changed[-1] ^= 1
+
+            # The independently OpenSSL-signed header and verification.json
+            # still agree on all pinned fields. Only the signature is invalid.
+            wrong_window = (policy_dir / "SystemOS/manifest.header.bin").read_bytes()[signature_offset:]
+            modulus = (policy_dir / "OS/trusted-key.bin").read_bytes()[8:-3]
+            invalid_signatures = {
+                "one-bit corruption": bytes(changed),
+                "all zero": bytes(len(signature)),
+                "signature of another window": wrong_window,
+                "out-of-range representative": modulus,
+            }
+            for label, invalid in invalid_signatures.items():
+                with self.subTest(signature=label):
+                    hdr_path.write_bytes(header[:signature_offset] + invalid)
+                    with self.assertRaisesRegex(ValueError, "signature"):
+                        self.mod.validate_root_policies(policy_dir)
+
+            hdr_path.write_bytes(header)
+            self.assertEqual(self.mod.validate_root_policies(policy_dir), original)
+            self.assertEqual(self.mod.ensure_root_policies(fake_unixnu), original)
+
+            hdr_path.write_bytes(header[:signature_offset] + bytes(changed))
+            repaired = self.mod.ensure_root_policies(fake_unixnu)
+            self.assertNotEqual(repaired["trusted_key_sha256"], original["trusted_key_sha256"])
+            self.assertEqual(repaired["root_content_sha256"], original["root_content_sha256"])
+            self.assertEqual(self.mod.validate_root_policies(policy_dir), repaired)
 
     def test_vroot_content_digest_is_key_and_order_independent_and_mutation_sensitive(self) -> None:
         import hashlib

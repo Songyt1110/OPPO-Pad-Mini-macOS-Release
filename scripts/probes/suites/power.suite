@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: Stage 7 power, thermal, deep-sleep, and low-FPS regression
+@description Stage 7 power, thermal, IFPC, C4/CL5, and true screen-off suite (Scenarios D/E)
+@post-decode power
+stage7_power
+low_fps_boot

@@ -12,6 +12,8 @@
 
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiRecoveryProto.h"
+#include "Opd2515WpssProto.h"
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
@@ -981,15 +983,25 @@ static void testWpa3Interop() {
         {kRsnAkmSae,       false, 0x0088, 141, "c55228aed7aa5b4e6b365987f5dca5a9"},
         {kRsnAkmSae,       true,  0x0088, 144, "f20803947cb53a3a5c081f5724fe8f62"},
         {kRsnAkmPskSha256, false, 0x008b, 141, "f31a5531de18f0322f19b9d7d916f499"},
+        {kRsnAkmEap,       false, 0x008a, 135, "c977316e427329efa334ee5b3aa6cdde"},
         {kRsnAkmPsk,       false, 0x008a, 135, "2b04071e9f0eb4c3e060beaf0f511f6e"}
     };
     for (const auto &v : cases) {
         Wpa2Session s{};
         uint8_t reply[256] = {}, scratch[512] = {};
-        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, v.akm != kRsnAkmPsk, v.h2e);
+        // PMF is an explicit AKM property for SAE/PSK-SHA256; ordinary WPA2-EAP
+        // follows the AP RSN capability and is false for the MFPC-only enterprise AP.
+        const bool pmfEnabled = (v.akm == kRsnAkmSae || v.akm == kRsnAkmPskSha256);
+        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, pmfEnabled, v.h2e);
         wrBe16(m1+19, v.info);
         auto a = wpa2ProcessEapol(&s, m1, sizeof(m1), reply, sizeof(reply), scratch);
         assert(a.sendReply && a.replyLen == v.len && hexEq(reply+95, v.mic, 16));
+        if (v.akm == kRsnAkmEap) {
+            // M2 must advertise 00:0F:AC:01 (802.1X/EAP), not clamp to PSK suite 02.
+            assert(reply[113u] == 48u && reply[114u] == 20u);
+            assert(reply[113u + 16u] == 0x00u && reply[113u + 17u] == 0x0fu &&
+                   reply[113u + 18u] == 0xacu && reply[113u + 19u] == kRsnAkmEap);
+        }
         if (v.akm == kRsnAkmSae) {
             // Independent M3/M4 fixture. AES key wrap of GTK 00..0f, replay counter 2.
             const uint8_t m3Body[] = {
@@ -1222,6 +1234,68 @@ static void testWpa3SaePmfAndHe160() {
     assert(sec.heMacCap0 == 0x1a080001u && sec.heMacCap1 == 0x1044u);
     assert(sec.hePhyCap[0] == 0x9202600eu && sec.hePhyCap[1] == 0x10af126eu && sec.hePhyCap[2] == 0x00000c00u);
 
+    // IEEE 802.11 RSN AKM suite 00-0F-AC:1 is WPA/WPA2 802.1X/EAP. This is the
+    // authoritative AKM value used by enterprise SSIDs such as Inspire Creativity.
+    const uint8_t wpa2EnterpriseIes[] = {
+        48u, 20u, 1u, 0u, 0x00,0x0f,0xac,0x04, 1u,0u, 0x00,0x0f,0xac,0x04,
+        1u,0u, 0x00,0x0f,0xac,0x01, 0x00u,0x00u,
+    };
+    auto entSec = parseApSecurity(wpa2EnterpriseIes, sizeof(wpa2EnterpriseIes));
+    assert(entSec.hasRsn && entSec.hasAkmEap && !entSec.hasAkmPsk && !entSec.hasAkmSae);
+    uint8_t assocEnterprise[256] = {};
+    uint32_t entLen = buildAssocReqFrame(assocEnterprise, sizeof(assocEnterprise), staMac, apMac,
+                                        ssid, 12u, true, true, 5u, kRsnCipherCcmp,
+                                        false, kRsnAkmEap, false, false, false, false);
+    assert(entLen >= 80u && entLen < 224u);
+    bool foundEapAkm = false;
+    for (uint32_t o = 28u; o + 2u <= entLen; ) {
+        uint8_t tag = assocEnterprise[o], elen = assocEnterprise[o + 1u];
+        if (tag == 48u && elen >= 20u) {
+            // RSN AKM suite starts after version(2)+group(4)+pairwise count(2)+pairwise(4)+AKM count(2)
+            const uint8_t *akm = assocEnterprise + o + 2u + 14u;
+            if (akm[0] == 0x00u && akm[1] == 0x0fu && akm[2] == 0xacu && akm[3] == kRsnAkmEap)
+                foundEapAkm = true;
+        }
+        o += 2u + elen;
+    }
+    assert(foundEapAkm);
+    // WCN7750 WMI auth enum from qca_cld3 disassembly/CLO fw-api:
+    // RSNA/EAP=0x06 and RSNA_PSK=0x0b.
+    assert(kWmiAuthWpa2Eap == 0x06u && kWmiAuthWpa2Psk == 0x0bu);
+    uint8_t paEap[512] = {};
+    assert(buildWmiPeerAssocCmd(paEap, sizeof(paEap), 0u, apMac, 4u, 0x0431u,
+                                true, true, true, false, false, false, false,
+                                0u, nullptr, kWmiAuthWpa2Eap) > 0u);
+    assert(opd2515_wmi::rdLe32(paEap + 0x0acu) == kWmiAuthWpa2Eap);
+
+    uint8_t eapStart[20] = {};
+    eapStart[12] = 0x88; eapStart[13] = 0x8e; eapStart[15] = kEapolTypeStart;
+    assert(isEapolFrame(eapStart, sizeof(eapStart)) && eapolType(eapStart, sizeof(eapStart)) == kEapolTypeStart);
+    assert(isEapSupplicantFrame(eapStart, sizeof(eapStart)));
+    uint8_t eapKey[20] = {};
+    eapKey[12] = 0x88; eapKey[13] = 0x8e; eapKey[15] = kEapolTypeKey;
+    assert(isEapolFrame(eapKey, sizeof(eapKey)) && !isEapSupplicantFrame(eapKey, sizeof(eapKey)));
+    uint8_t nonEapol[20] = {};
+    assert(!isEapolFrame(nonEapol, sizeof(nonEapol)) && eapolType(nonEapol, sizeof(nonEapol)) == 0xff);
+    // Round-2 TX gate: only enterprise + KEYS + supplicant EAP is allowed.
+    // EAPOL-Key (supplicant=false), personal PSK, and non-KEYS states reject.
+    assert(enterpriseUserspaceEapolTxAllowed(true, true, true));
+    assert(!enterpriseUserspaceEapolTxAllowed(true, true, false)); // EAPOL-Key
+    assert(!enterpriseUserspaceEapolTxAllowed(false, true, true)); // personal session
+    assert(!enterpriseUserspaceEapolTxAllowed(true, false, true)); // already UP / not KEYS
+    assert(!enterpriseUserspaceEapolTxAllowed(false, false, false));
+    static_assert(sizeof(Apple80211CipherKey) == 0x94u, "MSK descriptor ABI");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 4u, "MSK length offset");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 16u, "MSK key offset");
+    // Reverse-engineered from macOS 27 eapolclient's AUTH_UPPER acceptance
+    // branch; the live WPA2-Enterprise join required 0x80 to pass that gate.
+    assert(kAuthUpperWpa2Enterprise == 0x0080u);
+    assert((kAuthUpperEapFamilyMask & kAuthUpperWpa2Enterprise) != 0u);
+    assert(kAuthUpperWpa2Psk == 0x0010u && kAuthUpperWpa3Sae == 0x0040u);
+    assert(enterpriseRsnCapForPmf(false, false) == 0x000cu);
+    assert(enterpriseRsnCapForPmf(true, false) == 0x008cu);
+    assert(enterpriseRsnCapForPmf(true, true) == 0x00ccu);
+
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
                                        true, true, 5u, kRsnCipherCcmp, true, kRsnAkmSae, true, true, true, true);
@@ -1384,6 +1458,83 @@ static void testWpa3SaePmfAndHe160() {
     assert(m2Tr[113u] == 48u && m2Tr[114u] == 26u);
     assert(opd2515_wpa2::rdLe16(m2Tr + 113u + 20u) == 0x008cu);
     assert(m2Tr[113u + 28u] == 244u && m2Tr[113u + 29u] == 1u && m2Tr[113u + 30u] == 0x20u);
+}
+
+static void testWifiFirstFault() {
+    const char *const labels[] = {"none", "BAR"};
+    assert(!strcmp(opd_fault_label(labels, 2, 1), "BAR"));
+    assert(!strcmp(opd_fault_label(labels, 2, 2), "unknown"));
+    assert(!strcmp(opd_fault_label(labels, 2, UINT32_MAX), "unknown"));
+    assert(opd_fault_advance(0, 0, 7) == 0 && opd_fault_advance(0, 1, 7) == 0);
+    assert(opd_fault_advance(3, 8, -1) == 3 && opd_fault_advance(3, 8, 0) == 3);
+    assert(opd_fault_advance(3, 8, 2) == 5 && opd_fault_advance(3, 8, 100) == 7);
+    assert(opd_fault_advance(UINT32_MAX - 2u, UINT32_MAX, 10) == UINT32_MAX - 1u);
+
+    // R01, SMEM 626 L2190 tail. The suffix belongs to the preceding GLINK crash.
+    const uint8_t item[] = "PCSS IU: \0 failed";
+    char text[64];
+    assert(opd_crash_text(text, sizeof(text), item, sizeof(item), true) == 9);
+    assert(!strcmp(text, "PCSS IU: "));
+    assert(opd_crash_text(text, 4, item, sizeof(item), true) == 3 && !strcmp(text, "PCS"));
+    assert(opd_crash_text(text, 1, item, sizeof(item), true) == 0 && !text[0]);
+    assert(opd_crash_text(nullptr, 0, nullptr, 0, true) == 0);
+    assert(opd_crash_text(text, sizeof(text), item + 9, 7, true) == 0);
+    const uint8_t binary[] = {1, 'a', 2, 3, 'b', 127};
+    assert(opd_crash_text(text, sizeof(text), binary, sizeof(binary), true) == 3);
+    assert(!strcmp(text, "a b"));
+
+    OpdWifiRecorder f = {};
+    auto mark = [](uint64_t ms, uint32_t a, uint32_t b = 0) {
+        return OpdFaultMark{ms, 0, 0, a, b, 0, 0, 5180, 5745, 0, 1};
+    };
+    f.note(WF_WMI_SUBMIT, mark(2, 12, 0xa001));
+    f.note(opd_scan_milestone(1, 7), mark(3, 12, 0xa001));
+    f.note(opd_scan_milestone(8, 7), mark(4, 12, 0xa001));
+    f.note(opd_scan_milestone(4, 7), mark(5, 12, 0xa001));
+    f.note(opd_scan_milestone(2, 0), mark(6, 12, 0xa001));
+    f.note(WF_CACHE_HIT, mark(7, 13)); // new request, no submit
+    assert(opd_scan_milestone(2, 1) == WF_ABORTED && opd_scan_milestone(16, 7) == WF_START_FAILED);
+    assert(opd_scan_milestone(0, 0) == WF_COUNT);
+    f.note(WF_SLAVE, mark(8, 0x106));
+    auto ba = mark(9, 5);
+    ba.d = 97;
+    f.note(WF_ADDBA, ba);
+    f.note(WF_MGMT, mark(10, 97, 4));
+    f.note(WF_MGMT, mark(11, 98));
+    // R02/R03, valid DMA with a dead BAR, followed by another invalid ring.
+    auto src = invalidRingHead(4, UINT32_MAX, 2, 128, 2);
+    assert(src == RingBar && invalidRingHead(1, 4, 2, 128, 2) == RingDma);
+    assert(invalidRingHead(4, 4, 1, 128, 2) == RingSoftware);
+    assert(ringFailure(128, 128, 2) == RingRange && ringFailure(3, 128, 2) == RingAlignment);
+    f.invalid(12, {WF_REO_RING, 1, src, ringFailure(UINT32_MAX, 128, 2), 4, UINT32_MAX, 2, 128, 2});
+    f.invalid(13, {WF_MGMT_RX, 4, RingDma, RingRange, 256, 0, 0, 256, 2});
+    const auto &s = f.saved;
+    assert(s.rings == 2 && s.ringMs == 12 && s.ring.source == RingBar && s.ring.failure == RingAllOnes);
+    assert(s.ring.kind == WF_REO_RING && s.ring.reg == UINT32_MAX && s.ring.dma == 4);
+    assert(s.marks[WF_ADDBA_DONE].b == 4 && s.marks[WF_MGMT].a == 98);
+    assert(s.marks[WF_COMPLETED].ms == 6 && s.marks[WF_CACHE_HIT].a == 13);
+    assert(s.marks[WF_WMI_SUBMIT].a == 12 && s.marks[WF_FOREIGN_CHANNEL].b == 0xa001);
+    // R04, retain the two SMP2P stages and the first GET despite retry and polling.
+    f.note(WF_FATAL, mark(14, 0x107));
+    f.note(WF_RESET, mark(15, 1));
+    f.note(WF_GET_POWER, mark(16, 1));
+    f.note(WF_GET_POWER, mark(17, 0));
+    f.note(WF_FATAL, mark(18, 1));
+    f.note(WF_RESULT, mark(19, 1));
+    f.note(WF_TIMEOUT, mark(20, 14));
+    assert(!f.active && s.epoch == 1 && s.ms == 12);
+    assert(s.marks[WF_SLAVE].a == 0x106 && s.marks[WF_FATAL].a == 0x107);
+    assert(s.marks[WF_GET_POWER].a == 1 && s.marks[WF_GET_OFF].ms == 17);
+    assert(s.marks[WF_GET_POWER].order < s.marks[WF_RESULT].order && !s.marks[WF_TIMEOUT].ms);
+    f.note(WF_FATAL, mark(21, 0x107));
+    assert(f.active && s.epoch == 2 && s.ms == 21 && !s.rings && !s.marks[WF_GET_POWER].ms);
+    assert(s.marks[WF_TIMEOUT].a == 14 && !s.marks[WF_COMPLETED].ms);
+    f.note(WF_RESULT, mark(22, 0));
+    f.invalid(23, {WF_CE_RX, 2, RingDma, RingRange, 128, 4, 2, 128, 2});
+    f.note(WF_SLAVE, mark(24, 0x106));
+    f.note(WF_FATAL, mark(25, 0x107));
+    f.note(WF_SLAVE, mark(26, 0));
+    assert(s.marks[WF_SLAVE].a == 0x106 && s.marks[WF_FATAL].a == 0x107);
 }
 
 static void testWifiDiagAndVrmAgg() {
@@ -1801,8 +1952,184 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+static void testWifiRecovery() {
+    using Recovery = OpdWifiRecovery;
+    bool suppressed = true;
+    bool hasMac = true;
+    assert(!opdWifiResumeAwdl(false, false, 1, 1, hasMac));
+    assert(opdWifiResumeAwdl(true, false, 1, 1, hasMac) && !hasMac); // retain rotated MAC
+    assert(!opdWifiResumeAwdl(true, false, 0, 0, hasMac));
+    hasMac = true;
+    assert(opdWifiResumeAwdl(true, true, 1, 1, hasMac) && hasMac); // newer config wins
+    assert(opdWifiResumeAwdl(true, true, 0, 0, hasMac)); // pending stop remains queued
+
+    {
+        Recovery m;
+        const auto epoch = m.begin(), intent = m.intent;
+        assert(m.associateError(true) == ENETDOWN);
+        assert(m.intent == intent && !m.cancelled);
+        const bool announce = m.finish(epoch, true, true, suppressed);
+        int available = 0, changed = 0;
+        opdWifiNotify(announce, true, [&](bool up) { available += up ? 1 : -1; }, [&] { ++changed; });
+        assert(available == 1 && changed == 1 && !suppressed && m.allowOpen(true));
+        assert(!m.powerOn(true, false)); // a subsequent real OFF must not be masked
+        assert(m.associateError(true) == 0 && m.selectNetwork() != intent && !m.cancelled);
+        m.disconnect();
+        m.setPower(true); // already logically on
+        assert(!m.cancelled && m.allowOpen(true));
+    }
+    {
+        Recovery m;
+        unsigned calls = 0;
+        auto epoch = m.begin();
+        suppressed = true;
+        bool ok = opdWifiRetry([&](unsigned) { ++calls; return false; });
+        assert(calls == 2 && !m.finish(epoch, ok, true, suppressed) && m.offline());
+        assert(m.associateError(true) == ENETDOWN && !m.powerOn(true, true));
+        m.setPower(true);
+        assert(m.retryPending() && !m.offline() && !m.acceptsRequests(true));
+        assert(!m.finish(epoch, true, true, suppressed) && suppressed);
+        m.setPower(false);
+        assert(m.offline() && !m.retryPending());
+        m.setPower(true);
+        auto retry = m.begin();
+        assert(retry != epoch && !m.retryPending() && !m.acceptsRequests(true));
+        assert(m.finish(retry, true, true, suppressed) && !suppressed);
+        assert(m.powerOn(true, true) && m.associateError(true) == 0);
+    }
+    for (bool power : {false, true}) {
+        Recovery m{};
+        auto epoch = m.begin();
+        assert(m.powerOn(power, false) == power); // R05, raw OFF
+        assert(!m.allowOpen(power)); // R06
+        assert(!m.acceptsRequests(power) && !m.dataReady(m.transient(), true, false));
+        assert(!m.finish(epoch - 1, true, power, suppressed));
+        assert(m.transient());
+        assert(m.finish(epoch, true, power, suppressed) == power);
+        assert(!m.finish(epoch, true, power, suppressed));
+        assert(m.acceptsRequests(power) == power && !m.dataReady(false, true, true));
+        assert(!m.dataReady(false, false, false) && m.dataReady(false, true, false));
+        assert(m.allowOpen(power) == power);
+        const auto newer = m.begin();
+        assert(!m.finish(epoch, true, power, suppressed) && m.transient());
+        assert(!m.finish(newer, false, power, suppressed) && !m.powerOn(power, true));
+        assert(!m.acceptsRequests(power) && !m.allowOpen(power) && !m.finish(newer, true, power, suppressed));
+    }
+    for (unsigned action = 0; action < 2; ++action) {
+        Recovery m{};
+        auto epoch = m.begin();
+        if (action == 0) m.setPower(false);
+        if (action == 1) m.disconnect();
+        const bool power = action != 0;
+        assert(m.powerOn(power, false) == power);
+        assert(!m.finish(epoch, true, power, suppressed) && m.cancelled);
+        assert(!m.allowOpen(power));
+        m.setPower(true);
+        assert(!m.cancelled && m.acceptsRequests(true));
+    }
+    for (unsigned success = 1; success <= 3; ++success) {
+        Recovery m{};
+        const auto epoch = m.begin();
+        unsigned calls = 0;
+        const bool ok = opdWifiRetry([&](unsigned index) {
+            assert(index == calls && m.transient());
+            return ++calls == success;
+        });
+        assert(calls == (success == 1 ? 1u : 2u));
+        assert(m.finish(epoch, ok, true, suppressed) == (success <= 2));
+        assert(!m.powerOn(true, false) && m.powerOn(true, true) == (success <= 2));
+        std::vector<int> events;
+        opdWifiNotify(ok, ok, [&](bool up) { events.push_back(up ? 55 : -55); },
+                      [&]() { events.push_back(1); });
+        opdWifiNotify(false, true, [&](bool) { assert(false); }, []() { assert(false); });
+        assert(events.size() == 2 && events[0] == (ok ? 55 : -55) && events[1] == 1);
+    }
+    for (unsigned bits = 0; bits < 128; ++bits) {
+        assert(opdWifiReady(bits & 1, bits & 2, bits & 4, bits & 8, bits & 16,
+                            bits & 32, bits & 64) == (bits == 31));
+    }
+    Recovery m{};
+    auto old = m.scheduleCached();
+    auto epoch = m.begin();
+    assert(!m.completeCached(old));
+    assert(m.finish(epoch, true, true, suppressed));
+    auto fresh = m.scheduleCached();
+    assert(!m.completeCached(old) && m.completeCached(fresh) && !m.completeCached(fresh));
+    auto aborted = m.scheduleCached();
+    m.invalidateCached();
+    assert(!m.completeCached(aborted));
+    auto intent = m.selectNetwork();
+    m.disconnect();
+    assert(intent != m.intent && m.cancelled);
+}
+
+static void testBootAndRestartTickets() {
+    using State = OpdWpssState;
+    OpdWpssTickets q;
+    auto poll = [&](uint32_t ticket, bool up, bool fatal) {
+        return q.state(ticket, q.completed(), up, up ? 13 : 0, up ? 9 : 0, fatal);
+    };
+    // A kCmdWpss queued behind a previous crash must not fail on poll 0.
+    const auto boot = q.issue();
+    assert(poll(boot, false, true) == State::Waiting);
+    q.complete(true);
+    assert(poll(boot, true, false) == State::Ready);
+    const auto restart = q.issue();
+    assert(poll(restart, true, false) == State::Waiting);
+    q.complete(false); // runWpssBringup failed without setting kSmp2pFatal
+    assert(poll(restart, false, false) == State::Failed);
+    assert(poll(restart, true, false) == State::Failed);
+    const auto first = q.issue();
+    const auto second = q.issue();
+    q.complete(false);
+    assert(poll(first, false, false) == State::Failed);
+    assert(poll(second, false, true) == State::Waiting);
+    q.complete(true);
+    assert(poll(second, true, false) == State::Ready);
+}
+
+static void testWpssRestart() {
+    // R07. A previously healthy endpoint never proves completion of our ticket.
+    using State = OpdWpssState;
+    assert(opdWpssState(34, 34, 33, true, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 33, true, 13, 9, true, true) == State::Waiting); // old crash
+    assert(opdWpssState(34, 35, 34, true, 13, 9, false, true) == State::Failed);
+    assert(opdWpssState(34, 34, 34, true, 13, 9, true, true) == State::Failed);
+    assert(opdWpssState(34, 34, 34, false, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 13, 0, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 0, 9, false, true) == State::Waiting);
+    assert(opdWpssState(34, 34, 34, true, 13, 9, false, true) == State::Ready);
+    assert(opdWpssState(0, 0, UINT32_MAX, true, 13, 9, false, true) == State::Waiting);
+    assert(opdWpssState(0, 0, 0, true, 13, 9, false, true) == State::Ready);
+
+    const OpdWlfwEndpoint ep{34, 13, 9};
+    assert(ep.matches(34, 13, 9));
+    assert(!ep.matches(33, 13, 9) && !ep.matches(34, 99, 9) && !ep.matches(34, 13, 10));
+    assert(opdWlfwReply(2, 32, 10, 32, 10));
+    assert(!opdWlfwReply(4, 32, 10, 32, 10));
+    assert(!opdWlfwReply(2, 33, 10, 32, 10));
+    assert(!opdWlfwReply(2, 32, 11, 32, 10));
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        unsigned ticks = 0;
+        bool healthy = true;
+        auto result = opdWlfwWait([&]() { return healthy; },
+                                  [&]() { return ticks >= 350; }, [&]() {
+            ++ticks;
+            if (scenario == 0 || scenario == 1) healthy = false;
+            if (scenario == 2) healthy = ep.matches(35, 13, 9);
+            return scenario == 1 || scenario == 3; // fatal racing a matching response
+        });
+        if (scenario < 3) assert(result == OpdWlfwResult::Aborted && ticks == 1);
+        if (scenario == 3) assert(result == OpdWlfwResult::Done && ticks == 1);
+        if (scenario == 4) assert(result == OpdWlfwResult::Timeout && ticks == 350); // busy queue
+    }
+}
+
 int main() {
     testJoinBssSelection();
+    testBootAndRestartTickets();
+    testWpssRestart();
+    testWifiRecovery();
     testScanCacheRefresh();
     testScanCoverage();
     testBssPrimaryChannelAndBleed();
@@ -1813,7 +2140,8 @@ int main() {
     testHttAddbaAndReoCmd();
     testWpa3Interop();
     testWpa3SaePmfAndHe160();
+    testWifiFirstFault();
     testWifiDiagAndVrmAgg();
-    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
+    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r + first fault + SSR/AWDL + WPSS boot/restart/WLFW) 100%% GREEN!\n");
     return 0;
 }

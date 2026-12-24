@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: Video (Iris VPU), Camera, and HwMon read-only health (Scenario H)
+# Note (L-19): never stops ADSP audio while coreaudiod holds active streams.
+@description Media (Iris VPU + Camera + HwMon) read-only/S1 suite (Scenario H)
+@post-decode video
+video_s1
+camera_probe_s1
+hwmon_m1

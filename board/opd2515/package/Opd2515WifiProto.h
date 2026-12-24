@@ -226,6 +226,11 @@ constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
+// QCA WCN7750 WMI authentication enum, verified against a public
+// qca_cld3_wcn7750.ko cm_crypto_authmode_to_wmi_authmode disassembly and the
+// CLO WLAN.LA.1.0 fw-api header: IEEE8021X/EAP -> WMI_AUTH_RSNA = 0x06;
+// PSK -> WMI_AUTH_RSNA_PSK = 0x0b (matches the OPD stock peer-assoc trace).
+constexpr uint32_t kWmiAuthWpa2Eap           = 0x06u;
 constexpr uint32_t kWmiAuthWpa2Psk            = 0x0bu; // cm_crypto_authmode_to_wmi_authmode @ 0x190df4
 constexpr uint32_t kWmiAuthWpa2PskSha256      = 0x0eu;
 constexpr uint32_t kWmiAuthWpa3Sae            = 0x0fu;

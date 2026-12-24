@@ -43,6 +43,8 @@ void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t mux,
 
 // Interlock query for Opd2515FastChg & Opd2515Usb.
 int opd2515_dp_is_active(void);
+// Display veto only. The USB/charging interlock above deliberately includes bare docks.
+int opd2515_dp_has_active_display(void);
 int opd2515_dp_wants_4lane(void);
 
 // Runtime hot-toggle (exported via kern.opd2515.dp_enable & `dp enable` CLI).

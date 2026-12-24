@@ -116,6 +116,7 @@ constexpr uint8_t  kGoodixSpiReadFlag    = 0xF1;
 constexpr uint32_t kGoodixBootOptAddr    = 0x10000u;
 constexpr uint32_t kGoodixFwVerAddrD     = 0x10014u;
 constexpr uint32_t kGoodixIcInfoAddrD    = 0x10070u;
+constexpr uint32_t kGoodixGesAddrD       = 0x10274u;
 constexpr uint32_t kGoodixFwVerAddrA     = 0x1000Cu;
 constexpr uint32_t kGoodixIcInfoAddrA    = 0x10068u;
 
@@ -660,6 +661,9 @@ struct GoodixSession {
     uint32_t frameDataAddr = 0;
     uint32_t cmdAddr = 0;
     uint32_t cfgId = 0;
+    uint32_t matchedFwAddr = 0;
+    GoodixFwVersion refFw = {};
+    opd2515_touch::GoodixHbpProto hbpProto = opd2515_touch::kHbpProtoAuto;
     uint8_t  drvNum = 32, senNum = 48, btnNum = 0, forceNum = 0;
     uint16_t headLen = 8;
     uint16_t pointLen = 8;
@@ -776,6 +780,7 @@ enum TouchActionKind : uint32_t {
     kActRpmh = 6,
     kActPenOn = 7,
     kActPenOff = 8,
+    kActSpiRate = 9,
 };
 static volatile uint32_t gActKind = kActNone;
 static uint32_t gActAddr = 0;
@@ -788,6 +793,14 @@ static uint32_t gActOff = 4;
 static volatile uint32_t gTouchEvents    = 0;
 static volatile uint32_t gTouchValid     = 0;
 static volatile uint32_t gTouchSpiErr    = 0;
+static volatile uint32_t gHdrCsumErr     = 0u;
+static volatile uint32_t gHdrLenErr      = 0u;
+static volatile uint32_t gIcResetCnt     = 0u;
+static volatile uint32_t gIcErrResetCnt  = 0u;
+static volatile uint32_t gIcWdtResetCnt  = 0u;
+static volatile uint32_t gHbpProtoVer    = 0u;
+static volatile uint32_t gSpiTargetMaxHz = opd2515_touch::kGoodixSpiDefaultMaxHz;
+static volatile uint32_t gSpiRateReqHz   = opd2515_touch::kGoodixSpiDefaultMaxHz;
 static volatile uint32_t gSpiActiveKhz   = 4800u;
 static volatile uint32_t gSpiActiveDfs   = 0u;
 static volatile uint32_t gLastSpiUs      = 0u;
@@ -1006,19 +1019,23 @@ static int opd2515TouchUsbconCmd(const char *line) {
 
     if (*arg == '\0' || strcmp(arg, "status") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[touch] ready=%u frm=0x%x(%ux%u) irq=0x%x rst=0x%x | hbpFr=%u ev=%u ok=%u spiErr=%u\r\n"
-            "[touch] peak: cnt=%u now=(+%d/-%d) ever=(+%d/-%d @%d,%d) rc=(%d,%d) px=(%d,%d) autoSign=%d\r\n"
-            "[touch] cfg: thresh=%d cmr=%u sign=%d layout=%u smooth=%u swap=%u flipx=%u flipy=%u raw=%u(left=%u) hid=%u retire=%u mode=%s\r\n",
+            "\r\n[touch] ready=%u frm=0x%x(%ux%u) irq=0x%x rst=0x%x | hbpFr=%u ev=%u ok=%u spiErr=%u hdrErr=(csum:%u len:%u) icRst=%u(err:%u wdt:%u) proto=%u\r\n",
             gTouchReady,
             gSession ? gSession->frameDataAddr : 0u,
             gSession ? gSession->drvNum : 0u,
             gSession ? gSession->senNum : 0u,
             gLastIrqIo, gLastRstIo,
             gHbpFrames, gTouchEvents, gTouchValid, gTouchSpiErr,
+            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt, gHbpProtoVer);
+        sm8845_usbcon_printf(
+            "[touch] peak: cnt=%u now=(+%d/-%d) ever=(+%d/-%d @%d,%d) rc=(%d,%d) px=(%d,%d) autoSign=%d\r\n",
             gLastCnt, gLastMaxPos, gLastMaxNeg, gPeakEverPos, gPeakEverNeg, gPeakEverR, gPeakEverC,
-            gLastPeakR, gLastPeakC, gLastPxX, gLastPxY, gHbpAutoSign,
+            gLastPeakR, gLastPeakC, gLastPxX, gLastPxY, gHbpAutoSign);
+        sm8845_usbcon_printf(
+            "[touch] cfg: thresh=%d cmr=%u sign=%d layout=%u smooth=%u swap=%u flipx=%u flipy=%u csum=%u spi=%u/%u kHz raw=%u(left=%u) hid=%u retire=%u mode=%s\r\n",
             gThresh, gCmrMode, gSign, gLayout, gSmooth,
-            gSwapXY, gFlipX, gFlipY, gRawLog, gLogBudget, gHidEnable, native_legacy_retirement_calls,
+            gSwapXY, gFlipX, gFlipY, gCsumStrict, gSpiActiveKhz, gSpiTargetMaxHz / 1000u,
+            gRawLog, gLogBudget, gHidEnable, native_legacy_retirement_calls,
             modeName(opd2515_touch_hid_get_mode()));
         opd2515_touch_hid_print_status();
         return 1;
@@ -1041,6 +1058,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "  touch m0/mgo ...             - staged 1..5-finger 120Hz multi-drag (hid/gest[+])\r\n"
             "  touch ioreg | syncuuid       - dump/sync HID IORegistry\r\n"
             "  touch dump | icinfo | cmddb  - dump touch/frame/cmd, ic_info, cmd-db\r\n"
+            "  touch spi_rate [10|19]       - hot-switch SPI cap (default 10 MHz, opt-in 19 MHz)\r\n"
             "  touch spi r/w | cmd | rpmh | reset\r\n");
         return 1;
     }
@@ -1203,10 +1221,33 @@ static int opd2515TouchUsbconCmd(const char *line) {
         uint32_t mode = opd2515_touch_hid_get_mode();
         const char *mname = (mode == 4u) ? "trackpad" : (mode == 1u ? "touch" : (mode == 2u ? "mouse" : "both"));
         sm8845_usbcon_printf(
-            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u(dfs=%u) spi_us=%u hdrPoll=%u kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
+            "\r\n[touch] perf: dt_p50=%u dt_p95=%u dt_p99=%u hz=%u.%u target_us=%u spi_khz=%u/%u(dfs=%u) spi_us=%u hdrPoll=%u hdrErr=(csum:%u len:%u) icRst=%u(wdt:%u) kbdWakeP50=%u kbdWakeP95=%u kbdWakeCnt=%u palm=%u(en=%u) spiErr=%u mode=%s\r\n",
             p50, p95, p99, hz10 / 10u, hz10 % 10u, gTargetPeriodUs,
-            gSpiActiveKhz, gSpiActiveDfs, gLastSpiUs, gHdrPollMisses,
+            gSpiActiveKhz, gSpiTargetMaxHz / 1000u, gSpiActiveDfs, gLastSpiUs, gHdrPollMisses,
+            gHdrCsumErr, gHdrLenErr, gIcResetCnt, gIcWdtResetCnt,
             kp50, kp95, kcnt, gPalmRejects, gPalmRejectEnable, gTouchSpiErr, mname);
+        return 1;
+    }
+    if (strncmp(arg, "spi_rate", 8) == 0 && (arg[8] == '\0' || arg[8] == ' ' || arg[8] == '\t')) {
+        const char *m = skipSpaces(arg + 8);
+        if (*m == '\0') {
+            sm8845_usbcon_printf("\r\n[touch] spi_rate active=%u kHz(dfs=%u) cap=%u kHz (usage: touch spi_rate <10|19>)\r\n",
+                                 gSpiActiveKhz, gSpiActiveDfs, gSpiTargetMaxHz / 1000u);
+            return 1;
+        }
+        if (!parseIntArg(m, &val) || (val != 10 && val != 19)) {
+            sm8845_usbcon_printf("\r\n[touch] usage: touch spi_rate <10|19>\r\n");
+            return 1;
+        }
+        if (!gTouchReady || __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE) != kActNone) {
+            sm8845_usbcon_printf("\r\n[touch] not ready or busy\r\n");
+            return 1;
+        }
+        const uint32_t capHz = (val == 19) ? opd2515_touch::kGoodixSpiHbpMaxHz
+                                           : opd2515_touch::kGoodixSpiDefaultMaxHz;
+        __atomic_store_n(&gSpiRateReqHz, capHz, __ATOMIC_RELEASE);
+        __atomic_store_n(&gActKind, kActSpiRate, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[touch] spi_rate cap=%d MHz queued (loopback + 3x FW_VER gated)\r\n", val);
         return 1;
     }
     if (strncmp(arg, "palm", 4) == 0 && parseIntArg(arg + 4, &val)) {
@@ -1704,10 +1745,7 @@ static void extractPenUplink(const uint8_t *fbuf, size_t readLen) {
 }
 
 bool goodixChecksumValid(const uint8_t *buf, size_t len) {
-    if (len < 2) return false;
-    uint32_t sum = 0;
-    for (size_t i = 0; i + 2 < len; ++i) sum += buf[i];
-    return static_cast<uint16_t>(sum) == le16(buf + len - 2);
+    return opd2515_touch::goodixChecksum16LeValid(buf, len);
 }
 
 bool isAllSame(const uint8_t *buf, size_t len, uint8_t val) {
@@ -1789,45 +1827,25 @@ static void dumpRecordedHbpFrame(const GoodixSession *s, uint32_t nowMs, uint8_t
     }
 }
 
-// Safely upgrade GENI SPI4 from verified 4.8 MHz boot clock toward stock GT9966 10 MHz
-// (live.dts spi-max-frequency = 0x989680). Scans hardware GCC s4 DFS[0..7] for an exact
-// <=10 MHz entry (e.g. 100 MHz / 10 or 50 MHz / 5) and prefers 9.6 MHz (DFS[0] 19.2 MHz / 2,
-// zero PLL switch) as immediate fallback. Verifies BOTH internal GENI loopback AND 3x
-// consecutive live GT9966 FW-version checksum + byte-exact reads before committing!
+// Safely upgrade GENI SPI4 from verified 4.8 MHz boot clock up to maxSpeedHz
+// (default 10 MHz; opt-in 19 MHz via `touchspi=19` or `touch spi_rate 19`, matching the
+// stock OPD2515 HBP DTS max frequency). Scans hardware GCC s4 DFS[0..7] via shared
+// buildGoodixSpiPlan() and verifies BOTH internal GENI loopback AND 3x consecutive live
+// GT9966 FW-version checksum + byte-exact reads before committing any step!
 __attribute__((noinline))
-static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const GoodixFwVersion &refFw) {
-    struct Cand { uint32_t speedHz; uint32_t sclkHz; uint32_t dfs; };
-    Cand cands[4] = {};
-    uint32_t nCand = 0u;
-
-    // 1. Check GCC s4 DFS[1..7] for a clean <=10 MHz rate (strictly better than 9.6 MHz)
-    uint32_t bestDfs = 0u, bestSclk = 0u, bestActual = 0u;
-    for (uint32_t i = 1u; i < 8u; ++i) {
-        uint64_t hz = dfsLevelHz(s->gccS4.rd32(0x3dc + 0x1c + i * 4u),
-                                 s->gccS4.rd32(0x3dc + 0x5c + i * 4u),
-                                 s->gccS4.rd32(0x3dc + 0x9c + i * 4u));
-        if (hz < 10000000ULL || hz > 200000000ULL) continue;
-        uint32_t sclk = static_cast<uint32_t>(hz);
-        uint32_t div = (sclk + 9999999u) / 10000000u;
-        if (div == 0u) div = 1u;
-        uint32_t actual = sclk / div;
-        if (actual <= 10000000u && actual > 9600000u && actual > bestActual) {
-            bestActual = actual;
-            bestSclk = sclk;
-            bestDfs = i;
-        }
+static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const GoodixFwVersion &refFw, uint32_t maxSpeedHz) {
+    uint64_t dfsHz[8] = {};
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        dfsHz[i] = dfsLevelHz(s->gccS4.rd32(0x3dc + 0x1c + i * 4u),
+                              s->gccS4.rd32(0x3dc + 0x5c + i * 4u),
+                              s->gccS4.rd32(0x3dc + 0x9c + i * 4u));
     }
-    if (bestActual > 9600000u) {
-        cands[nCand++] = { 10000000u, bestSclk, bestDfs };
-    }
-    // 2. 9.6 MHz on DFS[0] (19.2 MHz / 2 — zero PLL/DFS switch!)
-    cands[nCand++] = { 9600000u, 19200000u, 0u };
-    // 3. Guaranteed safe fallback: 4.8 MHz
-    cands[nCand++] = { 4800000u, 19200000u, 0u };
+    opd2515_touch::GoodixSpiCandidate cands[4] = {};
+    const uint32_t nCand = opd2515_touch::buildGoodixSpiPlan(dfsHz, maxSpeedHz, cands);
 
     const uint8_t ltx[16] = { 0xA5, 0x5A, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
     for (uint32_t c = 0; c < nCand; ++c) {
-        if (geni_spi_set_clock(&s->spi, cands[c].speedHz, cands[c].sclkHz, cands[c].dfs) != 0 ||
+        if (geni_spi_set_clock(&s->spi, cands[c].targetHz, cands[c].sclkHz, cands[c].dfsIdx) != 0 ||
             geni_spi_setup(&s->spi, 0u, 0u) != 0) {
             continue;
         }
@@ -1846,13 +1864,14 @@ static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const Goodi
                 fwMatch = false;
             }
         }
-        uint32_t div = (cands[c].sclkHz + cands[c].speedHz - 1u) / cands[c].speedHz;
+        uint32_t div = (cands[c].sclkHz + cands[c].targetHz - 1u) / cands[c].targetHz;
         uint32_t actualKhz = (div > 0u) ? (cands[c].sclkHz / div / 1000u) : 0u;
-        IOLog("OPD2515-TOUCH: SPI upgrade try %u kHz (dfs=%u sclk=%u kHz div=%u): loopback=%u fw3x=%u\n",
-              actualKhz, cands[c].dfs, cands[c].sclkHz / 1000u, div, lbOk ? 1u : 0u, fwMatch ? 1u : 0u);
+        IOLog("OPD2515-TOUCH: SPI upgrade try %u kHz (cap=%u kHz dfs=%u sclk=%u kHz div=%u): loopback=%u fw3x=%u\n",
+              actualKhz, maxSpeedHz / 1000u, cands[c].dfsIdx, cands[c].sclkHz / 1000u, div,
+              lbOk ? 1u : 0u, fwMatch ? 1u : 0u);
         if (fwMatch) {
             gSpiActiveKhz = actualKhz;
-            gSpiActiveDfs = cands[c].dfs;
+            gSpiActiveDfs = cands[c].dfsIdx;
             return;
         }
     }
@@ -1860,6 +1879,70 @@ static void upgradeSpiToStockRate(GoodixSession *s, uint32_t fwAddr, const Goodi
     geni_spi_setup(&s->spi, 0u, 0u);
     gSpiActiveKhz = 4800u;
     gSpiActiveDfs = 0u;
+}
+
+__attribute__((noinline))
+static bool handleGoodixResetFlag(GoodixSession *s) {
+    const uint32_t gesAddr = s->touchDataAddr ? s->touchDataAddr : kGoodixGesAddrD;
+    uint8_t statusBuf[8] = {};
+    const bool readOk = goodixSpiRead(*s, gesAddr, statusBuf, sizeof(statusBuf), s->dummyLen);
+    uint8_t zero = 0u;
+    (void)goodixSpiWrite(*s, gesAddr, &zero, 1u);
+    if (s->frameDataAddr) {
+        (void)goodixSpiWrite(*s, s->frameDataAddr, &zero, 1u);
+    }
+    if (!readOk) {
+        gTouchSpiErr = gTouchSpiErr + 1u;
+        return false;
+    }
+    const opd2515_touch::GoodixResetInfo ri = opd2515_touch::classifyGoodixResetEvent(statusBuf);
+    gIcResetCnt = gIcResetCnt + 1u;
+    if (ri.kind == opd2515_touch::kGoodixResetError) {
+        gIcErrResetCnt = gIcErrResetCnt + 1u;
+    } else if (ri.kind == opd2515_touch::kGoodixResetWatchdog) {
+        gIcWdtResetCnt = gIcWdtResetCnt + 1u;
+    }
+    IOLog("OPD2515-TOUCH: GT9966 reset flag @0x%x: status=%02x %02x %02x %02x kind=%u recover=%u (tot=%u err=%u wdt=%u)\n",
+          gesAddr, statusBuf[0], statusBuf[1], statusBuf[2], statusBuf[3],
+          static_cast<unsigned>(ri.kind), ri.needsRecovery ? 1u : 0u,
+          gIcResetCnt, gIcErrResetCnt, gIcWdtResetCnt);
+    if (ri.needsRecovery) {
+        const uint64_t resetAbs = mach_absolute_time();
+        const bool hadStylus = gStylusFilter.active || gStylusLastInR != 0u || gStylusLastTip != 0u;
+        const uint16_t lastPenX = static_cast<uint16_t>(gStylusLastX);
+        const uint16_t lastPenY = static_cast<uint16_t>(gStylusLastY);
+        s->baseReady = false;
+        s->baseCount = 0u;
+        s->downStreak = 0u;
+        s->lastFrameSeq = 0xffffu;
+        s->hbpProto = opd2515_touch::kHbpProtoAuto;
+        gHbpProtoVer = 0u;
+        memset(s->baseFp, 0, sizeof(s->baseFp));
+        opd2515_touch::resetHbpTracks(s->hbp);
+        gStylusFilter.reset();
+        gStylusLastInR = 0u;
+        gStylusLastTip = 0u;
+        if (hadStylus && gHidEnable && native_legacy_retirement_calls > 0) {
+            gStylusEmitCnt = gStylusEmitCnt + 1u;
+            opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
+        }
+        // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_capture_abs = resetAbs;
+        opd2515_touch_count = 0u;
+        opd2515_touch_cancel_mask = 0x1fu;
+        __asm__ volatile("dmb ish" ::: "memory");
+        opd2515_touch_seq = opd2515_touch_seq + 1u;
+        gLastCnt = 0u;
+        if (gHidEnable && native_legacy_retirement_calls > 0) {
+            if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
+                sink(gTouchHidCtx);
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 void touchBringupThread(void *, wait_result_t) {
@@ -2099,8 +2182,10 @@ void touchBringupThread(void *, wait_result_t) {
     s->drvNum = drvSen[0]; s->senNum = drvSen[1]; s->btnNum = drvSen[2]; s->forceNum = drvSen[3];
     s->headLen = headLen;
     s->pointLen = pointLen;
+    s->matchedFwAddr = matchedFwAddr;
+    s->refFw = fw;
     gTouchReady = 1;
-    upgradeSpiToStockRate(s, matchedFwAddr, fw);
+    upgradeSpiToStockRate(s, matchedFwAddr, fw, __atomic_load_n(&gSpiTargetMaxHz, __ATOMIC_ACQUIRE));
     IOLog("OPD2515-TOUCH: GT9966 READY! spi=%u kHz(dfs=%u) cfg_id=0x%08x drv=%u sen=%u touch_data=0x%x(hdr=%u pt=%u) frame_data=0x%x cmd=0x%x irq_io=0x%x\n",
           gSpiActiveKhz, gSpiActiveDfs, cfgId, s->drvNum, s->senNum, touchAddr, headLen, pointLen, frameAddr, cmdAddr, s->tlmmIrq.rd32(0x04));
 
@@ -2234,6 +2319,14 @@ void touchBringupThread(void *, wait_result_t) {
                 bool a2 = on ? sendGoodixCmdSync(*s, c6A, 2u, nullptr) : true;
                 sm8845_usbcon_printf("\r\n[touch-pen] pen %s: clk=%u(st=0x%x) a4=%u 6a=%u\r\n",
                                      on ? "ON" : "OFF", cok ? 1u : 0u, st, a1 ? 1u : 0u, a2 ? 1u : 0u);
+            } else if (act == kActSpiRate) {
+                const uint32_t reqHz = __atomic_load_n(&gSpiRateReqHz, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&gSpiTargetMaxHz, reqHz, __ATOMIC_RELEASE);
+                if (s->matchedFwAddr != 0u) {
+                    upgradeSpiToStockRate(s, s->matchedFwAddr, s->refFw, reqHz);
+                }
+                sm8845_usbcon_printf("\r\n[touch] spi_rate updated: active=%u kHz(dfs=%u) cap=%u kHz\r\n",
+                                     gSpiActiveKhz, gSpiActiveDfs, gSpiTargetMaxHz / 1000u);
             }
             __atomic_store_n(&gActKind, kActNone, __ATOMIC_RELEASE);
         }
@@ -2294,8 +2387,8 @@ void touchBringupThread(void *, wait_result_t) {
             }
         }
 
-        // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock brld_get_framedata)
-        // avoids wasting 2.5-5.1 ms reading the full 3092 B matrix when no new frame is ready!
+        // Short 16-byte header poll (~20 us @ 9.6-10 MHz, matching stock HBP framing)
+        // avoids wasting 1.3-2.6 ms reading the full 3092 B matrix when no new frame is ready!
         uint8_t hdrPeek[16] = {};
         if (!goodixSpiRead(*s, s->frameDataAddr, hdrPeek, sizeof(hdrPeek), s->dummyLen)) {
             gTouchSpiErr = gTouchSpiErr + 1;
@@ -2303,6 +2396,59 @@ void touchBringupThread(void *, wait_result_t) {
             continue;
         }
         uint16_t peekSeq = le16(hdrPeek + 12);
+        uint16_t peekFlen = le16(hdrPeek + 6);
+        bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
+        if (gCsumStrict != 0u) {
+            const opd2515_touch::GoodixHbpHeader ph = opd2515_touch::parseGoodixHbpHeader(
+                hdrPeek, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+            if (ph.status == opd2515_touch::kHbpHdrNotReady) {
+                gHdrPollMisses = gHdrPollMisses + 1;
+                uint64_t retryAbs = 0ULL;
+                nanoseconds_to_absolutetime(500000ULL, &retryAbs); // 500 us fine poll
+                clock_delay_until(mach_absolute_time() + retryAbs);
+                continue;
+            }
+            if (ph.status == opd2515_touch::kHbpHdrBadChecksum) {
+                uint32_t errCnt = gHdrCsumErr + 1u;
+                gHdrCsumErr = errCnt;
+                if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
+                    IOLog("OPD2515-TOUCH: HBP header checksum mismatch #%u (proto=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                          errCnt, static_cast<unsigned>(s->hbpProto),
+                          hdrPeek[0], hdrPeek[1], hdrPeek[2], hdrPeek[3], hdrPeek[4], hdrPeek[5], hdrPeek[6], hdrPeek[7],
+                          hdrPeek[8], hdrPeek[9], hdrPeek[10], hdrPeek[11], hdrPeek[12], hdrPeek[13], hdrPeek[14], hdrPeek[15]);
+                }
+                uint64_t retryAbs = 0ULL;
+                nanoseconds_to_absolutetime(500000ULL, &retryAbs);
+                clock_delay_until(mach_absolute_time() + retryAbs);
+                continue;
+            }
+            if (ph.status == opd2515_touch::kHbpHdrBadLength) {
+                uint32_t lenErr = gHdrLenErr + 1u;
+                gHdrLenErr = lenErr;
+                if (lenErr <= 5u || (lenErr & 0xffu) == 0u) {
+                    IOLog("OPD2515-TOUCH: HBP header invalid length=%u #%u (proto=%u type=0x%02x)\n",
+                          static_cast<unsigned>(ph.frameLen), lenErr,
+                          static_cast<unsigned>(ph.proto), static_cast<unsigned>(ph.frameType));
+                }
+                uint64_t retryAbs = 0ULL;
+                nanoseconds_to_absolutetime(500000ULL, &retryAbs);
+                clock_delay_until(mach_absolute_time() + retryAbs);
+                continue;
+            }
+            gHbpProtoVer = static_cast<uint32_t>(ph.proto);
+            if (ph.hasReset) {
+                if (handleGoodixResetFlag(s)) {
+                    prevCount = 0u;
+                    IOSleep(10);
+                    continue;
+                }
+                IOSleep(2);
+                continue;
+            }
+            peekSeq = ph.seqTag;
+            peekFlen = ph.frameLen;
+            isPenOrUplink = (ph.frameType == 0x05u) || ph.hasUplink;
+        }
         if (hdrPeek[0] != 0x80u || peekSeq == s->lastFrameSeq) {
             gHdrPollMisses = gHdrPollMisses + 1;
             uint64_t retryAbs = 0ULL;
@@ -2311,8 +2457,6 @@ void touchBringupThread(void *, wait_result_t) {
             continue;
         }
 
-        const uint16_t peekFlen = le16(hdrPeek + 6);
-        const bool isPenOrUplink = (hdrPeek[1] == 0x05u) || ((hdrPeek[9] & 0x10u) != 0u);
         const bool wantPenTrace = (__atomic_load_n(&gPenTrace, __ATOMIC_ACQUIRE) > 0u) &&
                                   (isPenOrUplink || __atomic_load_n(&gPenTraceAll, __ATOMIC_ACQUIRE) != 0u);
         size_t reqReadLen = GoodixSession::kFrameReadLen;
@@ -2332,9 +2476,13 @@ void touchBringupThread(void *, wait_result_t) {
         s->frameTx[4] = static_cast<uint8_t>(s->frameDataAddr);
         for (unsigned i = 0; i < s->dummyLen; ++i) s->frameTx[5 + i] = 0xFF;
 
-        const uint32_t firstUs = (totalLen >= 2000u && gSpiActiveKhz >= 9600u)
-                                     ? __atomic_load_n(&gSpiFirstSleepUs, __ATOMIC_RELAXED)
-                                     : 0u;
+        const uint32_t rawFirstUs = __atomic_load_n(&gSpiFirstSleepUs, __ATOMIC_RELAXED);
+        uint32_t firstUs = 0u;
+        if (totalLen >= 2000u && gSpiActiveKhz >= 9600u) {
+            firstUs = rawFirstUs;
+            // At >=15 MHz SPI, a 3.1 KiB burst finishes in ~1.3-1.6 ms; cap initial sleep at 1.0 ms.
+            if (gSpiActiveKhz >= 15000u && firstUs > 1000u) firstUs = 1000u;
+        }
         __atomic_store_n(&gFrameDmaFirstUs, firstUs, __ATOMIC_RELAXED);
         __atomic_store_n(&gFrameDmaSleeps, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gInFrameDma, 1u, __ATOMIC_RELEASE);
@@ -2353,6 +2501,33 @@ void touchBringupThread(void *, wait_result_t) {
         }
         const uint8_t *fbuf = s->frameRx + prefix;
         uint16_t seq = le16(fbuf + 12);
+        if (gCsumStrict != 0u) {
+            const opd2515_touch::GoodixHbpHeader fh = opd2515_touch::parseGoodixHbpHeader(
+                fbuf, s->hbpProto, static_cast<uint16_t>(GoodixSession::kFrameMaxReadLen));
+            if (fh.status == opd2515_touch::kHbpHdrBadChecksum) {
+                uint32_t errCnt = gHdrCsumErr + 1u;
+                gHdrCsumErr = errCnt;
+                if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
+                    IOLog("OPD2515-TOUCH: full-frame header checksum mismatch #%u\n", errCnt);
+                }
+                continue;
+            }
+            if (fh.status == opd2515_touch::kHbpHdrBadLength) {
+                gHdrLenErr = gHdrLenErr + 1u;
+                continue;
+            }
+            if (fh.status != opd2515_touch::kHbpHdrOk) {
+                continue;
+            }
+            if (fh.hasReset) {
+                if (handleGoodixResetFlag(s)) {
+                    prevCount = 0u;
+                    IOSleep(10);
+                }
+                continue;
+            }
+            seq = fh.seqTag;
+        }
         if (fbuf[0] != 0x80u || seq == s->lastFrameSeq) {
             continue;
         }
@@ -2681,7 +2856,14 @@ extern "C" void opd2515_touch_probe(void) {
     if (!PE_parse_boot_argn("touchprobe", &level, sizeof(level)) || level == 0) {
         return;
     }
-    IOLog("OPD2515-TOUCH: === Stage 5B Hardware Probe (touchprobe=%u) ===\n", level);
+    uint32_t spiMhz = 0;
+    if (PE_parse_boot_argn("touchspi", &spiMhz, sizeof(spiMhz)) && spiMhz >= 19u) {
+        __atomic_store_n(&gSpiTargetMaxHz, opd2515_touch::kGoodixSpiHbpMaxHz, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gSpiTargetMaxHz, opd2515_touch::kGoodixSpiDefaultMaxHz, __ATOMIC_RELEASE);
+    }
+    IOLog("OPD2515-TOUCH: === Stage 5B Hardware Probe (touchprobe=%u spi_cap=%u kHz) ===\n",
+          level, gSpiTargetMaxHz / 1000u);
     dumpGccAndQup();
     dumpTlmmPin("SPI4_MISO", 48, false);
     dumpTlmmPin("SPI4_MOSI", 49, false);
