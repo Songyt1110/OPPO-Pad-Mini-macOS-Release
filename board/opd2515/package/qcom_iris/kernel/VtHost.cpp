@@ -207,6 +207,11 @@ constexpr uint32_t ShedMs = 500;
 constexpr uint32_t DbufPauseMs = 500;
 // vt-max-fps=N selects an explicit delivery limit. Sessions otherwise deliver
 // decoded frames at the stream's rate. Reference pictures remain in the decoder.
+// A program that encodes a file gives frames much faster than the encoder takes them. Apple's encoder makes it wait; an error here
+// ended every export after about 120 frames. With more than EncodeInFlight frames not yet handed over, an efrm's reply is held
+// until one is (releaseEncodes): VideoToolbox waits for it. One held for EncodeStallMs is answered anyway.
+constexpr unsigned EncodeInFlight = 16, MaxHeldEncodes = 16;
+constexpr uint32_t EncodeStallMs = 2000;
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
 constexpr uint32_t OutputBytes = 2u << 20;
 
@@ -485,6 +490,8 @@ struct Session {
         bool forceKeyFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
+    struct HeldEncode { uint64_t request, at; } heldEncodes[MaxHeldEncodes];   // efrms not yet answered, the oldest first
+    unsigned heldEncodeCount = 0;
     // The stream's parameter sets (Annex B NAL units, without start codes) and whether the guest has the description made of them.
     uint8_t sps[256] = {}, pps[256] = {}, vps[256] = {};
     uint32_t spsSize = 0, ppsSize = 0, vpsSize = 0;
@@ -2185,6 +2192,8 @@ void retireFrame(Session *s, Session::Frame *f) {
     IOLockUnlock(s->lock);
 }
 
+void releaseEncodes(Session *s, int32_t error = 0, bool all = false);
+
 // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
 __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t bytesused, uint32_t flags, int64_t frame) {
     /* VPU writes coded bitstream via non-coherent DMA: invalidate CPU cache lines before reading! */
@@ -2238,6 +2247,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         if (!s->describedToGuest) s->describedToGuest = describeToGuest(s);
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
+        releaseEncodes(s);
     }
     IOFree(avcc, bytesused + 64);
 }
@@ -2245,6 +2255,31 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
 int encoderCommand(Session *s, uint32_t command) {
     uint32_t cmd[10] = {command};
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
+}
+
+void answerEncode(Client *c, const uint8_t *uuid, uint64_t request, int32_t error) {
+    uint8_t buffer[128];
+    Writer w(buffer, sizeof buffer);
+    w.header(cc("efrm"), FlagReply, uuid, request);
+    w.s32(cc(",err"), error);
+    w.u32(cc(",inf"), 1);
+    sendToGuest(c, w, buffer);
+}
+
+// The efrms held, the oldest first, answered while no more than EncodeInFlight frames are in the encoder; `all`: every one.
+void releaseEncodes(Session *s, int32_t error, bool all) {
+    for (;;) {
+        IOLockLock(s->lock);
+        const bool found = s->heldEncodeCount && (all || s->frameHead - s->frameTail <= EncodeInFlight);
+        const uint64_t request = s->heldEncodes[0].request;
+        if (found) {
+            --s->heldEncodeCount;
+            for (unsigned i = 0; i < s->heldEncodeCount; ++i) s->heldEncodes[i] = s->heldEncodes[i + 1];
+        }
+        IOLockUnlock(s->lock);
+        if (!found) return;
+        answerEncode(s->client, s->uuid, request, error);
+    }
 }
 
 // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
@@ -2277,6 +2312,7 @@ void answerEncodeFinish(Session *s) {
     h.request = s->finishRequest;
     s->finishWanted = false;
     IOLockUnlock(s->lock);
+    releaseEncodes(s);
     replyStatus(s->client, h, 0);
     IOLockLock(s->lock);
 }
@@ -2301,7 +2337,19 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
-            if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
+            if (s->heldEncodeCount) {
+                uint64_t stall;
+                nanoseconds_to_absolutetime(uint64_t(EncodeStallMs) * 1000000, &stall);
+                const uint64_t until = s->heldEncodes[0].at + stall;
+                if (mach_absolute_time() >= until) {
+                    IOLockUnlock(s->lock);
+                    failed(99, 0);
+                    releaseEncodes(s, 0, true);
+                    IOLockLock(s->lock);
+                    continue;
+                }
+                IOLockSleepDeadline(s->lock, &s->events, s->finishWanted && s->finishDeadline < until ? s->finishDeadline : until, THREAD_UNINT);
+            } else if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
         if (s->stopping) break;
@@ -2429,8 +2477,10 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return 0;
 }
 
-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
-int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the reply held (never a
+// wait here: the worker hands each frame over with a request, and the guest answers that through this very call).
+constexpr int EncodeDeferred = 1;
+int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount, uint64_t request) {
     if (!encoderOffered()) return -12903;
     int64_t frame = 0;
     Param pts, duration, uuid, fpr;
@@ -2472,10 +2522,12 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.view = view;
     f.fed = false;
     f.forceKeyFrame = forceKeyFrame;
+    const bool held = s->frameHead - s->frameTail > EncodeInFlight && s->heldEncodeCount < MaxHeldEncodes && s->workerRunning;
+    if (held) s->heldEncodes[s->heldEncodeCount++] = {request, mach_absolute_time()};
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
-    return 0;
+    return held ? EncodeDeferred : 0;
 }
 
 // --- Requests from the guest -----------------------------------------------------------------------------------------------
@@ -2512,6 +2564,7 @@ void teardown(Session *s) {
         IOLockUnlock(s->lock);
         s->stopping = false;
     }
+    releaseEncodes(s, -12903, true);
     closeDevice(s);
     s->decodeOrder = false;
     s->sentDemtCount = 0;
@@ -3445,13 +3498,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
-        uint8_t buffer[128];
-        Writer w(buffer, sizeof buffer);
-        w.header(h.type, FlagReply, h.uuid, h.request);
-        w.s32(cc(",err"), error);
-        w.u32(cc(",inf"), 1);
-        sendToGuest(c, w, buffer);
+        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, h.request) : -12903;
+        if (error != EncodeDeferred) answerEncode(c, h.uuid, h.request, error);
         break;
     }
     case cc("ecfr"):
