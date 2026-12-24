@@ -26,7 +26,7 @@ constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);     // what t
 constexpr int32_t kWrongPassword = static_cast<int32_t>(0xe00002ce);   // opendirectoryd: invalid credentials
 constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
 constexpr int32_t kNotPermitted = static_cast<int32_t>(0xe00002e2);
-constexpr int32_t kNoSuchMode = static_cast<int32_t>(0xe00002e6);
+constexpr int32_t kNoSuchMode = static_cast<int32_t>(0xe00002e6);      // what a Secure Enclave refuses with (_err_sks_to_aks)
 
 struct Slice {
     const uint8_t *data;

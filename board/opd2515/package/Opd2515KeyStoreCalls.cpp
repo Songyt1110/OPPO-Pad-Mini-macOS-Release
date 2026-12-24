@@ -9,9 +9,11 @@
 //   142              internal state, for holders of com.apple.keystore.info: the answer of call 17
 //   43               reference keys of identityservicesd, akd and ctkd (Opd2515KeyStoreRefKey.h)
 //   sudo sysctl kern.opd2515_aks_calls=<bits>, kern.opd2515_aks_user=<rule> (Opd2515KeyStoreSwitch.h), kern.opd2515_aks_state
-// Passwords and keys live in one heap block for the time of a call and are never logged.
+// Passwords and keys live in one heap block for the time of a call and are never logged. The first call 43 that needs a key makes
+// kInstallPath and keeps its 32 bytes in memory until the next start. It is the only file this driver writes; with call 43 off there is
+// none.
 // The kernel side follows drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), PR
-// #294, #415 and #416 by snwct.
+// #294, #415 and #416 by snwct, and the file from their commit b2f808c3 by yzddmr6.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -22,10 +24,14 @@
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include "Opd2515KeyStoreRefKey.h"
 #include "Opd2515KeyStoreSwitch.h"
@@ -79,6 +85,7 @@ namespace {
 
 constexpr uint32_t kAnswered = ~0u;   // no such call: the driver's switch leaves `rc` alone
 const char kDiskKeyProperty[] = "no-effaceable-storage";
+const char kInstallPath[] = "/private/var/db/opd2515-keystore-secret";
 
 // Why a call never reached the shared code, apart from its own counters.
 struct GlueCounts {
@@ -87,6 +94,9 @@ struct GlueCounts {
 
 struct State {
     lck_spin_t *lock;
+    IOLock *installLock;   // for the two below; it is held while the file is read
+    bool haveInstall;
+    uint8_t install[kInstallBytes];
     uint32_t calls;
     bool madeProperty;
     bool refusedAny;
@@ -145,6 +155,38 @@ struct Secret {
     }
 };
 
+// kInstallPath in the kernel's context: no sandbox of the caller applies.
+struct InstallFile {
+    static constexpr int kMode = FREAD | FWRITE;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = NULLVP;
+
+    ~InstallFile() {
+        if (vp) vnode_close(vp, kMode, ctx);
+    }
+    // Fails while the Data volume is not mounted; the next call tries again.
+    bool open() { return !vnode_open(kInstallPath, kMode | O_CREAT, 0600, VNODE_LOOKUP_NOFOLLOW, &vp, ctx); }
+    OPD_AKS_CALL bool facts(SecretFile &s) {
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        VATTR_WANTED(&va, va_data_size);
+        if (vnode_getattr(vp, &va, ctx) || !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) ||
+            !VATTR_IS_SUPPORTED(&va, va_data_size)) return false;
+        s = {vnode_isreg(vp) != 0, va.va_uid, va.va_mode, va.va_data_size};
+        return true;
+    }
+    OPD_AKS_CALL bool move(enum uio_rw way, uint8_t *data, size_t n) {
+        int left = 0;
+        return !vn_rdwr(way, vp, reinterpret_cast<caddr_t>(data), static_cast<int>(n), 0, UIO_SYSSPACE, IO_NOAUTH,
+                        vfs_context_ucred(ctx), &left, vfs_context_proc(ctx)) && !left;
+    }
+    bool read(uint8_t *out, size_t n) { return move(UIO_READ, out, n); }
+    bool write(const uint8_t *in, size_t n) { return move(UIO_WRITE, const_cast<uint8_t *>(in), n) && !VNOP_FSYNC(vp, MNT_WAIT, ctx); }
+    void random(void *out, size_t n) { read_random(out, static_cast<unsigned int>(n)); }
+};
+
 struct Env {
     using Sha256 = Hash256;
     using Sha512 = Hash512;
@@ -163,6 +205,18 @@ struct Env {
         return true;
     }
     void random(void *out, size_t n) { read_random(out, static_cast<unsigned int>(n)); }
+
+    OPD_AKS_CALL bool installSecret(uint8_t out[kInstallBytes]) {
+        IOLockLock(gAks.installLock);
+        if (!gAks.haveInstall) {
+            InstallFile f;
+            gAks.haveInstall = f.open() && loadSecret(f, gAks.install);
+        }
+        const bool have = gAks.haveInstall;
+        if (have) memcpy(out, gAks.install, kInstallBytes);
+        IOLockUnlock(gAks.installLock);
+        return have;
+    }
 
     bool mayHoldToken(const uint8_t user[16]) {
         lck_spin_lock(gAks.lock);
@@ -537,11 +591,13 @@ OPD_AKS_CALL void describeRef(Text &t) {
     t.add("entitlement", c.noRight);
     t.add("scope", c.badScope);
     t.add("der", c.badDer);
+    t.add("constraint", c.constrained);
     t.add("type", c.badKeyType);
     t.add("class", c.badClass);
     t.add("blob", c.badBlob);
     t.add("mac", c.badMac);
     t.add("crypto", c.cryptoFailed);
+    t.add("secret", c.noSecret);
     t.add("room", c.noRoom);
     t.add("op", c.unknownOp);
 }
@@ -592,7 +648,8 @@ uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, I
 void opd2515_aks_calls_init(void) {
     if (gAks.lock) return;
     lck_grp_t *group = lck_grp_alloc_init("opd2515_aks", LCK_GRP_ATTR_NULL);
-    gAks.lock = group ? lck_spin_alloc_init(group, LCK_ATTR_NULL) : nullptr;
+    gAks.installLock = IOLockAlloc();
+    gAks.lock = group && gAks.installLock ? lck_spin_alloc_init(group, LCK_ATTR_NULL) : nullptr;
     if (!gAks.lock) return;
     char text[kRuleText + 1] = {};
     if (PE_parse_boot_argn("opd-aks-user", text, sizeof(text)) && !setRule(text)) IOLog("OPD2515-AKS: opd-aks-user is no rule\n");

@@ -6,12 +6,16 @@
 // them through CryptoTokenKit. No kernel headers; tests/keystore_refkey_host_test.cpp compiles this file with a stand-in for the curves.
 //
 // Ported from drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), PR #416 by
-// snwct: operations, key types, limits, the fields that are authenticated and the refusals. Different here: this driver has no key bag for
-// each user, so a user's keys hang on the device key and the uid and not on the password; and all buffers are in one heap block.
+// snwct: operations, key types, limits, the fields that are authenticated and the refusals; the installation's secret from their commit
+// b2f808c3 by yzddmr6. Different here: this driver has no key bag for each user, so a user's keys hang on that secret, the device key and
+// the uid and not on the password; and all buffers are in one heap block.
 //
-// The driver keeps nothing. The caller stores { "rk": { bc, kid, kt, kv, pd, pub, [rko] }, ["ed"] } and sends it with every call; pd is
-// nonce 16 | (public key | private key) XOR stream | HMAC-SHA256 over all other fields. Without a Secure Enclave the private key is as
-// safe as the root account of this Mac. Attestation, which would claim a real enclave, stays refused.
+// The driver keeps no keys. The caller stores { "rk": { bc, kid, kt, kv, pd, pub, [rko] }, ["ed"] } and sends it with every call; pd is
+// nonce 16 | (public key | private key) XOR stream | HMAC-SHA256 over all other fields. Programs keep these blobs where they like, and
+// device key and uid are no secrets, so the wrapping key also needs a random value that only root can read: a blob is worth nothing
+// elsewhere, and without a Secure Enclave the private key is as safe as the root account of this Mac. Attestation, which would claim a
+// real enclave, stays refused, and so does a key that wants a passcode or a fingerprint at each use (their commit c017fa07 by yzddmr6):
+// nothing here would ask for it.
 #pragma once
 
 #include "Opd2515KeyStoreCodec.h"
@@ -31,6 +35,7 @@ constexpr size_t kNonceBytes = 16;
 constexpr size_t kKeyIdBytes = 16;
 constexpr int64_t kAnonymousAttestation = 0x40;   // in rko
 constexpr uint32_t kFirstUser = 500;
+constexpr size_t kInstallBytes = 32;
 
 enum class Algorithm : uint8_t { kNone, kP256, kP384, kKyber768, kKyber1024, kMlKem768, kMlKem1024 };
 
@@ -69,8 +74,35 @@ struct RefRights {
 };
 
 struct RefCounts {
-    uint32_t done, noRight, badScope, badDer, badKeyType, badClass, badBlob, badMac, cryptoFailed, noRoom, unknownOp;
+    uint32_t done, noRight, badScope, badDer, constrained, badKeyType, badClass, badBlob, badMac, cryptoFailed, noSecret, noRoom,
+        unknownOp;
 };
+
+// The file with the random value of this macOS installation.
+struct SecretFile {
+    bool regular;
+    uint32_t owner, mode;
+    uint64_t size;
+};
+
+// Reads the value, or makes it when the file is new: `f` was just opened, or made with mode 0600. An empty file is a new one, or one whose
+// value never reached the disk; no key was made with it. A file that others can read or that has another size is left as it is, and there
+// are no keys then.
+// F: bool facts(SecretFile &); bool read(uint8_t *, size_t); bool write(const uint8_t *, size_t), true when it is on the disk;
+//    void random(void *, size_t).
+template <class F>
+static inline bool loadSecret(F &f, uint8_t out[kInstallBytes]) {
+    SecretFile s{};
+    bool ok = f.facts(s) && s.regular && s.owner == 0 && !(s.mode & 077);
+    if (ok && s.size == 0) {
+        f.random(out, kInstallBytes);
+        ok = f.write(out, kInstallBytes);
+    } else if (ok) {
+        ok = s.size == kInstallBytes && f.read(out, kInstallBytes);
+    }
+    if (!ok) wipe(out, kInstallBytes);
+    return ok;
+}
 
 // Whose keys a bag handle means: 0 the system's, else a uid. 0 and -3 are "mine", -2 is the session's, -uid only the caller's own, -6 the
 // device's and only for the keychain daemons.
@@ -109,6 +141,7 @@ struct RefKey {
 };
 
 // E: the hashes and deviceKey(), random() as in Opd2515KeyStoreToken.h, and
+//   bool installSecret(uint8_t out[kInstallBytes]);                        from loadSecret()
 //   bool makeKey(Algorithm, uint8_t *pair);                                public | private
 //   bool sign(Algorithm, const uint8_t *pair, Slice digest, uint8_t *signature, size_t &length);
 //   bool agree(Algorithm, const uint8_t *pair, Slice peer, uint8_t *secret);
@@ -118,7 +151,7 @@ template <class E>
 struct RefWork {
     HmacWork<E> hmac;
     typename E::Sha256 stream;
-    uint8_t dev[kHashBytes], enc[kHashBytes], mac[kHashBytes], tag[kHashBytes], block[kHashBytes];
+    uint8_t install[kInstallBytes], dev[kHashBytes], enc[kHashBytes], mac[kHashBytes], tag[kHashBytes], block[kHashBytes];
     uint8_t secret[kMaxSecret], signature[kMaxSignature];
     uint8_t cipher[kMaxCipher];
     uint8_t pair[kMaxPair];
@@ -131,8 +164,11 @@ struct RefWork {
 };
 
 template <class E>
-OPD_AKS_CALL static bool refKeys(E &env, RefWork<E> &w, uint32_t scope, int64_t keyClass, const uint8_t *nonce) {
+OPD_AKS_CALL static bool refKeys(E &env, RefWork<E> &w, RefCounts &n, uint32_t scope, int64_t keyClass, const uint8_t *nonce) {
     if (!env.deviceKey(w.dev)) return false;
+    if (!env.installSecret(w.install)) { ++n.noSecret; return false; }
+    const Slice device{w.dev, kHashBytes};
+    hmac256<E>(w.hmac, w.install, &device, 1, w.dev);
     uint8_t s[4], c[8];
     putLe32(s, scope);
     putLe64(c, static_cast<uint64_t>(keyClass));
@@ -182,7 +218,7 @@ OPD_AKS_CALL static int32_t refSeal(E &env, RefWork<E> &w, RefCounts &n, uint32_
     const KeySizes z = sizesOf(algorithmOf(k.keyType));
     const size_t pair = z.pub + z.priv;
     env.random(w.sealed, kNonceBytes);
-    if (!refKeys<E>(env, w, scope, k.keyClass, w.sealed)) return kFailed;
+    if (!refKeys<E>(env, w, n, scope, k.keyClass, w.sealed)) return kFailed;
     refStream<E>(w, w.sealed, w.pair, w.sealed + kNonceBytes, pair);
     refTag<E>(w, scope, Slice{w.sealed + kNonceBytes, pair});
     __builtin_memcpy(w.sealed + kNonceBytes + pair, w.tag, kHashBytes);
@@ -238,13 +274,13 @@ OPD_AKS_CALL static int32_t refOpen(E &env, RefWork<E> &w, RefCounts &n, uint32_
     }
     if (d.bad || (seen & 63) != 63 || version != 1) { ++n.badBlob; return kFailed; }
     const Algorithm a = algorithmOf(k.keyType);
-    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kUnsupported; }
+    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kNoSuchMode; }
     if (refClass(k.keyClass) != kOk) { ++n.badClass; return kFailed; }
     const KeySizes z = sizesOf(a);
     const size_t pair = z.pub + z.priv;
     if (id.len != kKeyIdBytes || k.pub.len != z.pub || sealed.len != kNonceBytes + pair + kHashBytes) { ++n.badBlob; return kFailed; }
     __builtin_memcpy(k.id, id.data, kKeyIdBytes);
-    if (!refKeys<E>(env, w, scope, k.keyClass, sealed.data)) return kFailed;
+    if (!refKeys<E>(env, w, n, scope, k.keyClass, sealed.data)) return kFailed;
     refTag<E>(w, scope, Slice{sealed.data + kNonceBytes, pair});
     if (!sameBytes(w.tag, sealed.data + kNonceBytes + pair, kHashBytes)) { ++n.badMac; return kFailed; }
     refStream<E>(w, sealed.data, sealed.data + kNonceBytes, w.pair, pair);
@@ -267,19 +303,38 @@ static inline bool refOctets(Slice request, const char *key, Slice &value) {
     return true;
 }
 
+// CryptoTokenKit puts a key's SecAccessControl into "ed": { "acl": { operation: true or a constraint, ... } }. A Secure Enclave checks a
+// constraint (passcode, biometrics, the application's password "prp") at every use. True when there is none.
+OPD_AKS_CALL static inline bool refUnconstrained(Slice ed) {
+    if (!ed.len || ed.data[0] != 0x31) return true;   // no dictionary: the caller's own data
+    DerEntry acl{}, e{};
+    bool found = false;
+    if (!derLookup(ed, "acl", found, acl)) return false;
+    if (!found) return true;
+    DerDict d;
+    d.begin(acl.whole);
+    while (d.next(e)) {
+        const bool operation = e.key.data[0] == 'o' || derTextIs(e.key, "dacl");
+        if (!operation || e.tag != 0x01 || e.body.len != 1 || !e.body.data[0]) return false;
+    }
+    return !d.bad;
+}
+
 template <class E>
 OPD_AKS_CALL static int32_t refCreate(E &env, RefWork<E> &w, RefCounts &n, uint32_t scope, Slice request) {
     RefKey &k = w.key;
     bool hasType = false, hasClass = false, hasEd = false;
     DerEntry ed{};
     if (!refInteger(request, "kt", hasType, k.keyType) || !hasType || !refInteger(request, "bc", hasClass, k.keyClass) || !hasClass ||
-        !refInteger(request, "rko", k.hasOptions, k.options) || !derLookup(request, "ed", hasEd, ed) || ed.whole.len > kMaxEdBytes) {
+        !refInteger(request, "rko", k.hasOptions, k.options) || !derLookup(request, "ed", hasEd, ed) || (hasEd && ed.tag != 0x04) ||
+        ed.whole.len > kMaxEdBytes) {
         ++n.badDer;
         return kBadArgument;
     }
+    if (!refUnconstrained(ed.body)) { ++n.constrained; return kNoSuchMode; }
     k.ed = ed.whole;
     const Algorithm a = algorithmOf(k.keyType);
-    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kUnsupported; }
+    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kNoSuchMode; }
     const int32_t rc = refClass(k.keyClass);
     if (rc != kOk) { ++n.badClass; return rc; }
     if (!env.makeKey(a, w.pair)) { ++n.cryptoFailed; return kFailed; }
@@ -303,7 +358,7 @@ OPD_AKS_CALL static int32_t refCall(E &env, RefWork<E> &w, RefCounts &n, uint64_
     const bool sign = derTextIs(op.body, "osgn"), agree = derTextIs(op.body, "ock"), open = derTextIs(op.body, "okd");
     const bool encapsulate = derTextIs(op.body, "oke"), setClass = derTextIs(op.body, "oskc");
     const bool check = derTextIs(op.body, "odel") || derTextIs(op.body, "ovk");
-    if (!sign && !agree && !open && !encapsulate && !setClass && !check) { ++n.unknownOp; return kUnsupported; }
+    if (!sign && !agree && !open && !encapsulate && !setClass && !check) { ++n.unknownOp; return kNoSuchMode; }
     if (!derLookup(request, "rk", found, rk) || !found || rk.tag != 0x31) { ++n.badDer; return kBadArgument; }
     rc = refOpen<E>(env, w, n, scope, rk.whole);
     if (rc != kOk) return rc;

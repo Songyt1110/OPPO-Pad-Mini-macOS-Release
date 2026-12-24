@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Software SecureToken (Opd2515KeyStoreToken.h) and its switches (Opd2515KeyStoreSwitch.h).
 // The four blobs were computed with Python's hashlib and hmac from the layout in the header's comment, not by this code. The proofs
-// for AppleCredentialManager are the frames of PR #415 of the OnePlus Pad 2 Pro port, with the user's UUID in the field that
-// AppleCredentialManager of 26C5035r reads as the user's. The order of the calls is opendirectoryd's.
+// for AppleCredentialManager are the frames of the OnePlus Pad 2 Pro port after its commit 129013f8, for a call without params. The order
+// of the calls is opendirectoryd's.
 #include "keystore_host_env.h"
 #include "../board/opd2515/package/Opd2515KeyStoreSwitch.h"
 #include "../board/opd2515/package/Opd2515KeyStoreToken.h"
@@ -21,7 +21,7 @@ struct Env : HostEnv {
     }
 };
 
-static const Bytes kUser = counted(0xa0, 16), kToken = counted(0xb0, 16), kVolume = counted(0xc0, 24), kContext = counted(0xd0, 16);
+static const Bytes kUser = counted(0xa0, 16), kToken = counted(0xb0, 16), kParams = counted(0xc0, 24), kContext = counted(0xd0, 16);
 static const Bytes kPassword = text("correct horse"), kNone;
 
 static const Bytes kVerifier = unhex(
@@ -64,24 +64,24 @@ static Bytes changed(Bytes b, size_t at) {
 
 static void vectors() {
     Env env;
-    assert(call(env, 78, sequence({kVolume}), {2}).number == 128 && call(env, 78, sequence({kNone}), {1}).number == 128);
-    assert(call(env, 78, sequence({kVolume}), {3}).rc == kBadArgument && call(env, 78, sequence({Bytes(25)}), {1}).rc == kBadArgument);
-    assert(call(env, 76, sequence({kVolume, kPassword, kUser})).out == sequence({kVerifier}));
+    assert(call(env, 78, sequence({kParams}), {2}).number == 128 && call(env, 78, sequence({kNone}), {1}).number == 128);
+    assert(call(env, 78, sequence({kParams}), {3}).rc == kBadArgument && call(env, 78, sequence({Bytes(25)}), {1}).rc == kBadArgument);
+    assert(call(env, 76, sequence({kParams, kPassword, kUser})).out == sequence({kVerifier}));
     env.drawn = 0;
-    assert(call(env, 74, sequence({kVolume, kNone, kNone, kToken})).out == sequence({kUnbound}));
+    assert(call(env, 74, sequence({kParams, kNone, kNone, kToken})).out == sequence({kUnbound}));
     env.drawn = 0;
-    assert(call(env, 84, sequence({kVolume, kPassword, kVerifier, kUnbound}), {3, 0}).out == sequence({kBound}));
+    assert(call(env, 84, sequence({kParams, kPassword, kVerifier, kUnbound}), {3, 0}).out == sequence({kBound}));
     env.drawn = 0;
-    assert(call(env, 77, sequence({kVolume, kPassword, kVerifier, kUser, text("new one")})).out == sequence({kRewrapped}));
-    const Reply ok = call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, kNone}));
+    assert(call(env, 77, sequence({kParams, kPassword, kVerifier, kUser, text("new one")})).out == sequence({kRewrapped}));
+    const Reply ok = call(env, 75, sequence({kParams, kPassword, kVerifier, kBound, kNone}));
     assert(ok.rc == kOk && ok.out == (Bytes{0x30, 0x00}) && env.frames.empty());
     // After the change of password: the new one opens the token, the old one does not.
-    assert(call(env, 75, sequence({kVolume, text("new one"), kRewrapped, kBound, kNone})).rc == kOk);
-    assert(call(env, 75, sequence({kVolume, kPassword, kRewrapped, kBound, kNone})).rc == kWrongPassword);
+    assert(call(env, 75, sequence({kParams, text("new one"), kRewrapped, kBound, kNone})).rc == kOk);
+    assert(call(env, 75, sequence({kParams, kPassword, kRewrapped, kBound, kNone})).rc == kWrongPassword);
     // A bound token straight away: call 74 with a verifier.
-    const Reply direct = call(env, 74, sequence({kVolume, kPassword, kVerifier, kToken}));
+    const Reply direct = call(env, 74, sequence({kParams, kPassword, kVerifier, kToken}));
     const Bytes token(direct.out.end() - 128, direct.out.end());
-    assert(direct.rc == kOk && call(env, 75, sequence({kVolume, kPassword, kVerifier, token, kNone})).rc == kOk);
+    assert(direct.rc == kOk && call(env, 75, sequence({kParams, kPassword, kVerifier, token, kNone})).rc == kOk);
 }
 
 static void state() {
@@ -95,61 +95,61 @@ static void state() {
         for (const char *k : {"sfa", "sfao", "mua", "sb", "sbo", "vgsg"}) b = b + entry(k, number(0));
         return der(0x31, b);
     };
-    assert(call(env, 85, sequence({kVolume, kVerifier})).out == dictionary(2, 0, kVerifier));
-    assert(call(env, 85, sequence({kVolume, kUnbound})).out == dictionary(1, 1u << 27, kUnbound));
-    assert(call(env, 85, sequence({kVolume, kBound})).out == dictionary(1, 0, kBound));
-    assert(call(env, 85, sequence({kVolume, changed(kBound, 20)})).rc == kFailed && call(env, 85, sequence({kVolume})).rc == kBadArgument);
+    assert(call(env, 85, sequence({kParams, kVerifier})).out == dictionary(2, 0, kVerifier));
+    assert(call(env, 85, sequence({kParams, kUnbound})).out == dictionary(1, 1u << 27, kUnbound));
+    assert(call(env, 85, sequence({kParams, kBound})).out == dictionary(1, 0, kBound));
+    assert(call(env, 85, sequence({kParams, changed(kBound, 20)})).rc == kFailed && call(env, 85, sequence({kParams})).rc == kBadArgument);
 }
 
 static void refusals() {
     Env env;
     const auto verify = [&](const Bytes &password, const Bytes &verifier, const Bytes &token) {
-        return call(env, 75, sequence({kVolume, password, verifier, token, kContext})).rc;
+        return call(env, 75, sequence({kParams, password, verifier, token, kContext})).rc;
     };
     assert(verify(text("correct horsf"), kVerifier, kBound) == kWrongPassword && verify(kNone, kVerifier, kBound) == kWrongPassword);
     // One changed bit anywhere, another device, the wrong kind of blob.
     for (size_t i = 0; i < 128; ++i) {
-        assert(call(env, 85, sequence({kVolume, changed(kVerifier, i)})).rc == kFailed);
-        assert(call(env, 85, sequence({kVolume, changed(kUnbound, i)})).rc == kFailed);
+        assert(call(env, 85, sequence({kParams, changed(kVerifier, i)})).rc == kFailed);
+        assert(call(env, 85, sequence({kParams, changed(kUnbound, i)})).rc == kFailed);
     }
     assert(verify(kPassword, changed(kVerifier, 64), kBound) == kFailed && verify(kPassword, kVerifier, changed(kBound, 127)) == kFailed);
     assert(verify(kPassword, kBound, kBound) == kFailed && verify(kPassword, kVerifier, kVerifier) == kFailed);
     assert(verify(kPassword, kVerifier, kUnbound) == kWrongPassword);
-    assert(call(env, 84, sequence({kVolume, kPassword, kVerifier, kBound}), {3, 0}).rc == kFailed);
+    assert(call(env, 84, sequence({kParams, kPassword, kVerifier, kBound}), {3, 0}).rc == kFailed);
     Env other;
     other.key[0] ^= 1;
-    assert(call(other, 75, sequence({kVolume, kPassword, kVerifier, kBound, kNone})).rc == kFailed);
+    assert(call(other, 75, sequence({kParams, kPassword, kVerifier, kBound, kNone})).rc == kFailed);
     other.haveKey = false;
-    assert(call(other, 76, sequence({kVolume, kPassword, kUser})).rc == kFailed);
+    assert(call(other, 76, sequence({kParams, kPassword, kUser})).rc == kFailed);
     // Another user's verifier does not open this token.
     env.drawn = 99;
-    const Bytes theirs = call(env, 76, sequence({kVolume, kPassword, counted(1, 16)})).out;
+    const Bytes theirs = call(env, 76, sequence({kParams, kPassword, counted(1, 16)})).out;
     assert(verify(kPassword, Bytes(theirs.end() - 128, theirs.end()), kBound) == kWrongPassword);
     assert(env.frames.empty());
     // Ownership belongs to a Secure Enclave.
     assert(call(env, 84, sequence({kNone, kNone, kNone, kNone}), {16, 0}).rc == kNoSuchMode);
     assert(call(env, 84, sequence({kNone, kNone, kNone, kNone}), {17, 0}).rc == kNoSuchMode);
     assert(call(env, 84, sequence({kNone, kNone, kNone, kNone}), {4, 0}).rc == kFailed);
-    assert(call(env, 84, sequence({kVolume, kPassword, kVerifier, kUnbound}), {3, 1}).rc == kBadArgument);
+    assert(call(env, 84, sequence({kParams, kPassword, kVerifier, kUnbound}), {3, 1}).rc == kBadArgument);
 }
 
 static void shapes() {
     Env env;
-    const Bytes good = sequence({kVolume, kPassword, kUser});
+    const Bytes good = sequence({kParams, kPassword, kUser});
     Bytes longer = good;
     longer.push_back(0);
-    for (const Bytes &bad : {Bytes{}, Bytes(good.begin(), good.end() - 1), longer, sequence({kVolume, kPassword}),
-                             sequence({kVolume, kPassword, kUser, kNone}), sequence({kVolume, kPassword, Bytes(15)}),
-                             sequence({Bytes(25), kPassword, kUser}), sequence({kVolume, Bytes(1025), kUser}), changed(good, 0), changed(good, 2)})
+    for (const Bytes &bad : {Bytes{}, Bytes(good.begin(), good.end() - 1), longer, sequence({kParams, kPassword}),
+                             sequence({kParams, kPassword, kUser, kNone}), sequence({kParams, kPassword, Bytes(15)}),
+                             sequence({Bytes(25), kPassword, kUser}), sequence({kParams, Bytes(1025), kUser}), changed(good, 0), changed(good, 2)})
         assert(call(env, 76, bad).rc == kBadArgument);
     // Lengths in a longer form than needed, X.690 10.1.
     assert(call(env, 78, {0x30, 0x02, 0x04, 0x00}, {1}).rc == kOk);
     for (const Bytes &bad : {Bytes{0x30, 0x81, 0x02, 0x04, 0x00}, Bytes{0x30, 0x82, 0x00, 0x02, 0x04, 0x00}, Bytes{0x30, 0x80, 0x04, 0x00},
                              Bytes{0x30, 0x03, 0x04, 0x81, 0x00}, Bytes{0x30, 0x80}, Bytes{0x30}})
         assert(call(env, 78, bad, {1}).rc == kBadArgument);
-    assert(call(env, 76, sequence({kVolume, Bytes(1024, 'x'), kUser})).rc == kOk);
+    assert(call(env, 76, sequence({kParams, Bytes(1024, 'x'), kUser})).rc == kOk);
     assert(call(env, 76, good, {1ull << 32}).rc == kBadArgument);
-    assert(call(env, 74, sequence({kVolume, kPassword, kNone, kToken})).rc == kBadArgument);   // a password for nothing
+    assert(call(env, 74, sequence({kParams, kPassword, kNone, kToken})).rc == kBadArgument);   // a password for nothing
     TokenShape s{};
     for (uint32_t i = 0; i < 256; ++i) assert(tokenShape(i, s) == (switchOf(i) == kSwitchTokens));
     assert(tokenShape(75, s) && s.scalars == 3 && s.addressAt == 0 && tokenShape(76, s) && s.addressAt == 1);
@@ -157,19 +157,19 @@ static void shapes() {
 }
 
 static void proofs() {
-    const Bytes request = sequence({kVolume, kPassword, kVerifier, kBound, kContext});
+    const Bytes request = sequence({kParams, kPassword, kVerifier, kBound, kContext});
     const Bytes head = unhex("4452435305000002") + kContext;
     const Bytes first = head + unhex("01000000" "01000000" "00000000" "ffffffff" "00000000" "00000000" "00000000" "1c000000") +
                         unhex("02000000" "0000000000000000") + kUser + unhex("01000000");
     const Bytes second = head + unhex("0a000000" "01000000" "00000000" "ffffffff" "00000000" "00000000" "00000000" "34000000") +
-                         unhex("18000000") + kUser + kToken + kUser + unhex("01000000");
+                         unhex("18000000") + kUser + kToken + Bytes(16) + unhex("01000000");   // no KEK group, whatever the params say
     assert(first.size() == 88 && second.size() == 112);
     Env env;
     assert(call(env, 75, request).rc == kOk && env.frames == (std::vector<Bytes>{first, second}));
     // Switched off, no room for the answer, half a context: nothing is proved.
     env.frames.clear();
     assert(call(env, 75, request, {}, false).rc == kNotPermitted && call(env, 75, request, {}, true, 1).rc == kNoSpace);
-    assert(call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, Bytes(15)})).rc == kBadArgument && env.frames.empty());
+    assert(call(env, 75, sequence({kParams, kPassword, kVerifier, kBound, Bytes(15)})).rc == kBadArgument && env.frames.empty());
     // A failure of AppleCredentialManager is a failure of the call.
     for (size_t at : {1u, 2u}) {
         env.frames.clear();
@@ -203,10 +203,10 @@ static void switches() {
     // Who is not on the list gets the answer the driver gives today; a change of password of an existing token needs the list too.
     Env env;
     parseRule((std::string("not:") + id).c_str(), env.rule);
-    assert(call(env, 76, sequence({kVolume, kPassword, kUser})).rc == kUnsupported && env.drawn == 0);
-    assert(call(env, 77, sequence({kVolume, kPassword, kVerifier, kUser, kPassword})).rc == kUnsupported);
-    assert(call(env, 76, sequence({kVolume, kPassword, other})).rc == kOk);
-    assert(call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, kNone})).rc == kOk);   // a token that exists keeps working
+    assert(call(env, 76, sequence({kParams, kPassword, kUser})).rc == kUnsupported && env.drawn == 0);
+    assert(call(env, 77, sequence({kParams, kPassword, kVerifier, kUser, kPassword})).rc == kUnsupported);
+    assert(call(env, 76, sequence({kParams, kPassword, other})).rc == kOk);
+    assert(call(env, 75, sequence({kParams, kPassword, kVerifier, kBound, kNone})).rc == kOk);   // a token that exists keeps working
 }
 
 int main() {
