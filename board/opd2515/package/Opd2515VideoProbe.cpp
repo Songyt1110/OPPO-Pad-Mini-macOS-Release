@@ -41,7 +41,7 @@ void opd2515_vfs_fw_close(void *handle);
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
-extern volatile uint32_t iris_media_stats[14];
+extern volatile uint32_t iris_media_stats[15];
 extern volatile uint64_t iris_media_work[4];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;

@@ -1091,6 +1091,7 @@ static void frame_flags(const struct qcom_iris_session *s, uint32_t hfi_flags, s
     f->error = (!hidden_ref_ok && noshow) || s->frame_info.data_corrupt || s->frame_info.overflow;
     f->keyframe = !noshow && (s->frame_info.picture_type & keyframe);
     f->last = (hfi_flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)) != 0;
+    f->drained = (hfi_flags & HFI_BUF_FW_FLAG_LAST) != 0;
 }
 
 static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hfi_packet *p)
@@ -1132,7 +1133,8 @@ static void handle_buffer(struct qcom_iris_session *s, const struct qcom_iris_hf
         const bool av1_vp9_noshow = !s->encoder && (s->codec == QcomIrisCodecAv1 || s->codec == QcomIrisCodecVp9) &&
                                     ((s->frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) || s->frame_info.no_output) &&
                                     !s->frame_info.data_corrupt && !s->frame_info.overflow;
-        if (!f.data_size && s->state == QcomIrisStreaming && !(b->flags & HFI_BUF_FW_FLAG_LAST) && !av1_vp9_noshow) f.error = true;
+        /* an empty buffer that only carries a last flag, a drain's or a change's, is no failed picture (OPPO's handle_output_buffer) */
+        if (!f.data_size && s->state == QcomIrisStreaming && !f.last && !av1_vp9_noshow) f.error = true;
         if (s->ops->output_done) s->ops->output_done(s->ops->context, s, &f);
         return;
     }
@@ -1265,13 +1267,17 @@ static void handle_info(struct qcom_iris_session *s, const struct qcom_iris_hfi_
     case HFI_INFO_DATA_CORRUPT: s->frame_info.data_corrupt = true; break;
     case HFI_INFO_BUFFER_OVERFLOW: s->frame_info.overflow = true; break;
     case HFI_INFO_HFI_FLAG_DRAIN_LAST:
-        if (!(s->sub_state & QcomIrisSubDrainLast) && (s->sub_state & QcomIrisSubDrain))
+        if (!(s->sub_state & QcomIrisSubDrainLast) && (s->sub_state & QcomIrisSubDrain)) {
             change_sub_state(s, 0, QcomIrisSubDrainLast | QcomIrisSubOutputPause);
+            if (s->ops->last_passed) s->ops->last_passed(s->ops->context, s, true);
+        }
         break;
     case HFI_INFO_HFI_FLAG_PSC_LAST:
         if (!(s->sub_state & QcomIrisSubDrcLast) && (s->sub_state & QcomIrisSubDrc) && (s->sub_state & QcomIrisSubInputPause) &&
-            !(s->sub_state & QcomIrisSubFirstIpsc))
+            !(s->sub_state & QcomIrisSubFirstIpsc)) {
             change_sub_state(s, 0, QcomIrisSubDrcLast | QcomIrisSubOutputPause);
+            if (s->ops->last_passed) s->ops->last_passed(s->ops->context, s, false);
+        }
         break;
     default: break;
     }

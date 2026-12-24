@@ -65,6 +65,7 @@ struct qcom_iris_frame {
     uint32_t hfi_flags;              /* HFI_BUF_FW_FLAG_* */
     uint32_t picture_type;           /* HFI_GEN2_PICTURE_* (0 when the firmware sent none) */
     bool error, last, keyframe;
+    bool drained;                    /* last, and of a drain; the last before a change of the stream's settings (PSC_LAST) is not */
 };
 /* What a settings change says about the stream (iris_hfi_gen2_read_input_subcr_params). */
 struct qcom_iris_stream_info {
@@ -94,6 +95,8 @@ struct qcom_iris_session_ops {
     void (*output_done)(void *context, struct qcom_iris_session *, const struct qcom_iris_frame *);
     void (*settings_change)(void *context, struct qcom_iris_session *, const struct qcom_iris_stream_info *);
     void (*failed)(void *context, struct qcom_iris_session *, uint32_t hfi_error);
+    /* The last picture is out already and no buffer was there to carry the flag (HFI_INFO_HFI_FLAG_PSC_LAST, _DRAIN_LAST); optional. */
+    void (*last_passed)(void *context, struct qcom_iris_session *, bool drained);
 };
 
 struct qcom_iris_cap_value {

@@ -580,6 +580,17 @@ inline bool cmTimeUs(const uint8_t *big, int64_t &us) {
     return true;
 }
 
+// The size of a decoder's pictures, which the guest's pixel buffers get. At its start a stream has the size its format description
+// gives, whatever the coded one is rounded up to: the stream's own (`visible`) is taken only where it differs by a whole block of 16.
+// After a change inside the stream (`change`) nobody but the stream knows. True where the size is a new one.
+inline bool takeStreamSize(uint32_t visibleWidth, uint32_t visibleHeight, bool change, uint32_t &width, uint32_t &height) {
+    if (!visibleWidth || !visibleHeight || (visibleWidth == width && visibleHeight == height)) return false;
+    if (!change && (visibleWidth + 15) / 16 == (width + 15) / 16 && (visibleHeight + 15) / 16 == (height + 15) / 16) return false;
+    width = visibleWidth;
+    height = visibleHeight;
+    return true;
+}
+
 // The rate of the pictures given to an encoder (16.16 a second), from their presentation times: the mean of the last steps, eight at
 // most. OPPO's driver measures it too (msm_vidc_set_auto_framerate). A step backwards or of more than a second is a break in the
 // stream, not its rate: the count starts anew there.

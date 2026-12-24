@@ -160,7 +160,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
         code="H",
         slug="media",
         title="Media Subsystems: Iris VPU Video, Camera ISP & Audio (L-19 Safe)",
-        path_regex=r"Opd2515(Video|Camera|Flash|Audio)|board/opd2515/package/qcom_iris/|qcom/ShengAudioReach|tests/(video_host_test|camera_.*host_test|flash_host_test|iris_session_host_test)",
+        path_regex=r"Opd2515(Video|Camera|Flash|Audio)|board/opd2515/package/qcom_iris/|qcom/ShengAudioReach|tests/(video_host_test|camera_.*host_test|flash_host_test|iris_(session|media)_host_test)",
         l0_commands=(
             ("public_gate_c_check", (sys.executable, "scripts/preflight_audit.py", "--public", "--gate-c-only")),
         ),
