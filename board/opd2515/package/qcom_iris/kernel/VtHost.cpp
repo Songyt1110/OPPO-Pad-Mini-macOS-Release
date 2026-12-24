@@ -2889,6 +2889,10 @@ bool decodableFormat(const ImageDescription &d) {
     if (find(d.extensions, d.extensionsSize, cc("avcC"), record)) {
         if (record.size < 4) return false;
         const uint8_t profile = record.body[1];
+        // The decoder takes whole frames only (its CODED_FRAMES property has one value, progressive; IrisSession.c settings_change):
+        // of an interlaced stream it gave no picture and every frame came back as dropped. Refused here, VideoToolbox decodes it
+        // in software.
+        if (avcInterlaced(record.body, record.size)) return false;
         return profile == 66 || profile == 77 || profile == 100;   // Baseline, Main, High
     }
     if (find(d.extensions, d.extensionsSize, cc("hvcC"), record)) {
