@@ -44,8 +44,6 @@ static const Knob knobs[] = {
     { "cpu.busymid",     0, 1, 0,    "s6 tune cpu.busymid %ld", NULL },
     { "memory.high",     0, 1, 0,    "s6 tune mem.high %ld", NULL },
     { "screen.boost",    0, 1, 0,    "s6 tune screen.boost %ld", NULL },
-    { "usb.current",     100, 1500, 500, "kern.opd2515.usb_vbus_ma=%ld", NULL },
-    { "usb.idle",        0, 3600, 0, "kern.opd2515.usb_idle_timeout=%ld", NULL },
     { "memory.auto",     0, 1, 1,    "kern.opd2515.ddr_auto=%ld", NULL },
     { "screen.still",    0, 1, 1,    "dpu idle rate 60;dpu idle refresh 10", "dpu idle off" },
     { "screen.auto",     0, 1, 0,    "kern.opd2515.als_enable=%ld", NULL },

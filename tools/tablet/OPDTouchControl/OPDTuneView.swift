@@ -36,18 +36,21 @@ final class OPDTuneStore: ObservableObject {
 
     /// What the settings file may hold, with the value the driver starts with.
     enum Key: String, CaseIterable {
-        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeQuick = "charge.quick", chargeSound = "charge.sound"
-        case gpuMax = "gpu.max", gpuOver = "gpu.over", memoryAuto = "memory.auto"
-        case screenStill = "screen.still", screenAuto = "screen.auto", cover = "cover"
+        case chargeMode = "charge.mode", chargeLimit = "charge.limit", chargeCurrent = "charge.current", chargeSound = "charge.sound"
+        case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
+        case cpuTemp = "cpu.temp", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid"
+        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuOver = "gpu.over", memoryAuto = "memory.auto", memoryHigh = "memory.high"
+        case screenBoost = "screen.boost", screenStill = "screen.still", screenAuto = "screen.auto", cover = "cover"
         case soundRest = "sound.rest", wifiSaver = "wifi.saver"
         case sleepAuto = "sleep.auto", sleepAfter = "sleep.after", sleepAdapter = "sleep.adapter", sleepDepth = "sleep.depth", sleepBluetooth = "sleep.bluetooth"
 
         var stock: Int {
             switch self {
-            case .chargeMode, .chargeLimit, .gpuMax, .gpuOver, .screenAuto, .sleepAdapter: return 0
+            case .memoryAuto, .chargeSound, .screenStill, .cover, .soundRest, .wifiSaver, .sleepAuto, .sleepBluetooth: return 1
             case .sleepAfter: return 10
             case .sleepDepth: return 3
-            default: return 1
+            case .chargeCurrent: return 61
+            default: return 0
             }
         }
     }
@@ -61,6 +64,9 @@ final class OPDTuneStore: ObservableObject {
     @Published private(set) var serviceInstalled = false
     /// Modes need a kernel that has them (kern.opd2515.power_mode).
     @Published private(set) var modesAvailable = false
+
+    /// What the chips do at this moment, for the first line of the page.
+    @Published private(set) var live = ""
 
     private let bridge = OPDTelemetryBridge()
     private static let dir = "/Library/Application Support/org.unixnu.OPDTune"
@@ -95,6 +101,14 @@ final class OPDTuneStore: ObservableObject {
         }
         if read != values { values = read }
         readRefreshRate()
+    }
+
+    func refreshLive() {
+        bridge.sampleNowIncludeSubsystems(false)
+        guard let now = bridge.latestSample, now.kernelAvailable else { return }
+        let gpu = now.gpuBusyPct == 0 ? "空闲" : "\(now.gpuMhz) MHz"
+        live = String(format: "中核 %.2f GHz · 大核 %.2f GHz · GPU %@ · 芯片 %.0f °C · 电池 %.0f °C", Double(now.cpuPerfMhz) / 1000, Double(now.cpuPrimeMhz) / 1000, gpu,
+                      now.tsensMaxC, now.batTempC)
     }
 
     func set(_ key: Key, _ value: Int) {
@@ -177,6 +191,15 @@ struct OPDTuneSettingsView: View {
     private func energy(adapter: Bool) -> Binding<OPDTuneStore.EnergyMode> {
         Binding(get: { adapter ? tune.energyAdapter : tune.energyBattery }, set: { tune.setEnergy($0, adapter: adapter) })
     }
+    private func choice(_ title: String, _ key: OPDTuneStore.Key, zero: String, _ values: [Int], _ name: @escaping (Int) -> String) -> some View {
+        Picker(title, selection: number(key)) {
+            Text(zero).tag(0)
+            ForEach(values, id: \.self) { Text(name($0)).tag($0) }
+        }
+    }
+    private func ghz(_ v: Int) -> String { String(format: "%.1f GHz", Double(v) / 1000) }
+    private func mhz(_ v: Int) -> String { "\(v) MHz" }
+    private func celsius(_ v: Int) -> String { "\(v) °C" }
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary)
     }
@@ -198,24 +221,43 @@ struct OPDTuneSettingsView: View {
                     .pickerStyle(.segmented)
                 }
                 note("现在：\(tune.energyNow.title)。\(tune.energyNow.detail)")
+                if !tune.live.isEmpty { note(tune.live).monospacedDigit() }
                 note("和「系统设置 → 电池 → 能耗模式」是同一个开关：低功耗 = 省电，自动 = 原厂，高性能 = 满血。每一档都保留芯片过热保护。")
             }
             .disabled(!tune.serviceInstalled || !tune.modesAvailable)
 
+            Section("处理器自定义") {
+                choice("大核最高频率（2 个）", .cpuMaxPrime, zero: "跟随模式（3.80 GHz）", [3436, 3000, 2600, 2200, 1800, 1400], ghz)
+                choice("中核最高频率（6 个）", .cpuMaxMiddle, zero: "跟随模式（3.32 GHz）", [2900, 2600, 2300, 2000, 1700, 1400], ghz)
+                choice("亮屏时最低频率", .cpuMin, zero: "自动", [1000, 1300, 1600, 2000, 2400], ghz)
+                choice("「原厂」档全速能保持多久", .cpuHoldMs, zero: "和安卓一样（约半秒）", [5000, 30000, 60000, 180_000, 600_000]) { $0 < 60000 ? "\($0 / 1000) 秒" : "\($0 / 60000) 分钟" }
+                choice("「原厂」档之后保持的频率", .cpuHold, zero: "和安卓一样（2.2–2.4 GHz）", [2000, 2600, 2900, 3200], ghz)
+                choice("开始降频的芯片温度", .cpuTemp, zero: "跟随模式（86 / 满血 93 °C）", [65, 70, 75, 80, 86, 90, 93], celsius)
+                choice("升频积极度", .cpuRamp, zero: "默认", [110, 125, 160]) { $0 == 110 ? "省电" : $0 == 125 ? "平缓" : "激进" }
+                choice("后台任务最高频率", .cpuBackground, zero: "默认（1.8 GHz）", [1200, 2400, 1]) { $0 == 1 ? "不限制" : ghz($0) }
+                Toggle("重负载程序优先用大核", isOn: Binding(get: { tune[.cpuBusyMiddle] == 0 }, set: { tune.set(.cpuBusyMiddle, $0 ? 0 : 1) }))
+                note("在当前性能模式之上再加的限制，立即生效。机身过热和芯片紧急保护始终有效。")
+            }
+            .disabled(!tune.serviceInstalled || !tune.modesAvailable)
+
             Section("图形与内存") {
-                Picker("GPU 最高频率", selection: number(.gpuMax)) {
-                    Text("不限制（1225 MHz）").tag(0)
-                    Text("1075 MHz").tag(1075)
-                    Text("826 MHz").tag(826)
-                    Text("646 MHz").tag(646)
-                }
+                choice("GPU 最高频率", .gpuMax, zero: "不限制（1225 MHz）", [1150, 1075, 1025, 975, 925, 891, 826, 795, 732, 646, 500, 403], mhz)
+                choice("GPU 工作时最低频率", .gpuMin, zero: "自动", [403, 500, 646, 826, 975, 1225], mhz)
+                choice("GPU 开始降频的温度", .gpuTemp, zero: "跟随模式（86 / 满血 98 °C）", [65, 70, 75, 80, 86, 92, 98], celsius)
                 Picker("GPU 超频（实验）", selection: number(.gpuOver)) {
                     Text("关闭").tag(0)
                     Text("1260 MHz（+3 %）").tag(1260)
                     Text("1300 MHz（+6 %）").tag(1300)
                 }
                 note("超频不加电压，只看这颗芯片的体质。画面出现花块或卡住就关掉；卡死时 GPU 会自己重启。处理器的频率表锁在固件里，不能超频。")
-                Toggle("内存频率随负载升降", isOn: on(.memoryAuto))
+                Picker("内存频率", selection: Binding(get: { tune[.memoryAuto] == 0 ? 2 : tune[.memoryHigh] }, set: {
+                    tune.set(.memoryAuto, $0 == 2 ? 0 : 1)
+                    tune.set(.memoryHigh, $0 == 1 ? 1 : 0)
+                })) {
+                    Text("随负载升降").tag(0)
+                    Text("亮屏时锁最高").tag(1)
+                    Text("锁最低（省电）").tag(2)
+                }
             }
             .disabled(!tune.serviceInstalled)
 
@@ -229,7 +271,11 @@ struct OPDTuneSettingsView: View {
                      ? "按 OPPO 的规则：电量越高起步电流越小，大电流有时间限制，90 % 以上不再快充。"
                      : "只看电芯电压：任何电量都从最大电流起步，不限时，97 % 以下都能快充。更热，长期用会加快电池老化。")
                 note("两档都保留：电池 45 °C 停止快充、最高电压和最大电流限制。")
-                Toggle("允许快充（关闭后只用普通充电）", isOn: on(.chargeQuick))
+                Picker("快充电流上限", selection: number(.chargeCurrent)) {
+                    Text("不限制（6.1 A）").tag(61)
+                    ForEach([50, 40, 30, 20, 15], id: \.self) { Text(String(format: "%.1f A（约 %d W）", Double($0) / 10, $0 * 9 / 10)).tag($0) }
+                    Text("关闭快充").tag(0)
+                }
                 Picker("充电上限", selection: number(.chargeLimit)) {
                     Text("充满").tag(0)
                     ForEach([95, 90, 85, 80, 75, 70, 65, 60], id: \.self) { Text("\($0) %").tag($0) }
@@ -249,6 +295,8 @@ struct OPDTuneSettingsView: View {
                 Group {
                     Toggle("画面静止时自动降到 60 Hz（省电）", isOn: on(.screenStill))
                     Toggle("自动亮度", isOn: on(.screenAuto))
+                    Toggle("最高亮度时进入高亮模式", isOn: on(.screenBoost))
+                    note("亮度拉满时用上面板的高亮区间，适合户外。更耗电、更热，长期开会加快屏幕老化。")
                     Toggle("合上皮套时熄屏", isOn: on(.cover))
                 }
                 .disabled(!tune.serviceInstalled)
@@ -287,7 +335,8 @@ struct OPDTuneSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { tune.refresh() }
+        .onAppear { tune.refresh(); tune.refreshLive() }
+        .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in tune.refreshLive() }
     }
 }
 
