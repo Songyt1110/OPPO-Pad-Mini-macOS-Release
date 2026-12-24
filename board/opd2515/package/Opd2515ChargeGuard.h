@@ -77,6 +77,7 @@ struct Guard {
     Keep     k[kSettings];
     bool     plug;
     bool     capped;       // the warm limits' hysteresis
+    bool     fvLow;        // the lower end voltage's
     bool     noTemp;       // charging stopped because nobody knows the temperature
     uint64_t lostAt, backAt;
     uint64_t hotAt;
@@ -110,11 +111,15 @@ static inline void guardLimits(Guard &g, const Look &l, bool known) {
         return;
     }
     if (!known) return;                    // what was set for the last temperature stays until it is known again or charging stops
-    const opd2515_fastchg::BuckThermalLimit lim = opd2515_fastchg::computeBuckThermalLimit(l.s.centiC, l.screenOn, g.capped);
+    const opd2515_fastchg::BuckThermalLimit lim = opd2515_fastchg::computeBuckThermalLimit(l.s.centiC, l.screenOn, g.capped, g.fvLow);
+    const bool volt = lim.fvLow != g.fvLow;
     g.capped = lim.capped;
+    g.fvLow = lim.fvLow;
     if (lim.apply || (l.wall && !lim.capped)) {
         keepWant(g.k[kVolt], lim.fvMv);
         keepWant(g.k[kCurr], lim.fccUa);
+    } else if (volt && !lim.capped) {
+        keepWant(g.k[kVolt], lim.fvMv);    // on a computer's port, too
     }
 }
 
@@ -152,7 +157,7 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
 
     if (l.plug != g.plug) {
         g.plug = l.plug;
-        g.capped = false;
+        g.capped = g.fvLow = false;
         g.lostAt = 0u;
         for (unsigned i = 0u; i < kSettings; ++i) keepAgain(g.k[i]);
         g.k[kVolt].used = g.k[kCurr].used = false;   // the next plug begins with the firmware's own

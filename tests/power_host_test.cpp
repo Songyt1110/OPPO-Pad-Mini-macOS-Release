@@ -1013,6 +1013,13 @@ static void testTunes() {
     assert(p.dieHotDeciC == 1040 && p.dieTripDeciC[0] > p.dieHotDeciC && p.dieTripDeciC[0] < p.dieTripDeciC[1] && p.dieTripDeciC[1] < p.dieTripDeciC[2]);
     assert(p.dieTripDeciC[2] < dieOffDeciC(kDieOffMinC));          // braking always comes before the shutdown, however it is set
     assert(caseOffsetDeciC(b, 0u) == b.shellOffsetDeciC && caseOffsetDeciC(b, 5u) == b.shellOffsetDeciC - 50 && caseOffsetDeciC(b, 6u) == b.shellOffsetDeciC);
+    // Charging: 41 C at the case is the first step down in every profile and with every setting.
+    for (uint8_t prof = 0u; prof <= kThermalProfileFree; ++prof) {
+        const ThermalPolicyParams &any = thermalPolicyParams(prof);
+        assert(shellGearPressure(shellGearStep(-1, 410 + caseChargeOffsetDeciC(any))) == 1u);
+        assert(shellGearPressure(shellGearStep(-1, 450 + caseChargeOffsetDeciC(any))) == 2u);
+    }
+    assert(shellGearPressure(shellGearStep(-1, 450 + caseOffsetDeciC(b, 5u))) == 0u);      // what the processor gets with "case.more 5"
     // Shutdown: 110..125 C, everything else is the stock 120 C, and never as high as the sensors' own power-off at 130 C.
     assert(dieOffDeciC(0u) == 1200 && dieOffDeciC(109u) == 1200 && dieOffDeciC(110u) == 1100 && dieOffDeciC(125u) == 1250);
     assert(dieOffDeciC(126u) == 1200 && dieOffDeciC(150u) == 1200);

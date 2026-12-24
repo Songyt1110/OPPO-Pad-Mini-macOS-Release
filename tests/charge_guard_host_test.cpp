@@ -64,6 +64,15 @@ void testWarmWithoutFastCharging() {
     s.l.plug = true;                           // a computer's port, or fast charging switched off
     s.steps(3u);
     assert(s.fw.v[kCurr] == 3300000 && s.g.k[kCurr].used == false);   // cool: the firmware's own limits stay
+    s.l.s.centiC = 3600;
+    s.step();
+    assert(s.fw.v[kVolt] == 4470 && s.g.k[kCurr].used == false);      // from 35 C on ("oplus_spec,fv-mv", live.dts:38288)
+    s.l.s.centiC = 3400;
+    s.step();
+    assert(s.fw.v[kVolt] == 4470);
+    s.l.s.centiC = 3200;
+    s.step();
+    assert(s.fw.v[kVolt] == 4490);
     s.l.s.centiC = 4600;
     s.step();
     assert(s.fw.v[kVolt] == 4130 && s.fw.v[kCurr] == 1000000);

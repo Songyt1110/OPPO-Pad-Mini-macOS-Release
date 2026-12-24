@@ -301,6 +301,14 @@ constexpr uint8_t kScDtVbusOvp        = 0x5au;
 constexpr uint8_t kScDtIbusOcpMaster  = 0x2fu; // 0x20 | 0x0f
 constexpr uint8_t kScDtIbusOcpSlave   = 0x2eu; // 0x20 | 0x0e
 
+// Under-current protection of the master pump: it stops by itself when the current ends, so that the battery does not push it back into the
+// cable. Off only while a session starts, on again above 600 mA with the longest start time, 81.92 s (oplus_ap_voocphy.c:1809-1811,
+// oplus_chg_ufcs.c:4511 and 4528-4531; bits: oplus_hal_sc8547d.c:3287-3322).
+constexpr uint32_t kUcpFromMa = 600u;
+static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUcpFromMa; }
+static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
+static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
+
 // Fault bitmask synthesized from 4 bytes: reg 0x06, 0x09, 0x0d, 0x0f
 enum ScFaultBit : uint32_t {
     kScFaultTsd          = 1u << 0,
@@ -1188,6 +1196,10 @@ static inline uint8_t svoocTempBand(int32_t batCentiC) {
 
 static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return curveRow(st).ibusLevel; }
 
+// Above 44 C the stock system begins, and goes on into that band, only with an empty battery: "oplus_spec,vooc_warm_vol_thr" and "..._soc_thr"
+// (live.dts:24414-24415), "oplus,ufcs_warm_allow_vol/_soc" (38456-38457), the same for PPS (38692-38693).
+constexpr uint32_t kWarmStartMv = 4000u, kWarmStartSoc = 55u;
+
 // Highest level (100 mA) that a session may begin with, 0 = no fast charging now.
 static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, bool fast = false,
                                        CurveKind kind = kCurveOwn) {
@@ -1198,6 +1210,7 @@ static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int
     st.band = svoocTempBand(batCentiC);
     const SvoocCurveBand &b = curveBand(st);
     if (vbatMv > curveEnd(st).fullMv) return 0u;
+    if (!fast && st.band == kBandWarm && (vbatMv > kWarmStartMv || socPct > kWarmStartSoc)) return 0u;
     const uint8_t s = (socPct <= 20u) ? 0u : (socPct <= 35u) ? 1u : (socPct <= 55u) ? 2u : (socPct <= 75u) ? 3u : (socPct <= 85u) ? 4u : 5u;
     st.row = static_cast<uint8_t>(b.first + (fast ? 0u : b.start[s]));
     while (st.row < b.last && vbatMv > curveRow(st).vbatMv) st.row++;
@@ -1284,18 +1297,20 @@ static inline bool lowCurrentFull(uint32_t &ms, int32_t batCentiC, uint32_t vbat
 }
 
 // Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
-// Only engages when warm (>=41.0 C) or extreme cold (<0 C), and restores once cooled to <=39.0 C,
-// so cool normal charging (including USB host SDP) is left untouched. The battery driver applies it (Opd2515ChargeGuard.h).
+// The current only when warm (>=41.0 C) or extreme cold (<0 C), restored once cooled to <=39.0 C, so cool normal charging (including USB host
+// SDP) is left untouched. The voltage from 35 C on ("oplus_spec,fv-mv" with "batt-them-thr", live.dts:38283-38288; 2 C back, BATT_TEMP_HYST). The battery driver applies it (Opd2515ChargeGuard.h).
 struct BuckThermalLimit {
     bool    apply; // true = send fccUa & fvMv to SOCCP
     bool    capped;
     int32_t fccUa;
     int32_t fvMv;
+    bool    fvLow; // from 35 C on 4470 instead of 4490 mV, back below 33 C
 };
 
 static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
-                                                       bool currentlyCapped) {
-    BuckThermalLimit lim = { false, false, 3300000, 4490 };
+                                                       bool currentlyCapped, bool fvLowNow = false) {
+    const bool fvLow = batCentiC >= (fvLowNow ? 3300 : 3500);
+    BuckThermalLimit lim = { false, false, 3300000, fvLow ? 4470 : 4490, fvLow };
     if (batCentiC < 0 || batCentiC >= 5300) {
         lim.apply = true; lim.capped = true; lim.fccUa = 0; lim.fvMv = 4130;
     } else if (batCentiC >= 4500) {

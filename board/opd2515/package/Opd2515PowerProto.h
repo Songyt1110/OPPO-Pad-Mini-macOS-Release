@@ -803,6 +803,8 @@ constexpr uint32_t kCaseMoreMaxC = 5u;
 inline int32_t caseOffsetDeciC(const ThermalPolicyParams &p, uint32_t moreC) {
     return p.shellOffsetDeciC - static_cast<int32_t>(moreC <= kCaseMoreMaxC ? moreC : 0u) * 10;
 }
+// Charging goes by the case as it is: neither that setting nor a freer profile lets a warm tablet charge faster.
+inline int32_t caseChargeOffsetDeciC(const ThermalPolicyParams &p) { return p.shellOffsetDeciC > 0 ? p.shellOffsetDeciC : 0; }
 inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
 inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
     ThermalPolicyParams p = base;

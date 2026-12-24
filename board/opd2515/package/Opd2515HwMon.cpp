@@ -1209,13 +1209,14 @@ static void registerSysctls() {
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
+    // The control centre writes the limit as the user; it can only make charging stop earlier. Modes and profile come from root's opd-tuned.
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
-    regChild(&gOidPowerMode,   "power_mode",   kRwInt,    sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only)");
-    regChild(&gOidChargeMode,  "charge_mode",  kRwInt,    sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
-    regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only)");
+    regChild(&gOidChargeMode,  "charge_mode",  kRwIntRoot, sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
+    regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");

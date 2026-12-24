@@ -334,7 +334,8 @@ static void testDualCpAndSafety(void) {
         { 40u, 3600, 4545u, 15u }, { 40u, 3000, 4545u, 10u }, { 40u, 3000, 4555u, 0u },
         { 55u, 3600, 4100u, 61u }, { 56u, 3600, 4100u, 35u }, { 70u, 3000, 4050u, 30u }, { 80u, 3000, 4100u, 30u }, { 80u, 3600, 4100u, 30u },
         { 88u, 3000, 4100u, 20u }, { 88u, 3600, 4100u, 25u }, { 90u, 3000, 4000u, 20u }, { 91u, 3000, 4000u, 0u },
-        { 30u, 4200, 4000u, 61u }, { 30u, 4450, 4000u, 20u }, { 60u, 4450, 4000u, 10u }, { 30u, 4450, 4135u, 0u },
+        { 30u, 4200, 4000u, 61u }, { 30u, 4450, 4000u, 20u }, { 55u, 4450, 4000u, 20u },
+        { 56u, 4450, 4000u, 0u }, { 30u, 4450, 4001u, 0u },   // "oplus_spec,vooc_warm_soc_thr" = 55, "..._vol_thr" = 4000 (live.dts:24414-24415)
         { 30u,  800, 3900u, 29u }, { 45u,  800, 3900u, 25u }, { 60u,  800, 3900u, 15u }, { 30u, 1400, 3900u, 37u }, { 70u, 1400, 3900u, 25u },
         { 30u, 1800, 3900u, 61u }, { 45u, 1800, 3900u, 40u }, { 80u, 1800, 3900u, 25u }, { 30u, 400, 3900u, 0u }, { 30u, 4600, 3900u, 0u },
     };
@@ -420,6 +421,7 @@ static void testThermalCgclTimeCurveAndBuck(void) {
         for (int32_t t = 500; t <= 4500; t += 100)
             for (uint32_t mv = 3300u; mv <= 4560u; mv += 5u) {
                 const uint8_t f = svoocCurveSelect(fast, 50u, t, mv, true), s0 = svoocCurveSelect(stock, 10u, t, mv);
+                if (t >= 4400 && mv > 4000u) { assert(s0 == 0u && f <= 20u); continue; }   // the stock driver does not begin there
                 assert(f == s0);   // what the stock driver gives an empty battery at this voltage
             }
         assert(svoocCurveSelect(fast, 40u, 2500, 4000u, true) == 61u);
@@ -454,7 +456,11 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     auto b3 = computeBuckThermalLimit(4000, true, true);
     assert(!b3.apply && b3.capped); // 39..41 C hold hysteresis
     auto b4 = computeBuckThermalLimit(3900, true, true);
-    assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
+    assert(b4.apply && !b4.capped && b4.fvMv == 4470 && b4.fccUa == 3300000);
+    // "batt-them-thr" ... 350 450 530, "fv-mv" ... 4490 4470 4130 4130 (live.dts:38283-38288); 2 C back
+    assert(computeBuckThermalLimit(3499, true, false).fvMv == 4490 && computeBuckThermalLimit(3500, true, false).fvMv == 4470);
+    assert(computeBuckThermalLimit(3300, true, false, true).fvMv == 4470 && computeBuckThermalLimit(3299, true, false, true).fvMv == 4490);
+    assert(!computeBuckThermalLimit(3600, true, false).apply && computeBuckThermalLimit(3600, true, false).fvLow);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
 }
@@ -682,7 +688,7 @@ static void testThirdPartyCurves(void) {
         { 20u, 1800, 3900u, 40u, 50u }, { 50u, 1800, 3900u, 40u, 40u }, { 60u, 1800, 3900u, 30u, 30u }, { 80u, 1800, 3900u, 25u, 25u },
         { 20u, 3000, 3900u, 40u, 50u }, { 50u, 3000, 4231u, 40u, 45u }, { 60u, 3000, 3900u, 30u, 30u }, { 80u, 3000, 4481u, 10u, 10u },
         { 20u, 4000, 3900u, 40u, 50u }, { 50u, 4000, 4231u, 40u, 45u }, { 60u, 4000, 3900u, 35u, 35u }, { 80u, 4000, 4461u, 10u, 10u },
-        { 20u, 4450, 4000u, 20u, 20u }, { 60u, 4450, 4000u, 10u, 10u }, { 20u, 4450, 4131u, 0u, 0u },
+        { 20u, 4450, 4000u, 20u, 20u }, { 55u, 4450, 4000u, 20u, 20u }, { 56u, 4450, 4000u, 0u, 0u }, { 20u, 4450, 4001u, 0u, 0u },
         { 20u, 3000, 4501u, 0u, 0u },
         { 20u,  800, 4081u, 0u, 29u },      // "oplus,ufcs_full_cool_sw_vbat_third" = 4080; PPS has 4490 there
     };
@@ -698,6 +704,12 @@ static void testThirdPartyCurves(void) {
             assert(t->fullMv <= 4500u);     // "oplus,ufcs_full_normal_hw_vbat_third"
         }
     }
+    // A session that gets into the warm band goes on only with an empty battery
+    bool again = false;
+    assert(svoocCurveSelect(c, 50u, 4300, 3950u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 4410, 3950u, 3000u, 500u, false, kCurveUfcs, &again) == 20u && again);
+    assert(svoocCurveSelect(c, 50u, 4300, 4050u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 4410, 4050u, 3000u, 500u, false, kCurveUfcs, &again) == 0u && again);
     // Never above 4 A over UFCS, whatever happens to the battery
     for (uint32_t soc = 0u; soc <= 90u; ++soc)
         for (int32_t t = 500; t <= 4500; t += 50)
@@ -771,7 +783,16 @@ static void testLowCurrentFull(void) {
     assert(lowCurrentFull(ms, 3000, 4550u, 1500, 60000u));
 }
 
+// The master pump's under-current protection: register bits of the stock driver's header (oplus_sc8547.h: 0x05 bit 7 = off, 0x08 bits 7..5 = start
+// time, 7 = 81.92 s), values of this device tree in the others.
+static void testUnderCurrent(void) {
+    assert(ucpReg05(kScDtIbusOcpMaster, false) == 0xafu && ucpReg05(0xafu, true) == kScDtIbusOcpMaster);
+    assert(ucpReg08(0xe5u, false) == 0x05u && ucpReg08(0x05u, true) == 0xe5u);
+    assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
+}
+
 int main(void) {
+    testUnderCurrent();
     testThirdPartyCurves();
     testCurveFollows();
     testLowCurrentFull();

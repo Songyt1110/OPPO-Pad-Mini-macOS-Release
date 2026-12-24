@@ -41,7 +41,7 @@ void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 int  opd2515_buttons_is_screen_off(void);
-uint8_t opd2515_thermal_get_pressure(void);
+uint8_t opd2515_thermal_get_charge_pressure(void);
 int armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context);   // UniXNU drivers/ArmCpu
 int armcpu_spi_mask(uint32_t intid, bool masked);
 }
@@ -403,6 +403,7 @@ struct FastChgState {
     uint8_t plugCapWas = opd2515_plug::kCapFull;
     uint8_t adapterHot = 0u;
     uint32_t lowFullMs = 0u;
+    bool ucpOn = false;
     uint8_t masterId = kScId8547D;
     uint8_t slaveId  = kScId8547D;
     bool masterCpOn = false;
@@ -705,6 +706,22 @@ void sc8547InitDevice(BbI2cBus &bus, bool isSlave) {
     }
 }
 
+// The master pump's under-current protection.
+__attribute__((noinline))
+void setUcp(BbI2cBus &bus, bool on) {
+    uint8_t r05 = 0u, r08 = 0u;
+    if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, ucpReg05(r05, on));
+    }
+    if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
+        (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, ucpReg08(r08, on));
+    }
+    gFc.ucpOn = false;
+    if (!on || bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) != 0 || (r05 & 0x80u) != 0u) return;
+    gFc.ucpOn = true;
+    traceAppendLine("under-current protection on (05=%02x)", r05);
+}
+
 __attribute__((noinline))
 void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVacOvp, 0x01u);
@@ -718,16 +735,7 @@ void sc8547SvoocHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegPmid2Out1, 0x70u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocCfg, 0xd1u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocMisc, 0x60u);
-    if (!isSlave) {
-        // sc8547d_cp_set_sstimeout_ucp_enable(0): disable UCP/SS_TIMEOUT during SVOOC ramp
-        uint8_t r05 = 0u, r08 = 0u;
-        if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, static_cast<uint8_t>(r05 | 0x80u));
-        }
-        if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, static_cast<uint8_t>(r08 & 0x1fu));
-        }
-    }
+    if (!isSlave) setUcp(bus, false);
 }
 
 __attribute__((noinline))
@@ -764,13 +772,7 @@ void sc8547PpsHwSetting(BbI2cBus &bus, bool isSlave) {
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegPmid2Out1, 0x70u);
     (void)bus.writeReg8(kI2cAddrSc8547, kScRegVoocCtrl, 0x00u); // VOOCPHY strictly OFF for PPS
     if (!isSlave) {
-        uint8_t r05 = 0u, r08 = 0u;
-        if (bus.readReg8(kI2cAddrSc8547, kScRegIbusOcp, &r05) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegIbusOcp, static_cast<uint8_t>(r05 | 0x80u));
-        }
-        if (bus.readReg8(kI2cAddrSc8547, kScRegSsTimeout, &r08) == 0) {
-            (void)bus.writeReg8(kI2cAddrSc8547, kScRegSsTimeout, static_cast<uint8_t>(r08 & 0x1fu));
-        }
+        setUcp(bus, false);
     }
 }
 
@@ -969,7 +971,7 @@ void runSvoocSession(uint8_t initLevel) {
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
     gFc.capHold = 61u;
-    uint8_t thermalCap = svoocHoldThermalCap(gFc.capHold, caseCap(initCgcl, opd2515_thermal_get_pressure(), initTemp), t0.socPct);
+    uint8_t thermalCap = svoocHoldThermalCap(gFc.capHold, caseCap(initCgcl, opd2515_thermal_get_charge_pressure(), initTemp), t0.socPct);
     const uint32_t returns = __atomic_load_n(&gFc.returns, __ATOMIC_ACQUIRE);
     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
     if (thermalCap < effInit) effInit = thermalCap;
@@ -1008,6 +1010,7 @@ void runSvoocSession(uint8_t initLevel) {
     uint32_t gapStartMs = 0u, gapRunMs = 0u;   // longest silence before and after the pumps started
     uint32_t answerUs = 0u;                    // longest from the interrupt to the answer
     uint8_t oddCurrCnt = 0u;
+    uint8_t stillCnt = 0u;
     uint32_t shiftedLogCnt = 0u;
     uint32_t lastSig = 0xffffffffu;
     uint32_t repCnt = 0u;
@@ -1179,6 +1182,8 @@ void runSvoocSession(uint8_t initLevel) {
             lastSlowMs = tNow;
             // Feed master WDT even between heartbeats
             (void)readCpStatusAndAdc(mb, gFc.masterAdc, gFc.masterCpOn);
+            stillCnt = (gFc.ucpOn && gFc.masterCpOn && ((gFc.statBuf[0] >> 2) & 1u) == 0u) ? static_cast<uint8_t>(stillCnt + 1u) : static_cast<uint8_t>(0u);
+            if (stillCnt >= 3u) { exitReason = "pump-stopped"; break; }
             Opd2515BatteryTelemetry &t = gFc.tel;
             opd2515_battery_get_telemetry(&t);
             // First of all: does anybody know how the battery is? The adapter goes on by itself, also when the gauge has fallen silent.
@@ -1191,6 +1196,7 @@ void runSvoocSession(uint8_t initLevel) {
             if (gFc.masterCpOn) traceBatTemp(t);
             const uint32_t refVbat = opd2515_watch::cellMv(t.watch, gFc.masterAdc.vbatMv);
             const uint32_t ibNow = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
+            if (gFc.masterCpOn && ucpDue(gFc.ucpOn, ibNow)) setUcp(mb, true);
             const bool limPaused = (opd2515_battery_charging_paused() != 0u);
             if (gFc.masterCpOn && (limPaused || !tOk || effTemp > kSafeMaxTempCentiC ||
                                    effTemp < kSafeMinTempCentiC || gFc.masterAdc.vbatMv > kSafeMaxPumpVbatMv)) {
@@ -1229,7 +1235,7 @@ void runSvoocSession(uint8_t initLevel) {
             if (tOk) {
                 const int32_t shellDeci = estimateShellDeciC(effTemp);
                 const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
-                const uint8_t press = opd2515_thermal_get_pressure();
+                const uint8_t press = opd2515_thermal_get_charge_pressure();
                 const uint8_t newTherm = svoocHoldThermalCap(gFc.capHold, caseCap(newCgcl, press, effTemp), t.socPct);
                 if (newTherm != thermalCap) {
                     traceAppendLine("THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
@@ -1621,7 +1627,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
     gFc.lastLoggedP12 = -9999;
     gFc.lastLoggedP67 = -9999;
     const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
-    uint8_t thermalCap = caseCap(initCgcl, opd2515_thermal_get_pressure(), initTemp);
+    uint8_t thermalCap = caseCap(initCgcl, opd2515_thermal_get_charge_pressure(), initTemp);
     const uint32_t pdoMaxMa = (sel.ppsMaxMa < kPpsHardMaxMa) ? sel.ppsMaxMa : kPpsHardMaxMa;
     uint32_t targetMa = static_cast<uint32_t>(initLevel) * 100u;
     if (static_cast<uint32_t>(sessionCap) * 100u < targetMa) targetMa = static_cast<uint32_t>(sessionCap) * 100u;
@@ -1766,6 +1772,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
         ppsUpdateSlaveCp(gFc.masterAdc.ibusMa);
         const uint32_t totIb = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
         if (totIb >= 800u) everCharged = true;
+        if (ucpDue(gFc.ucpOn, totIb)) setUcp(mb, true);
         opd2515_battery_set_fastchg_info(1u, gFc.masterAdc.vbusMv, totIb);
 
         Opd2515BatteryTelemetry &t = gFc.tel;
@@ -1841,7 +1848,7 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
         }
         const int32_t shellDeci = estimateShellDeciC(effTemp);
         const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
-        const uint8_t press = opd2515_thermal_get_pressure();
+        const uint8_t press = opd2515_thermal_get_charge_pressure();
         const uint8_t newTherm = caseCap(newCgcl, press, effTemp);
         if (newTherm != thermalCap) {
             traceAppendLine("PPS THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
@@ -2580,7 +2587,7 @@ void querySoccpSummaryRo() {
     (void)opd2515_battery_guard_line(line, sizeof(line));
     sm8845_usbcon_printf("[chg] therm: cgcl=%u gate(hi=%u lo=%u) buck(%s) press=%u scr=%u\r\n",
                          gFc.cgcl.idx, gFc.gate.overTempLocked ? 1u : 0u, gFc.gate.underTempLocked ? 1u : 0u, line,
-                         opd2515_thermal_get_pressure(), (opd2515_buttons_is_screen_off() == 0) ? 1u : 0u);
+                         opd2515_thermal_get_charge_pressure(), (opd2515_buttons_is_screen_off() == 0) ? 1u : 0u);
     int32_t icl = 0, p7 = 0, p8 = 0, pres = 0, pdsv = 0, cc = 0, tcm = 0;
     const bool okIcl  = fetchSoccpPropRo(kPropIclOrSusp, &icl);
     const bool ok7    = fetchSoccpPropRo(kPropChgType, &p7);
@@ -2775,7 +2782,7 @@ extern "C" void opd2515_fastchg_init(void) {
         memset(&gFc.oidCtrl, 0, sizeof(gFc.oidCtrl));
         gFc.oidCtrl.oid_parent  = &sysctl__kern_children;
         gFc.oidCtrl.oid_number  = OID_AUTO;
-        gFc.oidCtrl.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gFc.oidCtrl.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);   // written by root's opd-tuned only
         gFc.oidCtrl.oid_name    = "opd2515_fastchg";
         gFc.oidCtrl.oid_handler = sysctlFastChgCtrl;
         gFc.oidCtrl.oid_fmt     = "I";
