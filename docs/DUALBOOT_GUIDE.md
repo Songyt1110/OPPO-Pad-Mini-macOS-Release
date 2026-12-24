@@ -39,15 +39,17 @@ adb shell su -c '
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.bin bs=4096 count=6
   LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.bin bs=4096 skip=$((LAST_LBA - 5)) count=5
-  dd if=/dev/block/sde88 of=/data/local/tmp/efisp-sde88.bin bs=4096
+  dd if=/dev/block/by-name/efisp of=/data/local/tmp/efisp-orig.bin bs=4096
   cp /mnt/vendor/persist/efisp/BOOTENTRIES /data/local/tmp/BOOTENTRIES.orig
 '
 adb pull /data/local/tmp/sda-gpt-primary.bin backup-dualboot/
 adb pull /data/local/tmp/sda-gpt-backup.bin  backup-dualboot/
-adb pull /data/local/tmp/efisp-sde88.bin     backup-dualboot/
+adb pull /data/local/tmp/efisp-orig.bin      backup-dualboot/
 adb pull /data/local/tmp/BOOTENTRIES.orig    backup-dualboot/
 shasum -a 256 backup-dualboot/* > backup-dualboot/SHA256SUMS.txt
 ```
+
+> 注：不同固件/存储版本下 `/dev/block/by-name/efisp` 可能指向 `sde88` 或 `sdf88`，统一使用 `/dev/block/by-name/efisp` 备份更稳妥（严禁改写原厂 `efisp` 块设备）。
 
 请确认 `backup-dualboot/` 四个文件全部非空并妥善保存！
 
@@ -89,7 +91,7 @@ hdiutil attach esp-stage/payload-ramdisk.fat32.img
 
 ## 四、第 3 步：创建 `p17 unixnu_esp`（`0700` FAT32）并写入双内核
 
-1. 在原厂 Android（Root）下用 `sgdisk` 确认 `p16 unixnu` 末尾至少有 `> 2.0 GiB` 未使用保护余量，无损收缩 `p16` 末尾 `512 MiB`（`131,072` 个 4096 B 扇区），并在紧随其后的空间新建 `p17`：
+1. 在原厂 Android（Root）下用 `sgdisk` 确认 `p16 unixnu` 末尾至少有约 `~2 GiB` 未使用保护余量（默认 `328 GiB unixnu` + `306 GiB Data` 实测余量约 `1.99 GiB`，收缩 `512 MiB` 后距 `SHNGDATA` 仍保留约 `1.49 GiB` 保护带，远高于 `check_prereqs.sh` 的 `1 GiB` 护栏），无损收缩 `p16` 末尾 `512 MiB`（`131,072` 个 4096 B 扇区），并在紧随其后的空间新建 `p17`：
    - 分区名：`unixnu_esp`
    - 类型代码：**`0700`（Microsoft Basic Data，严禁 `EF00`！）**
    - 执行 `sgdisk --verify /dev/block/sda` 确认输出 `No problems found`。

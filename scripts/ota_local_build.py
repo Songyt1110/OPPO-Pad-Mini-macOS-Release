@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -310,24 +311,66 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     }
 
 
-def _http_range(url: str, start: int, end_inclusive: int, timeout: int = 60) -> bytes:
+def _http_range(
+    url: str, start: int, end_inclusive: int, timeout: int = 60,
+    *, total_length: int | None = None,
+) -> bytes:
+    if start < 0 or end_inclusive < start or (
+        total_length is not None and end_inclusive >= total_length
+    ):
+        raise RuntimeError(f"Invalid IPSW byte range {start}-{end_inclusive} (size={total_length})")
+    expected = end_inclusive - start + 1
     req = urllib.request.Request(
         url,
         headers={
             "Range": f"bytes={start}-{end_inclusive}",
+            "Accept-Encoding": "identity",
             "User-Agent": "OPD2515-Updater/2.0",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        # A server may ignore Range and return the entire multi-GB IPSW (HTTP 200).
+        # Check the single-part 206 metadata before consuming any response bytes.
+        if resp.status != 206:
+            raise RuntimeError(f"Expected HTTP 206 for IPSW byte range, got {resp.status}")
+        content_range = resp.headers.get("Content-Range", "").strip()
+        match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)", content_range, re.IGNORECASE)
+        if match is None or (int(match[1]), int(match[2])) != (start, end_inclusive):
+            raise RuntimeError(f"Unexpected IPSW Content-Range: {content_range!r}")
+        if match[3] != "*":
+            reported_total = int(match[3])
+            if reported_total <= end_inclusive or (
+                total_length is not None and reported_total != total_length
+            ):
+                raise RuntimeError(f"Unexpected IPSW Content-Range size: {content_range!r}")
+        encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
+        if encoding != "identity":
+            raise RuntimeError(f"Unexpected IPSW Content-Encoding: {encoding!r}")
+        content_length = resp.headers.get("Content-Length")
+        if content_length is not None and (
+            not content_length.strip().isdecimal() or int(content_length) != expected
+        ):
+            raise RuntimeError(f"Unexpected IPSW Content-Length for byte range: {content_length!r}")
+
+        # Also bound reads when Content-Length is absent (e.g. chunked transfer).
+        data = resp.read(expected + 1)
+        if len(data) != expected:
+            raise RuntimeError(f"IPSW range body length mismatch: got {len(data)}, expected {expected}")
+        return data
 
 
 def _http_content_length(url: str, timeout: int = 30) -> int:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "OPD2515-Updater/2.0"})
+    req = urllib.request.Request(
+        url, method="HEAD",
+        headers={"Accept-Encoding": "identity", "User-Agent": "OPD2515-Updater/2.0"},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        cl = resp.headers.get("Content-Length")
-        if not cl:
-            raise RuntimeError("Remote IPSW server did not return Content-Length")
+        cl = resp.headers.get("Content-Length", "").strip()
+        if resp.status != 200 or not cl.isdecimal() or int(cl) <= 0:
+            raise RuntimeError(f"Invalid IPSW HEAD response: status={resp.status}, Content-Length={cl!r}")
+        encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
+        if encoding != "identity":
+            raise RuntimeError(f"Unexpected IPSW Content-Encoding: {encoding!r}")
         return int(cl)
 
 
@@ -425,7 +468,7 @@ def fetch_apple_kernelcache(
     emit_progress(progress, "apple_cache", "从 Apple 官方 CDN 获取 26C5035r IPSW 目录…", 0.15)
     total_len = _http_content_length(ipsw_url)
     tail_size = min(total_len, 256 * 1024)
-    tail = _http_range(ipsw_url, total_len - tail_size, total_len - 1)
+    tail = _http_range(ipsw_url, total_len - tail_size, total_len - 1, total_length=total_len)
 
     # Locate EOCD (0x06054b50) and optional ZIP64 EOCD locator (0x07064b50)
     eocd_pos = tail.rfind(b"PK\x05\x06")
@@ -435,21 +478,21 @@ def fetch_apple_kernelcache(
     z64_loc = tail.rfind(b"PK\x06\x07", 0, eocd_pos)
     if z64_loc >= 0 and 0xFFFFFFFF in (cd_size, cd_off):
         z64_eocd_off = struct.unpack_from("<Q", tail, z64_loc + 8)[0]
-        z64_buf = _http_range(ipsw_url, z64_eocd_off, z64_eocd_off + 55)
+        z64_buf = _http_range(ipsw_url, z64_eocd_off, z64_eocd_off + 55, total_length=total_len)
         if z64_buf[:4] != b"PK\x06\x06":
             raise RuntimeError("Invalid ZIP64 EOCD")
         cd_size, cd_off = struct.unpack_from("<QQ", z64_buf, 40)
 
-    cd_bytes = _http_range(ipsw_url, cd_off, cd_off + cd_size - 1)
+    cd_bytes = _http_range(ipsw_url, cd_off, cd_off + cd_size - 1, total_length=total_len)
     entries = parse_zip_central_directory(cd_bytes)
 
     def fetch_entry(entry: dict[str, Any]) -> bytes:
-        lh = _http_range(ipsw_url, entry["lhoff"], entry["lhoff"] + 29)
+        lh = _http_range(ipsw_url, entry["lhoff"], entry["lhoff"] + 29, total_length=total_len)
         if lh[:4] != b"PK\x03\x04":
             raise RuntimeError(f"Invalid local header for {entry['name']}")
         nlen, elen = struct.unpack_from("<HH", lh, 26)
         data_off = entry["lhoff"] + 30 + nlen + elen
-        raw = _http_range(ipsw_url, data_off, data_off + entry["csize"] - 1, timeout=180)
+        raw = _http_range(ipsw_url, data_off, data_off + entry["csize"] - 1, timeout=180, total_length=total_len)
         if entry["method"] == 0:
             return raw
         if entry["method"] == 8:

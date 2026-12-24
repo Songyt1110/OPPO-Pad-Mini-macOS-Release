@@ -1411,3 +1411,199 @@ public enum OPDCommitDecision: Equatable, Sendable {
         return .deferUntilTargetBoot
     }
 }
+
+// MARK: - GitHub Releases Rate-Limit Diagnostics & Direct Download Helpers
+
+public struct OPDGitHubRateLimitInfo: Equatable, Sendable {
+    public let statusCode: Int
+    public let limit: Int?
+    public let remaining: Int?
+    public let used: Int?
+    public let resetEpoch: TimeInterval?
+    public let retryAfterSeconds: Int?
+    public let resource: String?
+    public let url: String
+
+    public init(
+        statusCode: Int,
+        limit: Int? = nil,
+        remaining: Int? = nil,
+        used: Int? = nil,
+        resetEpoch: TimeInterval? = nil,
+        retryAfterSeconds: Int? = nil,
+        resource: String? = nil,
+        url: String = ""
+    ) {
+        self.statusCode = statusCode
+        self.limit = limit
+        self.remaining = remaining
+        self.used = used
+        self.resetEpoch = resetEpoch
+        self.retryAfterSeconds = retryAfterSeconds
+        self.resource = resource
+        self.url = url
+    }
+
+    public func formattedMessage(nowEpoch: TimeInterval = Date().timeIntervalSince1970) -> String {
+        var quotaParts: [String] = []
+        if let rem = remaining, let lim = limit {
+            quotaParts.append("剩余配额 \(rem)/\(lim)")
+        } else if let rem = remaining {
+            quotaParts.append("剩余配额 \(rem)")
+        }
+        if let res = resource, !res.isEmpty {
+            quotaParts.append("resource=\(res)")
+        }
+        if let reset = resetEpoch {
+            let delta = max(0, Int(ceil(reset - nowEpoch)))
+            let mins = max(1, (delta + 59) / 60)
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            fmt.dateFormat = "HH:mm:ss'Z'"
+            let utcStr = fmt.string(from: Date(timeIntervalSince1970: reset))
+            quotaParts.append("约 \(mins) 分钟后重置（UTC \(utcStr)）")
+        } else if let retryAfter = retryAfterSeconds, retryAfter > 0 {
+            quotaParts.append("建议等待 \(retryAfter) 秒后重试")
+        }
+
+        let quotaSummary = quotaParts.isEmpty ? "" : "（\(quotaParts.joined(separator: "，"))）"
+        return "GitHub API 匿名请求触发限流 HTTP \(statusCode)\(quotaSummary)。" +
+            "可选绕过方式：" +
+            "1) 设置环境变量 OPD_GITHUB_TOKEN（或 GITHUB_TOKEN）提升限额；" +
+            "2) 使用 --release <tag>（如 --release v0.5.2）直连 Release 下载地址跳过 API 查询；" +
+            "3) 使用 --local <boot.img|.opdpkg> 离线写入双槽。"
+    }
+}
+
+public enum OPDGitHubReleaseHelper {
+    public static func apiHeaders(env: [String: String]) -> [String: String] {
+        var headers: [String: String] = [
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        ]
+        let rawToken = env["OPD_GITHUB_TOKEN"] ?? env["GITHUB_TOKEN"] ?? ""
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            headers["Authorization"] = "Bearer \(token)"
+        }
+        return headers
+    }
+
+    public static func parseRateLimit(
+        statusCode: Int,
+        headers: [String: String],
+        body: Data?,
+        url: String
+    ) -> OPDGitHubRateLimitInfo? {
+        guard statusCode == 403 || statusCode == 429 else { return nil }
+        var lower: [String: String] = [:]
+        lower.reserveCapacity(headers.count)
+        for (k, v) in headers {
+            lower[k.lowercased()] = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let limit = lower["x-ratelimit-limit"].flatMap(Int.init)
+        let remaining = lower["x-ratelimit-remaining"].flatMap(Int.init)
+        let used = lower["x-ratelimit-used"].flatMap(Int.init)
+        let resetEpoch = lower["x-ratelimit-reset"].flatMap(Double.init)
+        let retryAfter = lower["retry-after"].flatMap(Int.init)
+        let resource = lower["x-ratelimit-resource"]
+        let bodyLower = body.flatMap { String(data: $0, encoding: .utf8) }?.lowercased() ?? ""
+
+        let isRateLimited =
+            statusCode == 429 ||
+            remaining == 0 ||
+            bodyLower.contains("rate limit exceeded") ||
+            bodyLower.contains("secondary rate limit")
+        guard isRateLimited else { return nil }
+
+        return OPDGitHubRateLimitInfo(
+            statusCode: statusCode,
+            limit: limit,
+            remaining: remaining,
+            used: used,
+            resetEpoch: resetEpoch,
+            retryAfterSeconds: retryAfter,
+            resource: resource,
+            url: url
+        )
+    }
+
+    public static func isValidReleaseTag(_ tag: String) -> Bool {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed == tag else { return false }
+        if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") ||
+            trimmed.contains("?") || trimmed.contains("#") {
+            return false
+        }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func isValidAssetName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        if name.contains("..") || name.contains("/") || name.contains("\\") ||
+            name.contains("?") || name.contains("#") {
+            return false
+        }
+        return true
+    }
+
+    public static func directDownloadURL(
+        repo: String = OPDUpdaterConstants.githubRepo,
+        tag: String,
+        assetName: String
+    ) -> String? {
+        guard isValidReleaseTag(tag), isValidAssetName(assetName) else { return nil }
+        guard let encTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let encAsset = assetName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return nil
+        }
+        return "https://github.com/\(repo)/releases/download/\(encTag)/\(encAsset)"
+    }
+
+    public static func latestReleaseWebURL(repo: String = OPDUpdaterConstants.githubRepo) -> String {
+        "https://github.com/\(repo)/releases/latest"
+    }
+
+    public static func parseTagFromReleaseWebURL(_ urlString: String) -> String? {
+        guard let url = URL(string: urlString),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let parts = comps.path.split(separator: "/").map(String.init)
+        guard parts.count >= 5,
+              parts[parts.count - 3] == "releases",
+              parts[parts.count - 2] == "tag" else {
+            return nil
+        }
+        let tag = parts[parts.count - 1]
+        return isValidReleaseTag(tag) ? tag : nil
+    }
+
+    public static func buildDirectAssetURLs(
+        repo: String = OPDUpdaterConstants.githubRepo,
+        tag: String,
+        manifest: OPDOtaManifest
+    ) -> [String: String] {
+        guard isValidReleaseTag(tag) else { return [:] }
+        var urls: [String: String] = [:]
+        var names: [String] = ["manifest.json", "manifest.json.sig"]
+        names.append(contentsOf: manifest.components.map(\.assetName))
+        names.append(contentsOf: manifest.companions.map(\.assetName))
+        if let sb = manifest.sourceBuild, !sb.sourceTarballAsset.isEmpty {
+            names.append(sb.sourceTarballAsset)
+        }
+        for name in names {
+            if let u = directDownloadURL(repo: repo, tag: tag, assetName: name) {
+                urls[name] = u
+            }
+        }
+        return urls
+    }
+}

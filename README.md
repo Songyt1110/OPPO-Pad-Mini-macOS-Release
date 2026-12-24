@@ -38,7 +38,7 @@
 
 ---
 
-> **最新版本 [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)**：修复 Go 程序偶发闪退与飞连等软件安装拦截（#51/#66）、改善 Flutter/网页图形加速与截屏画面并将内置存储正确识别为内置硬盘（`AdrenoMetal` #7/#8/#9、`RamBlock` #1）；修复锁屏设置（#46）、锁屏后台耗电与解锁清晰度异常（#48/#69）及室内自动亮度飙高（#49）；增强 Wi-Fi 选网与 iPhone 5 GHz 个人热点，原生适配 **ColorOS `16.0.10.500` 及 A/B 双槽位**（#42/#47），并修复自编译用户在线 OTA 升级校验（Closes #64，更新 `OPDTouchControl` v2.0.1 与新版 `OPDUnlock`）。  
+> **最新版本 [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)**：修复 Go 程序偶发闪退与飞连等软件安装拦截（[#51](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/51) / [`UniXNU#1`](https://github.com/GuangYiDing/UniXNU/pull/1) / [#66](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/66)）、改善 Flutter/网页图形加速与截屏画面并将内置存储正确识别为内置硬盘（[`AdrenoMetal#7`](https://github.com/GuangYiDing/AdrenoMetal/pull/7)/[`#8`](https://github.com/GuangYiDing/AdrenoMetal/pull/8)/[`#9`](https://github.com/GuangYiDing/AdrenoMetal/pull/9)、[`RamBlock#1`](https://github.com/GuangYiDing/RamBlock/pull/1)）；修复锁屏设置（[#46](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/46)）、锁屏后台耗电与解锁清晰度异常（[#69](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/69) / [#48](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/48)）及室内自动亮度飙高（[#49](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/49)）；增强 Wi-Fi 选网与 iPhone 5 GHz 个人热点，原生适配 **ColorOS `16.0.10.500` 及 A/B 双槽位**（[#42](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/42)/[#47](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/47)），并修复自编译用户在线 OTA 升级校验（Closes [#64](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/64)，更新 `OPDTouchControl` v2.0.1 与新版 `OPDUnlock`）。  
 > 完整版本历史见 **[CHANGELOG.md](CHANGELOG.md)** · 全新用户请看 **[docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)** · 存量用户（`v0.1.0`–`v0.5.1`）100% 无损升级请看 **[docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md)**。
 
 ---
@@ -217,9 +217,9 @@
 |---|---|---|
 | **设备名称 / 型号** | **OPPO Pad Mini（`OPD2515` / 内部代号 `OP6548L1` / `ivy`）** | **唯一完成全栈实机验证机型**，严禁在其他品牌或非 SM8845P 平板上盲目引导 |
 | **处理器平台** | 高通骁龙 8 Gen 5（`SM8845P` / `alor` / `canoe`，8 核 Oryon） | 依赖实机 `canoe` 设备树与 SMMU 上下文布局 |
-| **内存与存储规格** | **12 GB LPDDR5X + 512 GB / 256 GB UFS 4.0** | `12+512 GB` 默认 `306 GiB` Data 种子；**`12+256 GB` 社区已实机验证 `HEALTHY`**（使用 `prepare_runtime_inputs.py build-data-seed --gib 128` 或 `96` 本地生成，详见 [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)）；`8 GB / 16 GB` 运存请先只读核对 |
+| **内存与存储规格** | **12 GB LPDDR5X + 512 GB / 256 GB UFS 4.0（含国行柔光版 `OPD2515`）** | `12+512 GB` 默认 `306 GiB` Data 种子；**`12+256 GB`（含国行柔光版 `OPD2515`）均适用本项目并已社区实机验证 `HEALTHY`**（使用 `prepare_runtime_inputs.py build-data-seed --gib 128` 或 `96` 本地生成，详见 [FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md)）；`8 GB / 16 GB` 运存请先只读核对 |
 | **屏幕面板** | BOE XN254 8.8" `1680×2520 @ 60–144 Hz` OLED | 144Hz 切频、DCI-P3 与 DSI PHY v7.2 ULPS 针对该面板实测签收 |
-| **实机基线固件** | **`OPD2515_16.0.8.310(CN01)`**（主实机基线）<br>兼容维护：`16.0.10.500(CN01)` | 不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（WPSS Wi-Fi / 蓝牙 / ADSP / GPU / VPU 等）。项目本地已留存 `.310` 与 `.500` 两套原厂固件用于持续维护与离线比对，**实机全栈回归仍以 `16.0.8.310(CN01)`（`_a` 槽位）为主**；提交 Issue / PR 时请务必注明原厂 ColorOS 版本号与 A/B 槽位（详见 [CONTRIBUTING.md](CONTRIBUTING.md)；降级/解锁现状见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
+| **实机基线固件** | **`OPD2515_16.0.8.310(CN01)`**（主实机基线）<br>兼容维护：`16.0.10.500(CN01)` / `16.0.10.501(CN01)` | 不同 ColorOS 整包 / OTA 会覆盖高通子系统固件（WPSS Wi-Fi / 蓝牙 / ADSP / GPU / VPU 等）。项目本地已留存 `.310` 与 `.500` 两套原厂固件用于持续维护与离线比对（社区亦已实机验证 `.501` 固件指纹与 `.500` 一致、可直接走 `v0.5.2` 构建与解锁流程），**实机全栈回归仍以 `16.0.8.310(CN01)`（`_a` 槽位）为主**；提交 Issue / PR 时请务必注明原厂 ColorOS 版本号与 A/B 槽位（详见 [CONTRIBUTING.md](CONTRIBUTING.md)；降级/解锁现状见 [降级解锁与 Root 教程](docs/UNLOCK_AND_ROOT_GUIDE.md)） |
 
 > **重要须知：本仓库不分发预编译内核镜像，需先在本地构建！**  
 > 本仓库不分发任何包含 Apple `26C5035r` 闭源二进制或高通/OPPO 私有固件的预编译 `boot.img` / `kernel.macho`。  

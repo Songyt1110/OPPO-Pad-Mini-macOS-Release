@@ -74,6 +74,7 @@ CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
+TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -625,6 +626,7 @@ def gate_c_host_unit_test(
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
+        ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -1110,6 +1112,18 @@ def gate_c_host_unit_test(
                     ROOT / "scripts/daily_workload_lib.py",
                     ROOT / "scripts/daily_workload_report.py",
                     *sorted((ROOT / "scripts/scenarios").glob("*.json")),
+                ],
+            )
+        )
+
+    tg_test = ROOT / "tests/test_notify_telegram_release.py"
+    if run_portable and tg_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_notify_telegram_release",
+                tg_test,
+                [
+                    ROOT / "scripts/notify_telegram_release.py",
                 ],
             )
         )

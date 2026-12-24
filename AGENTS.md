@@ -89,6 +89,10 @@
 - **双版本向量进 Gate C**：凡改动固件加载、容器选择、握手/错误状态机或 `.pins` 解析的 PR，必须在同源主机单测中同时锁死 `.310` 基线与目标固件版本的真实场景；`.pins` 必须维持精确 `(sha256, size)` 成对白名单，严禁放宽校验。
 - **PR 与 Issue 必填版本与槽位**：排查或提交涉及 Wi-Fi/BT/GPU/VPU/ADSP/引导/构建的 PR 或 Issue 时，必须采集并注明 **ColorOS 完整版本号**、**Android A/B 槽位（`ro.boot.slot_suffix`）** 与 **macOS 启动槽位（RAM boot / ESP `active` / `next`）**，避免将 A/B 槽位错配或不同子系统固件差异误判为代码 Bug。
 
+### 10. 发布新版本镜像强制全量重打随行套件
+- 每次准备发布新版本镜像或打新 Release Tag 前，**必须**执行 `bash scripts/package_companions.sh`，从最新 `tools/tablet/` 源码全量重新编译、签名并打包 `releases/companion/` 下全部 5 套随行套件（`OPDTouchControl.app.tar.zst`、`OPDCamera-kit.tar.zst`、`OPDUnlock-kit.tar.zst`、`opd-hw-check.tar.zst`、`OPDPenBridge-kit.tar.zst`），同时刷新并校验 `releases/SHA256SUMS.txt`，确保用户始终获取最新随行套件。
+- 必须先执行 `bash scripts/package_companions.sh`，再执行 `python3 scripts/prepare_runtime_inputs.py build-gpu-and-trust` 与 `bash scripts/build_and_audit.sh` / `scripts/build_ota_manifest.py`，避免 `OPDCamera.systemextension` 的 TrustCache CDHash 或 OTA 清单资产与最新随行套件脱节。
+
 ---
 
 ## 第三部分：用户装机、引导、双系统与升级标准流程

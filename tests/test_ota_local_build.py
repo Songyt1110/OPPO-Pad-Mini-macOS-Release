@@ -1,22 +1,161 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-"""Host-side regression tests for on-device OTA defconfig reuse."""
+"""Host-side regression tests for on-device OTA defconfig and kernelcache download."""
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import plistlib
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ota_local_build as olb
+
+
+class RangeResponse(io.BytesIO):
+    def __init__(self, body: bytes, status: int, headers: dict[str, str]):
+        super().__init__(body)
+        self.status = status
+        self.headers = headers
+        self.read_sizes = []
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+class KernelcacheRangeTests(unittest.TestCase):
+    url = "https://example.invalid/synthetic.ipsw"
+
+    def test_server_ignoring_range_is_rejected_before_body_read(self) -> None:
+        response = RangeResponse(b"whole file", 200, {"Content-Length": "10"})
+        with patch.object(olb.urllib.request, "urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "206"):
+                olb._http_range(self.url, 4, 7)
+        self.assertEqual(response.read_sizes, [])
+
+    def test_inconsistent_range_headers_are_rejected_before_body_read(self) -> None:
+        cases = (
+            {},
+            {"Content-Range": "bytes 3-6/20"},
+            {"Content-Range": "bytes 4-8/20"},
+            {"Content-Range": "bytes 4-7/7"},
+            {"Content-Range": "bytes 4-7/20", "Content-Length": "5"},
+            {"Content-Range": "bytes 4-7/20", "Content-Encoding": "gzip"},
+        )
+        for headers in cases:
+            with self.subTest(headers=headers):
+                response = RangeResponse(b"test", 206, headers)
+                with patch.object(olb.urllib.request, "urlopen", return_value=response):
+                    with self.assertRaises(RuntimeError):
+                        olb._http_range(self.url, 4, 7)
+                self.assertEqual(response.read_sizes, [])
+
+    def test_short_and_overlong_bodies_are_rejected_with_bounded_read(self) -> None:
+        for body in (b"abc", b"abcde" * 100):
+            with self.subTest(length=len(body)):
+                response = RangeResponse(body, 206, {"Content-Range": "bytes 4-7/20"})
+                with patch.object(olb.urllib.request, "urlopen", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "length"):
+                        olb._http_range(self.url, 4, 7)
+                self.assertEqual(response.read_sizes, [5])
+
+    def test_range_bounds_and_representation_length_match_head(self) -> None:
+        with patch.object(olb.urllib.request, "urlopen") as open_url:
+            for start, end in ((-1, 3), (8, 7), (4, 20)):
+                with self.subTest(start=start, end=end):
+                    with self.assertRaisesRegex(RuntimeError, "Invalid IPSW byte range"):
+                        olb._http_range(self.url, start, end, total_length=20)
+            open_url.assert_not_called()
+
+        response = RangeResponse(b"test", 206, {"Content-Range": "bytes 4-7/25"})
+        with patch.object(olb.urllib.request, "urlopen", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "Content-Range size"):
+                olb._http_range(self.url, 4, 7, total_length=20)
+        self.assertEqual(response.read_sizes, [])
+
+    def test_head_requires_a_positive_size(self) -> None:
+        for length in ("", "0", "not-a-number"):
+            with self.subTest(length=length):
+                response = RangeResponse(b"", 200, {"Content-Length": length})
+                with patch.object(olb.urllib.request, "urlopen", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "HEAD"):
+                        olb._http_content_length(self.url)
+
+    def test_exact_partial_content_is_accepted(self) -> None:
+        for content_range in ("bytes 4-7/20", "bytes 4-7/*"):
+            with self.subTest(content_range=content_range):
+                response = RangeResponse(b"test", 206, {
+                    "Content-Range": content_range, "Content-Length": "4",
+                })
+                with patch.object(olb.urllib.request, "urlopen", return_value=response) as open_url:
+                    self.assertEqual(olb._http_range(self.url, 4, 7, total_length=20), b"test")
+                request = open_url.call_args.args[0]
+                self.assertEqual(request.get_header("Range"), "bytes=4-7")
+                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                self.assertEqual(response.read_sizes, [5])
+
+    def test_kernelcache_fetch_uses_ranges_and_publishes_verified_data(self) -> None:
+        # A real synthetic ZIP with an independent BuildManifest and IM4P envelope.
+        kc_name = "kernelcache.release.synthetic"
+        def der(tag: int, content: bytes) -> bytes:
+            return bytes((tag, len(content))) + content
+        packed = b"synthetic lzfse payload"
+        im4p = der(0x30, der(0x16, b"IM4P") + der(0x16, b"krnl")
+                   + der(0x16, b"test") + der(4, packed))
+        manifest = plistlib.dumps({"BuildIdentities": [
+            {"Manifest": {"KernelCache": {"Info": {"Path": kc_name}}}},
+        ]})
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as tf:
+            tf.writestr("BuildManifest.plist", manifest)
+            tf.writestr(kc_name, im4p)
+        ipsw = archive.getvalue()
+        decoded = b"\xcf\xfa\xed\xfe" + b"synthetic arm64 kernelcache"
+        digest = hashlib.sha256(decoded).hexdigest()
+
+        responses = []
+        def open_url(request, timeout):
+            if request.get_method() == "HEAD":
+                self.assertEqual(request.get_header("Accept-encoding"), "identity")
+                return RangeResponse(b"", 200, {"Content-Length": str(len(ipsw))})
+            start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+            data = ipsw[start:end + 1]
+            response = RangeResponse(data, 206, {
+                "Content-Range": f"bytes {start}-{end}/{len(ipsw)}",
+                "Content-Length": str(len(data)),
+            })
+            responses.append((request, response, len(data)))
+            return response
+
+        def decompress(args, *, check):
+            self.assertEqual(Path(args[args.index("-i") + 1]).read_bytes(), packed)
+            Path(args[args.index("-o") + 1]).write_bytes(decoded)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "kernelcache.decompressed"
+            with (patch.object(olb.urllib.request, "urlopen", side_effect=open_url),
+                  patch.object(olb.subprocess, "run", side_effect=decompress)):
+                result = olb.fetch_apple_kernelcache(
+                    out_path=out, ipsw_url=self.url, expected_sha256=digest,
+                )
+            self.assertEqual(out.read_bytes(), decoded)
+            self.assertEqual(result["sha256"], digest)
+            self.assertFalse(result["cached"])
+        self.assertGreaterEqual(len(responses), 3)
+        for request, response, expected in responses:
+            self.assertEqual(request.get_header("Accept-encoding"), "identity")
+            self.assertEqual(response.read_sizes, [expected + 1])
 
 
 class OtaDefconfigCacheTests(unittest.TestCase):

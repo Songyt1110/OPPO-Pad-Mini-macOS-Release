@@ -21,6 +21,7 @@ public enum OPDUpdaterSysError: Error, LocalizedError {
     case rootRequired(String)
     case codeSignFailed(String)
     case networkFailed(String)
+    case rateLimited(OPDGitHubRateLimitInfo)
     case stateInvalid(String)
 
     public var errorDescription: String? {
@@ -36,6 +37,7 @@ public enum OPDUpdaterSysError: Error, LocalizedError {
         case .rootRequired(let msg): return "Root privilege or opd-updaterd required: \(msg)"
         case .codeSignFailed(let msg): return "Companion code-signature check failed: \(msg)"
         case .networkFailed(let msg): return "GitHub Releases request failed: \(msg)"
+        case .rateLimited(let info): return info.formattedMessage()
         case .stateInvalid(let msg): return msg
         }
     }
@@ -419,12 +421,64 @@ public final class OPDGitHubReleaseClient {
 
         if let e = gotErr { throw OPDUpdaterSysError.networkFailed(e.localizedDescription) }
         if let http = gotResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            var hdrs: [String: String] = [:]
+            for (k, v) in http.allHeaderFields {
+                hdrs[String(describing: k)] = String(describing: v)
+            }
+            if let rl = OPDGitHubReleaseHelper.parseRateLimit(
+                statusCode: http.statusCode,
+                headers: hdrs,
+                body: gotData,
+                url: url.absoluteString
+            ) {
+                throw OPDUpdaterSysError.rateLimited(rl)
+            }
             throw OPDUpdaterSysError.networkFailed("HTTP \(http.statusCode) for \(url.absoluteString)")
         }
         guard let data = gotData else {
             throw OPDUpdaterSysError.networkFailed("Empty response for \(url.absoluteString)")
         }
         return data
+    }
+
+    private static func fetchDirectRelease(
+        repo: String,
+        tag: String
+    ) throws -> (tag: String, manifestData: Data, sigData: Data, assetUrls: [String: String]) {
+        guard let mUrlStr = OPDGitHubReleaseHelper.directDownloadURL(repo: repo, tag: tag, assetName: "manifest.json"),
+              let sUrlStr = OPDGitHubReleaseHelper.directDownloadURL(repo: repo, tag: tag, assetName: "manifest.json.sig"),
+              let mURL = URL(string: mUrlStr),
+              let sURL = URL(string: sUrlStr) else {
+            throw OPDUpdaterSysError.invalidPackage("Invalid release tag '\(tag)' for direct GitHub Release download")
+        }
+        let mData = try fetchBytesSync(url: mURL)
+        let sData = try fetchBytesSync(url: sURL)
+        guard OPDOtaCrypto.verifyEd25519(manifestData: mData, signatureData: sData, publicKeyHex: OPDSystemProbe.publicKeyHex) else {
+            throw OPDUpdaterSysError.signatureInvalid("GitHub Release \(tag) manifest.json.sig rejected by embedded Ed25519 public key")
+        }
+        let manifest = try JSONDecoder().decode(OPDOtaManifest.self, from: mData)
+        let urls = OPDGitHubReleaseHelper.buildDirectAssetURLs(repo: repo, tag: tag, manifest: manifest)
+        return (tag, mData, sData, urls)
+    }
+
+    private static func resolveLatestStableTagViaWebRedirect(repo: String) -> String? {
+        guard let url = URL(string: OPDGitHubReleaseHelper.latestReleaseWebURL(repo: repo)) else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "HEAD"
+        req.setValue("OPD2515-Updater/\(OPDUpdaterConstants.updaterVersion)", forHTTPHeaderField: "User-Agent")
+
+        let sem = DispatchSemaphore(value: 0)
+        var finalURL: URL?
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            finalURL = resp?.url
+            sem.signal()
+        }.resume()
+        sem.wait()
+
+        guard let finalStr = finalURL?.absoluteString else { return nil }
+        return OPDGitHubReleaseHelper.parseTagFromReleaseWebURL(finalStr)
     }
 
     public static func downloadFileSync(
@@ -475,11 +529,50 @@ public final class OPDGitHubReleaseClient {
         channel: OPDOtaChannel,
         exactTag: String? = nil
     ) throws -> (tag: String, manifestData: Data, sigData: Data, assetUrls: [String: String]) {
-        let apiBase = ProcessInfo.processInfo.environment["OPD_OTA_GITHUB_API"] ?? OPDUpdaterConstants.githubReleasesAPI
+        let env = ProcessInfo.processInfo.environment
+        let customApi = env["OPD_OTA_GITHUB_API"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useDefaultGitHub = (customApi == nil || customApi!.isEmpty)
+        let repo = OPDUpdaterConstants.githubRepo
+
+        // Fast path: when --release <tag> is specified against default GitHub, fetch signed
+        // manifest directly from github.com/<repo>/releases/download/<tag>/ without consuming
+        // the 60 req/hr anonymous api.github.com REST quota (Issue #86).
+        if useDefaultGitHub, let tag = exactTag, OPDGitHubReleaseHelper.isValidReleaseTag(tag) {
+            do {
+                return try fetchDirectRelease(repo: repo, tag: tag)
+            } catch let err as OPDUpdaterSysError {
+                if case .signatureInvalid = err { throw err }
+                // Fall back to REST API in case assets differ or release metadata needs inspection.
+            } catch {
+                // Fall back to REST API below.
+            }
+        }
+
+        let apiBase = useDefaultGitHub ? OPDUpdaterConstants.githubReleasesAPI : customApi!
         guard let listURL = URL(string: apiBase) else {
             throw OPDUpdaterSysError.networkFailed("Invalid GitHub Releases API URL")
         }
-        let raw = try fetchBytesSync(url: listURL, headers: ["Accept": "application/vnd.github+json"])
+
+        let raw: Data
+        do {
+            raw = try fetchBytesSync(url: listURL, headers: OPDGitHubReleaseHelper.apiHeaders(env: env))
+        } catch let err as OPDUpdaterSysError {
+            if case .rateLimited = err, useDefaultGitHub {
+                // Fallback for anonymous api.github.com HTTP 403 rate limit on stable channel:
+                // resolve /releases/latest web redirect to /releases/tag/<tag> and fetch direct assets.
+                if let tag = exactTag, OPDGitHubReleaseHelper.isValidReleaseTag(tag) {
+                    if let direct = try? fetchDirectRelease(repo: repo, tag: tag) {
+                        return direct
+                    }
+                } else if channel == .stable,
+                          let latestTag = resolveLatestStableTagViaWebRedirect(repo: repo),
+                          let direct = try? fetchDirectRelease(repo: repo, tag: latestTag) {
+                    return direct
+                }
+            }
+            throw err
+        }
+
         let releases = try JSONDecoder().decode([GHRelease].self, from: raw)
 
         let chosen: GHRelease?

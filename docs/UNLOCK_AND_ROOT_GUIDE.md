@@ -24,13 +24,13 @@
 
 ### 为什么需要先降级到 `16.0.8.310(CN01)`？
 - ColorOS 17（如 `17.0.1.201`）内核为 `6.12.69`，与当前 `CVE-2026-43499` 临时提权模块（`preload.so`）栈帧几何不兼容（无法直接提权）；
-- 而官方可降级版本 **`OPD2515_16.0.8.310(CN01)`** 的内核为 **`6.12.58-android16-6-g7704a1ae279b-ab15213644-4k`**，与社区已验证的 `16.0.10.500` 为同一内核构建，提权模块 `preload_310.so` 与 `500` 版 SHA-256 逐字节一致，且全部 12 项底层固件 ARB 均为 `0`、兼容旧签名 ABL。
-- 如果你的平板当前已经是 **`16.0.8.310(CN01)`** 或 **`16.0.10.500`**，可直接跳过「阶段 1」从「阶段 2」开始。
+- 而官方可降级版本 **`OPD2515_16.0.8.310(CN01)`** 的内核为 **`6.12.58-android16-6-g7704a1ae279b-ab15213644-4k`**，与社区已验证的 **`16.0.10.500`**、**`16.0.10.501(CN01)`** 为同一内核构建，提权模块 `preload_310.so` 与 `500`/`501` 版 SHA-256 逐字节一致，且底层 `abl`/`boot`/`init_boot`/`efisp` ARB 均为 `0`、兼容旧签名 ABL。
+- 如果你的平板当前已经是 **`16.0.8.310(CN01)`**、**`16.0.10.500`** 或 **`16.0.10.501(CN01)`**，可直接跳过「阶段 1」从「阶段 2」开始。
 
 ### 三条绝对红线（严禁触碰）
 1. **绝不照抄任何教程里的槽位（`_a` / `_b`）**：每次降级或重启活动槽位都可能翻转，**一切写入必须以当前实测 `adb shell getprop ro.boot.slot_suffix` 结果为准**。
 2. **绝不混用不同版本的 `ABL_normal.efi` 或混淆写入位置**：
-   - `16.0.8.310` 必须使用 **310 专用版 `ABL_normal-310.efi`**（`770,048 B`），`16.0.10.500` 用 500 专用版（`774,144 B`），不可混用；
+   - `16.0.8.310` 必须使用 **310 专用版 `ABL_normal-310.efi`**（`770,048 B`），`16.0.10.500` 与 `16.0.10.501(CN01)` 均使用 **500 专用版 `ABL_normal-500.efi`**（`774,144 B`），不可混用；
    - 旧签名完整 1 MiB `abl-original-signed.img` 写入活动槽 **`/dev/block/by-name/abl_<SLOT>`** 分区，而 `ABL_normal.efi` 放入 **`/mnt/vendor/persist/efisp/`** 目录，两者绝不能写反！
 3. **在 GBL 菜单中严禁触碰 `Unlock Critical`、`Lock Device`、`Write DeviceInfo`、`ARB Tools`**（只需使用 `Normal Boot` 与 `BL Tools → Unlock Device`）。
 
@@ -47,11 +47,11 @@
 
 | 文件 | 字节数 | SHA-256 | 用途说明 |
 |---|---:|---|---|
-| `preload_310.so`（与 500 版一致） | `89,840` | `8d7c1957b1485f351238cbb1b55afc5953e5d2285f523a85357966a78ae09fb6` | 310/500 临时提权模块（CVE-2026-43499） |
+| `preload_310.so`（与 500/501 版一致） | `89,840` | `8d7c1957b1485f351238cbb1b55afc5953e5d2285f523a85357966a78ae09fb6` | 310/500/501 临时提权模块（CVE-2026-43499） |
 | `abl-original-signed.img` | `1,048,576` | `0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802` | 旧签名完整 ABL（写入活动槽 `abl_<SLOT>`） |
 | `BDS.efi` | `290,816` | `d485e2de52ef7827fd6c5f6b1c56357da422f9a43f86e10b46a945bd17a4e49c` | GBL / SuperFb 菜单（写入裸分区 `efisp` 前部） |
 | `ABL_normal-310.efi` | `770,048` | `ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c` | **310 专用** Normal Boot EFI（改名为 `ABL_normal.efi`） |
-| `ABL_normal-500.efi` | `774,144` | `6fa5baed02ca05743491afe32e30470f1ec1afb0cca94fe1cd6dbd560242e503` | 500 专用 Normal Boot EFI（310 勿用） |
+| `ABL_normal-500.efi` | `774,144` | `6fa5baed02ca05743491afe32e30470f1ec1afb0cca94fe1cd6dbd560242e503` | **500 / 501 专用** Normal Boot EFI（310 勿用） |
 | `BOOTENTRIES`（两行最小版，LF） | `56` | `055b05099826d062e6bec3cfe0e8f1511d910ea407e35666516d51db7a27db70` | GBL 启动菜单配置 |
 | `tools/BLTools.efi` | `28,672` | `daddd2bebcab33eb8ad53868b3cde0f75e2023fa3af175125ee8eb63a53178fa` | Bootloader 解锁工具 |
 | `tools/RebootTools.efi` | `32,768` | `983f549a62b52c705f1b0e01eaaeb72c05d96184fd4c200ac3547d003244431a` | 重启菜单工具 |
@@ -71,7 +71,7 @@
 
 ## 三、阶段 1：降级到 `16.0.8.310(CN01)`（官方 ColorOS 助手与现状说明）
 
-> 若平板当前已是 `16.0.8.310(CN01)` 或 `16.0.10.500`，请直接跳到「阶段 2」。
+> 若平板当前已是 `16.0.8.310(CN01)`、`16.0.10.500` 或 `16.0.10.501(CN01)`，请直接跳到「阶段 2」（其中 `.500` 与 `.501` 均使用 `ABL_normal-500.efi`）。
 
 > [!WARNING]
 > **官方降级通道现状与合规边界说明**
@@ -283,7 +283,7 @@ mkdir -p ksu-output
    - ColorOS 助手自带旧版 `adb.exe`，如果电脑后台还开着其他 `adb`、Android Studio 或手机助手，会导致 `deviceId` / `SN` 获取为空并报不支持降级。
    - **处理**：彻底关闭其他工具，先在终端运行 `adb kill-server`，重新打开 ColorOS 助手并确认平板已开启「USB 调试」且同意授权。
 3. **机型 / 区域不匹配**
-   - 官方中国区降级接口（`https://downgrade.coloros.com/downgrade/query-v3`）按机型（`OPD2515` 标配版 vs `OPD2516` 柔光版）与区域（`CN` / `ro.build.oplus_nv_id=10010111`）动态匹配；非国行区域或不同硬件型号的下发策略可能不同。
+   - 官方中国区降级接口（`https://downgrade.coloros.com/downgrade/query-v3`）按硬件机型（`ro.product.model`，如国行 `OPD2515` 含 12+256GB 柔光版 vs 其他型号 `OPD2516`）与区域（`CN` / `ro.build.oplus_nv_id=10010111`）动态匹配；非国行区域或不同硬件型号的下发策略可能不同。
 4. **平台限制或官方服务端收紧 / 关闭降级下发**
    - ColorOS 助手目前仅提供 Windows 64 位客户端（无 macOS 版）。
    - **社区实测现状**：在 `OPD2515` ColorOS `17.0.0.104(CN01)`（内核 `6.12.69`）上使用 `ColorOS 助手 V1.4.42` 多次查询 `/downgrade/query-v3`，服务端仅返回 `code:200` 且无 `downgradeVoList`（日志 `PackageInfo state:6`），官方可能已针对部分或全部版本关闭 `16.0.8.310` 在线降级下发；同时，未 Root 状态下在平板本地直接安装 `.zip`/`.ozip` 降级包也会报「安装失败」。

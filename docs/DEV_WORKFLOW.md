@@ -189,7 +189,7 @@ EOF
 | | `build_shngroot.py`、`prepare_runtime_inputs.py`、`grow_data_seed.py` | 构建 `SHNGROOT` 根盘、准备 GPU/TrustCache/Data 种子、导入现有 ESP 负载 |
 | | `build_and_audit.sh`、`pack_bootimg.py`、`patch_bootimg_args.py` | 一键 Fast-Fail Gate C + 增量编译 + APFS 打包 + 4 重审计、调整 bootimg 参数 |
 | **启动、双系统与 OTA** | `boot_macos.sh`、`extract_esp_kit.py`、`prepare_esp_upgrade.py`、`deploy_esp_kernel.sh` | 纯内存 `fastboot boot`、导出双内核 ESP 套件、双槽安全升级 |
-| | `ota_local_build.py`、`build_ota_manifest.py` | 平板本机免电脑双槽 OTA 构建与合规清单生成 |
+| | `package_companions.sh`、`ota_local_build.py`、`build_ota_manifest.py` | 发版前全量重打 `releases/companion/*.tar.zst` 与 `SHA256SUMS.txt`、平板本机免电脑双槽 OTA 构建与合规清单生成 |
 | **0 按键闭环与连接** | `dev_cycle.sh`、`boot_and_probe.sh`、`reboot_to_android.sh` | 编译→0 按键重叠 `reboot gbl`→纯内存启动→声明式探针→摘要；0 按键回原厂 Android（`0x3e`） |
 | | `usb_console.py`、`pad_connect.py`、`device_lease.py` | USB-C CDC-ACM 串口探针终端、USB-C ECM IPv6 SSH/SCP/`build_id` 核验、跨 Worktree FIFO 租约锁 |
 | | `scripts/probes/`（24 个 `.steps`） | 各子系统声明式真机回归探针库（覆盖 `check_pr_hygiene.py` 全部 `PROBE_RULES`） |

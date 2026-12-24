@@ -555,6 +555,121 @@ private func testVrootContentDigestAndLocalOwnerKeyCompatibility() {
     }
 }
 
+private func testGitHubRateLimitAndDirectReleaseFallback() {
+    // 1. Issue #86 exact anonymous HTTP 403 rate-limit response headers + body
+    let body403 = Data("{\"message\":\"API rate limit exceeded for 1.2.3.4.\"}".utf8)
+    let nowEpoch: TimeInterval = 1_798_000_000
+    let resetEpoch: TimeInterval = nowEpoch + 1_800 // +30 min
+    let headers403: [String: String] = [
+        "X-RateLimit-Limit": "60",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Used": "60",
+        "X-RateLimit-Reset": String(Int(resetEpoch)),
+        "X-RateLimit-Resource": "core",
+    ]
+    let rl = OPDGitHubReleaseHelper.parseRateLimit(
+        statusCode: 403,
+        headers: headers403,
+        body: body403,
+        url: OPDUpdaterConstants.githubReleasesAPI
+    )
+    expect(rl != nil, "HTTP 403 with x-ratelimit-remaining=0 must be detected as rate limit")
+    expect(rl?.limit == 60 && rl?.remaining == 0 && rl?.used == 60, "rate-limit counters parsed accurately")
+    expect(rl?.resource == "core", "rate-limit resource parsed accurately")
+    let msg = rl!.formattedMessage(nowEpoch: nowEpoch)
+    expect(msg.contains("HTTP 403"), "rate-limit message must mention HTTP 403")
+    expect(msg.contains("0/60"), "rate-limit message must include remaining/limit quota")
+    expect(msg.contains("30 分钟"), "rate-limit message must include reset countdown")
+    expect(msg.contains("OPD_GITHUB_TOKEN"), "rate-limit message must mention token option")
+    expect(msg.contains("--release"), "rate-limit message must mention --release direct option")
+    expect(msg.contains("--local"), "rate-limit message must mention --local offline fallback")
+
+    // 2. HTTP 429 with Retry-After must also be classified as rate limit
+    let rl429 = OPDGitHubReleaseHelper.parseRateLimit(
+        statusCode: 429,
+        headers: ["Retry-After": "120"],
+        body: nil,
+        url: OPDUpdaterConstants.githubReleasesAPI
+    )
+    expect(rl429 != nil && rl429?.retryAfterSeconds == 120, "HTTP 429 Retry-After must parse")
+    expect(rl429!.formattedMessage(nowEpoch: nowEpoch).contains("120 秒"), "HTTP 429 message must show retry-after seconds")
+
+    // 3. Non-rate-limit HTTP 403 (remaining > 0 and unrelated body) and HTTP 404 must NOT be misclassified
+    let normal403 = OPDGitHubReleaseHelper.parseRateLimit(
+        statusCode: 403,
+        headers: ["x-ratelimit-limit": "60", "x-ratelimit-remaining": "42"],
+        body: Data("{\"message\":\"Resource not accessible\"}".utf8),
+        url: OPDUpdaterConstants.githubReleasesAPI
+    )
+    expect(normal403 == nil, "non-rate-limit HTTP 403 must return nil")
+    let notFound = OPDGitHubReleaseHelper.parseRateLimit(
+        statusCode: 404,
+        headers: ["x-ratelimit-remaining": "0"],
+        body: nil,
+        url: OPDUpdaterConstants.githubReleasesAPI
+    )
+    expect(notFound == nil, "HTTP 404 must not be classified as rate limit")
+
+    // 4. Optional token header resolution (OPD_GITHUB_TOKEN > GITHUB_TOKEN > anonymous)
+    let anonHeaders = OPDGitHubReleaseHelper.apiHeaders(env: [:])
+    expect(anonHeaders["Authorization"] == nil, "anonymous env must not emit Authorization header")
+    expect(anonHeaders["Accept"] == "application/vnd.github+json", "Accept header present")
+
+    let ghHeaders = OPDGitHubReleaseHelper.apiHeaders(env: ["GITHUB_TOKEN": "  ghp_example_1  "])
+    expect(ghHeaders["Authorization"] == "Bearer ghp_example_1", "GITHUB_TOKEN trimmed into Bearer auth")
+
+    let opdHeaders = OPDGitHubReleaseHelper.apiHeaders(env: [
+        "GITHUB_TOKEN": "ghp_lower_prio",
+        "OPD_GITHUB_TOKEN": "ghp_higher_prio",
+    ])
+    expect(opdHeaders["Authorization"] == "Bearer ghp_higher_prio", "OPD_GITHUB_TOKEN takes precedence over GITHUB_TOKEN")
+
+    let blankHeaders = OPDGitHubReleaseHelper.apiHeaders(env: ["OPD_GITHUB_TOKEN": "   \n "])
+    expect(blankHeaders["Authorization"] == nil, "whitespace-only token must be ignored")
+
+    // 5. Direct release download URLs, tag validation, and /releases/latest redirect parsing
+    expect(OPDGitHubReleaseHelper.isValidReleaseTag("v0.5.2"), "v0.5.2 valid tag")
+    expect(OPDGitHubReleaseHelper.isValidReleaseTag("v0.5.2-rc1"), "v0.5.2-rc1 valid tag")
+    expect(!OPDGitHubReleaseHelper.isValidReleaseTag(""), "empty tag rejected")
+    expect(!OPDGitHubReleaseHelper.isValidReleaseTag("../v0.5.2"), "path traversal tag rejected")
+    expect(!OPDGitHubReleaseHelper.isValidReleaseTag("v0.5.2/evil"), "slash tag rejected")
+    expect(!OPDGitHubReleaseHelper.isValidReleaseTag("v0.5.2?foo=1"), "query tag rejected")
+
+    let directManifest = OPDGitHubReleaseHelper.directDownloadURL(tag: "v0.5.2", assetName: "manifest.json")
+    expect(
+        directManifest == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/manifest.json",
+        "direct download URL mismatch: \(String(describing: directManifest))"
+    )
+    expect(OPDGitHubReleaseHelper.directDownloadURL(tag: "v0.5.2", assetName: "../etc/passwd") == nil, "path traversal asset rejected")
+
+    let parsedTag = OPDGitHubReleaseHelper.parseTagFromReleaseWebURL(
+        "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2?ref=ota"
+    )
+    expect(parsedTag == "v0.5.2", "redirect URL must resolve v0.5.2, got \(String(describing: parsedTag))")
+    expect(OPDGitHubReleaseHelper.parseTagFromReleaseWebURL("https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases") == nil, "non-tag URL must return nil")
+
+    let manifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "v0.5.2",
+        components: [
+            OPDOtaComponent(id: "efi.UniXNU", espRelpath: "UniXNU.efi", stableRelpath: "UniXNU.efi", assetName: "UniXNU.efi", size: 100, sha256: "aa"),
+        ],
+        companions: [
+            OPDOtaCompanion(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "OPDTouchControl-kit.tar.zst", size: 200, sha256: "bb"),
+        ],
+        sourceBuild: OPDOtaSourceBuild(
+            sourceTarballAsset: "opd2515-source-v0.5.2.tar.gz",
+            sourceTarballSha256: "cc",
+            sourceTarballSize: 300
+        )
+    )
+    let directUrls = OPDGitHubReleaseHelper.buildDirectAssetURLs(tag: "v0.5.2", manifest: manifest)
+    expect(directUrls["UniXNU.efi"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/UniXNU.efi", "component direct URL")
+    expect(directUrls["OPDTouchControl-kit.tar.zst"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/OPDTouchControl-kit.tar.zst", "companion direct URL")
+    expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -566,6 +681,7 @@ struct OtaUpdaterSwiftTestMain {
         testDeferredCommitAndRollbackStateMachine()
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
-        print("PASS: ota_updater_swift_test (8/8 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility 100% GREEN)")
+        testGitHubRateLimitAndDirectReleaseFallback()
+        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback 100% GREEN)")
     }
 }
