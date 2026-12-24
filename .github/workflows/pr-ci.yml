@@ -7,9 +7,10 @@ name: PR Gate (Hygiene + Gate C)
 #   which are free and unmetered for public repositories (never larger runners).
 # - Fast-path split: all portable C++/C (ASan+UBSan) and Python Gate C suites run
 #   on `ubuntu-latest` (~20-30s, zero macOS runner queue). `macos-latest` runs ONLY
-#   the Swift/ObjC/macOS-only suites and ONLY when a PR touches Swift/macOS/OTA/CI
-#   files (or on manual `workflow_dispatch`), avoiding 15-minute macOS runner waits
-#   and queue contention on consecutive merges to `main`.
+#   the Swift/ObjC/macOS-only suites and ONLY when a Ready (non-draft) PR touches
+#   Swift/ObjC/OTA/macOS CI files (or a Draft PR carries the `run-macos-ci` label,
+#   or on manual `workflow_dispatch`), avoiding 15-minute macOS runner queue
+#   cancellations on Draft pushes and pure Linux/Python PRs.
 # - Restores Gate C content-hash cache via `actions/cache@v4` (every cache hit is
 #   still verified by per-suite source+header+flag SHA-256 inside preflight_audit.py).
 # - `pr-gate-summary` remains the single stable required check for branch protection.
@@ -17,6 +18,7 @@ name: PR Gate (Hygiene + Gate C)
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -136,7 +138,8 @@ jobs:
     needs: hygiene
     if: >-
       needs.hygiene.outputs.run_gate_c_macos == 'true' &&
-      github.event_name != 'push'
+      github.event_name != 'push' &&
+      (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'run-macos-ci'))
     timeout-minutes: 20
     steps:
       - name: Checkout (shallow, no persisted credentials)

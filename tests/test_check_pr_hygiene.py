@@ -97,6 +97,74 @@ sleep:1
         self.assertTrue(cph._needs_gate_c(ci_workflow))
         self.assertTrue(cph._needs_gate_c_macos(ci_workflow))
 
+        # Non-Swift/ObjC tablet scripts, plists, and pure C helpers stay on fast Linux path
+        tablet_non_macos = [
+            ("M", "tools/tablet/OPDUnlock/restore_authdb.sh"),
+            ("M", "tools/tablet/OPDTouchControl/org.unixnu.opd-touch-ui.plist"),
+            ("M", "tools/tablet/opd-hw-check.c"),
+            ("M", "tools/tablet/OPDInputMethod/default.custom.yaml"),
+        ]
+        self.assertTrue(cph._needs_gate_c(tablet_non_macos))
+        self.assertFalse(cph._needs_gate_c_macos(tablet_non_macos))
+
+        # Tablet ObjC/C++ headers included by macOS tests still run macOS Gate C
+        self.assertTrue(cph._needs_gate_c_macos([("M", "tools/tablet/OPDUnlock/OPDUnlockSystem.h")]))
+        self.assertTrue(cph._needs_gate_c_macos([("M", "tools/tablet/OPDUnlock/opd-unlockd.mm")]))
+
+        # check_pr_hygiene.py runs only on Ubuntu and its unit tests are portable
+        self.assertFalse(cph._needs_gate_c_macos([("M", "scripts/check_pr_hygiene.py")]))
+
+    def test_preflight_audit_diff_macos_routing(self) -> None:
+        changed = [
+            ("A", "scripts/extract_display_icc.py"),
+            ("A", "tests/test_display_icc_extractor.py"),
+            ("M", "scripts/preflight_audit.py"),
+        ]
+        # Fail-closed when diff is missing or empty
+        self.assertTrue(cph._needs_gate_c_macos(changed, preflight_diff=None))
+        self.assertTrue(cph._needs_gate_c_macos(changed, preflight_diff=""))
+
+        # Pure portable Python test registration in preflight_audit.py skips macOS queue
+        portable_single = (
+            "diff --git a/scripts/preflight_audit.py b/scripts/preflight_audit.py\n"
+            "@@ -1140,0 +1141,1 @@ def gate_c_host_unit_test(\n"
+            '+        ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),\n'
+        )
+        self.assertFalse(cph._needs_gate_c_macos(changed, preflight_diff=portable_single))
+
+        portable_multi = (
+            "diff --git a/scripts/preflight_audit.py b/scripts/preflight_audit.py\n"
+            "@@ -1221,0 +1222,5 @@ def gate_c_host_unit_test(\n"
+            '+        ("test_foo", "tests/test_foo.py", [\n'
+            '+            "scripts/foo.py",\n'
+            '+            "scripts/bar.py",\n'
+            '+        ]),\n'
+        )
+        self.assertFalse(cph._needs_gate_c_macos(changed, preflight_diff=portable_multi))
+
+        # Any executable code edit in preflight_audit.py fails closed to macOS
+        code_edit = (
+            "diff --git a/scripts/preflight_audit.py b/scripts/preflight_audit.py\n"
+            "@@ -960,1 +960,1 @@ def gate_c_host_unit_test(\n"
+            "-    if run_macos:\n"
+            "+    if run_macos and True:\n"
+        )
+        self.assertTrue(cph._needs_gate_c_macos(changed, preflight_diff=code_edit))
+
+        # Registering a tuple that watches a macOS/OTA script fails closed to macOS
+        ota_watched = (
+            "diff --git a/scripts/preflight_audit.py b/scripts/preflight_audit.py\n"
+            "@@ -1221,0 +1222,1 @@ def gate_c_host_unit_test(\n"
+            '+        ("test_foo", "tests/test_foo.py", ["scripts/build_ota_manifest.py"]),\n'
+        )
+        self.assertTrue(cph._needs_gate_c_macos(changed, preflight_diff=ota_watched))
+
+    def test_pr_ci_skips_macos_on_draft_and_triggers_on_ready(self) -> None:
+        wf = (ROOT / ".github/workflows/pr-ci.yml").read_text(encoding="utf-8")
+        self.assertIn("ready_for_review", wf)
+        self.assertIn("github.event.pull_request.draft != true", wf)
+        self.assertIn("run-macos-ci", wf)
+
     def test_ctl_hw_dynamic_sysctl_regex(self) -> None:
         self.assertIsNotNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("gOid.oid_parent = &sysctl__hw_children;"))
         self.assertIsNotNone(cph.RE_CTL_HW_DYNAMIC_SYSCTL.search("SYSCTL_INT(_hw, OID_AUTO, foo, CTLFLAG_RW, &v, 0, \"\");"))

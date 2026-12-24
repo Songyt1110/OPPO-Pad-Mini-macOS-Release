@@ -34,6 +34,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import companion_freshness as comp_fresh
 import prepare_esp_upgrade as peu  # reuse exact Android boot.img & FAT32 extractors
 from prepare_runtime_inputs import (
     PINNED_ROOT_CONTENT_SHA256,
@@ -541,6 +542,16 @@ def main() -> int:
     ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional open-source DarwinBoot.efi binary")
     ap.add_argument("--kernel-args", default="", help="Optional kernel boot args for source-build mode")
     ap.add_argument("--companion", action="append", default=[], help="Spec: id:bundle_id:install_path:tar_gz_or_app_dir")
+    ap.add_argument(
+        "--auto-repack-companions",
+        action="store_true",
+        help="Automatically run scripts/package_companions.sh before building public OTA assets if any companion kit is stale",
+    )
+    ap.add_argument(
+        "--allow-stale-companions",
+        action="store_true",
+        help="Skip freshness gate when bundling companion archives from releases/companion/",
+    )
     ap.add_argument("--key", type=Path, default=None, help="Offline Ed25519 private key path (never committed)")
     ap.add_argument("--out", type=Path, required=True, help="Output directory for OTA assets")
     ap.add_argument("--pack-opdpkg", action="store_true", help="Emit private local offline opd2515-<release>.opdpkg archive (local-offline-bootimg only)")
@@ -567,6 +578,39 @@ def main() -> int:
             ap.error(f"--boot-img is forbidden in compliant public mode --mode {mode} (never distribute prebuilt kernel/boot images)")
         if args.pack_opdpkg:
             ap.error(f"--pack-opdpkg is not used in --mode {mode}")
+        releases_comp_dir = (repo_root / "releases" / "companion").resolve()
+        referenced_kits: set[str] = set()
+        archive_to_kit = {
+            (repo_root / "releases" / archive_rel).resolve(): kit
+            for kit, archive_rel, _ in comp_fresh.KIT_SPECS
+        }
+        for _, _, _, src_arc in comp_specs:
+            resolved_arc = src_arc.resolve()
+            if resolved_arc in archive_to_kit:
+                referenced_kits.add(archive_to_kit[resolved_arc])
+            elif releases_comp_dir in resolved_arc.parents:
+                referenced_kits.update(kit for kit, _, _ in comp_fresh.KIT_SPECS)
+        if args.auto_repack_companions:
+            rc_sync = comp_fresh.sync_companions(
+                repo_root,
+                all_if_stale=True,
+                refresh_trust=False,
+                only_kits=None,
+            )
+            if rc_sync != 0:
+                return rc_sync
+        elif referenced_kits and not args.allow_stale_companions:
+            statuses = comp_fresh.check_companions(repo_root, only_kits=referenced_kits)
+            stale = [s for s in statuses if s.stale]
+            if stale:
+                details = "; ".join(f"{s.kit} ({s.reason})" for s in stale)
+                print(
+                    f"ERROR: Refusing to build public OTA release with stale companion kit(s): {details}\n"
+                    f"       Re-run with --auto-repack-companions, run 'bash scripts/package_companions.sh', "
+                    f"or pass --allow-stale-companions to override.",
+                    file=sys.stderr,
+                )
+                return 2
         req_content = args.required_root_content_sha256
         if req_content is None:
             req_content = PINNED_ROOT_CONTENT_SHA256 if mode == "source-build" else ""

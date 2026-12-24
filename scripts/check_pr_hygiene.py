@@ -125,6 +125,13 @@ GATE_C_EXACT = {
 GATE_C_MACOS_PREFIXES = (
     "tools/tablet/",
 )
+GATE_C_MACOS_TABLET_EXTS = {
+    ".swift",
+    ".m",
+    ".mm",
+    ".h",
+    ".hpp",
+}
 GATE_C_MACOS_EXTS = {
     ".swift",
     ".m",
@@ -133,7 +140,6 @@ GATE_C_MACOS_EXTS = {
 GATE_C_MACOS_EXACT = {
     ".github/workflows/pr-ci.yml",
     "scripts/preflight_audit.py",
-    "scripts/check_pr_hygiene.py",
     "scripts/build_ota_manifest.py",
     "scripts/ota_local_build.py",
     "scripts/prepare_esp_upgrade.py",
@@ -338,15 +344,94 @@ def _needs_gate_c(changed: list[tuple[str, str]]) -> bool:
     return False
 
 
-def _needs_gate_c_macos(changed: list[tuple[str, str]]) -> bool:
-    for _, path in changed:
-        if path in GATE_C_MACOS_EXACT:
-            return True
-        if path.endswith(".md"):
+def _path_needs_gate_c_macos(path: str) -> bool:
+    """Return True if a single repository path requires the macOS Gate C runner."""
+    if path in GATE_C_MACOS_EXACT:
+        return True
+    if path.endswith(".md"):
+        return False
+    ext = Path(path).suffix.lower()
+    if ext in GATE_C_MACOS_EXTS:
+        return True
+    if path.startswith(GATE_C_MACOS_PREFIXES):
+        return ext in GATE_C_MACOS_TABLET_EXTS
+    return False
+
+
+def _is_portable_py_suite_block(lines: list[str]) -> bool:
+    """Return True iff `lines` parse strictly as portable Python test tuple entries."""
+    meaningful = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    if not meaningful:
+        return True
+    try:
+        parsed = ast.literal_eval("[\n" + "\n".join(meaningful) + "\n]")
+    except (SyntaxError, ValueError):
+        return False
+    if not isinstance(parsed, list) or not parsed:
+        return False
+    for entry in parsed:
+        if not (isinstance(entry, tuple) and len(entry) == 3):
+            return False
+        label, test_rel, watched_rels = entry
+        if not (isinstance(label, str) and label.startswith("test_")):
+            return False
+        if not (isinstance(test_rel, str) and test_rel.startswith("tests/test_") and test_rel.endswith(".py")):
+            return False
+        if not (isinstance(watched_rels, (list, tuple)) and all(isinstance(w, str) for w in watched_rels)):
+            return False
+        for rel in (test_rel, *watched_rels):
+            if _path_needs_gate_c_macos(rel):
+                return False
+    return True
+
+
+def _preflight_diff_needs_macos(diff_text: str | None) -> bool:
+    """Fail-closed check: skip macOS CI only when preflight_audit.py diff ONLY registers portable Python tests."""
+    if not diff_text:
+        return True
+    hunks: list[tuple[list[str], list[str]]] = []
+    added: list[str] = []
+    removed: list[str] = []
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("@@ "):
+            if in_hunk:
+                hunks.append((added, removed))
+                added, removed = [], []
+            in_hunk = True
             continue
-        if path.startswith(GATE_C_MACOS_PREFIXES):
+        if not in_hunk:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+        elif line.startswith("-") and not line.startswith("---"):
+            removed.append(line[1:])
+    if in_hunk:
+        hunks.append((added, removed))
+    if not hunks:
+        return True
+
+    saw_change = False
+    for h_add, h_rem in hunks:
+        add_nonempty = [ln for ln in h_add if ln.strip() and not ln.lstrip().startswith("#")]
+        rem_nonempty = [ln for ln in h_rem if ln.strip() and not ln.lstrip().startswith("#")]
+        if add_nonempty or rem_nonempty:
+            saw_change = True
+        if not _is_portable_py_suite_block(h_add) or not _is_portable_py_suite_block(h_rem):
             return True
-        if Path(path).suffix.lower() in GATE_C_MACOS_EXTS:
+    return not saw_change
+
+
+def _needs_gate_c_macos(
+    changed: list[tuple[str, str]],
+    preflight_diff: str | None = None,
+) -> bool:
+    for _, path in changed:
+        if path == "scripts/preflight_audit.py":
+            if _preflight_diff_needs_macos(preflight_diff):
+                return True
+            continue
+        if _path_needs_gate_c_macos(path):
             return True
     return False
 
@@ -816,7 +901,15 @@ def main() -> int:
         )
 
     run_gate_c = _needs_gate_c(changed)
-    run_gate_c_macos = _needs_gate_c_macos(changed)
+    preflight_diff: str | None = None
+    if any(p == "scripts/preflight_audit.py" for _, p in changed):
+        try:
+            raw_diff = _git(repo, ["diff", "-U0", f"{args.base}..{args.head}", "--", "scripts/preflight_audit.py"])
+            assert isinstance(raw_diff, str)
+            preflight_diff = raw_diff
+        except RuntimeError:
+            preflight_diff = None
+    run_gate_c_macos = _needs_gate_c_macos(changed, preflight_diff=preflight_diff)
     probes = _suggest_probes(changed)
 
     if args.github_output is not None:
@@ -852,7 +945,11 @@ def main() -> int:
         print()
         print(f"- Changed files: `{len(changed)}`")
         if run_gate_c:
-            gate_scope = "Linux + macOS (Swift/OTA touched)" if run_gate_c_macos else "Linux fast-path only (no Swift/macOS files touched)"
+            gate_scope = (
+                "Linux + macOS (Swift/OTA touched; skipped while Draft unless labeled `run-macos-ci`)"
+                if run_gate_c_macos
+                else "Linux fast-path only (no Swift/macOS files touched)"
+            )
         else:
             gate_scope = "no (docs/non-code only)"
         print(f"- Gate C required: `{gate_scope}`")

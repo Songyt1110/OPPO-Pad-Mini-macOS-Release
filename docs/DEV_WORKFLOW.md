@@ -220,7 +220,7 @@ EOF
 | | `build_shngroot.py`、`prepare_runtime_inputs.py`、`grow_data_seed.py` | 构建 `SHNGROOT` 根盘、准备 GPU/TrustCache/Data 种子、导入现有 ESP 负载 |
 | | `build_and_audit.sh`、`pack_bootimg.py`、`patch_bootimg_args.py` | 一键 Fast-Fail Gate C + 增量编译 + APFS 打包 + 4 重审计、调整 bootimg 参数 |
 | **启动、双系统与 OTA** | `boot_macos.sh`、`extract_esp_kit.py`、`prepare_esp_upgrade.py`、`deploy_esp_kernel.sh` | 纯内存 `fastboot boot`、导出双内核 ESP 套件、双槽安全升级 |
-| | `package_companions.sh`、`ota_local_build.py`、`build_ota_manifest.py` | 发版前全量重打 `releases/companion/*.tar.zst` 与 `SHA256SUMS.txt`、平板本机免电脑双槽 OTA 构建与合规清单生成 |
+| | `package_companions.sh`、`companion_freshness.py`、`ota_local_build.py`、`build_ota_manifest.py` | 发版前随行套件自动脏检查与重打（`build_and_audit.sh` 在 Developer ID 宿主机自动触发、`build_ota_manifest.py` 与 `v*` pre-push 门禁防漏）、平板本机免电脑双槽 OTA 构建与合规清单生成 |
 | **0 按键闭环与连接** | `dev_cycle.sh`、`boot_and_probe.sh`、`reboot_to_android.sh` | 编译→0 按键重叠 `reboot gbl`→纯内存启动→声明式探针/复合套件（`--suite`/`--autoreset`）→摘要；0 按键回原厂 Android（`0x3e`） |
 | | `probe_suite.py`、`hil_queue.py`、`verify_scenario.py` | 复合探针编译与分项总结、`scripts/probes/suites/`、多 worktree 无人值守 HIL 队列、A–J 十大场景统一路由 |
 | | `hot_deploy.py`、`vm_sandbox.py`、`test_xnu_hvf.py` | L2 随行套件 `L-21` 零重启热部署、L1 Apple Silicon `tart` macOS VM 2 秒快照沙箱、L1 HVF+GDB 内核验证封装 |

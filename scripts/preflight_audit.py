@@ -1233,6 +1233,12 @@ def gate_c_host_unit_test(
     all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
 
     for py_label, test_rel, watched_rels in (
+        ("test_companion_freshness", "tests/test_companion_freshness.py", [
+            "scripts/companion_freshness.py",
+            "scripts/package_companions.sh",
+            "scripts/build_and_audit.sh",
+            "scripts/build_ota_manifest.py",
+        ]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
