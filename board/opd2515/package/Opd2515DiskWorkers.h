@@ -79,6 +79,20 @@ struct Tally {
 #include <IOKit/storage/IOStorage.h>
 
 extern "C" volatile int opd2515_disk_async_kb = 256;   // kern.opd2515.disk_async_kb
+extern "C" volatile int opd2515_disk_zero_copy = 0;    // kern.opd2515.disk_zero_copy
+extern "C" volatile uint64_t opd2515_disk_zero_count[2] = {};   // requests without a copy, requests that needed one although it was asked for
+extern "C" int opd2515_store_pages(uint64_t rel, uint32_t blocks, const uint64_t *pages, int write, int fua);
+
+// The memory of a request, one physical address per 4 KB. false: it is not made of whole pages.
+inline bool opd2515_disk_pages(IOMemoryDescriptor *buffer, uint64_t at, uint64_t bytes, uint64_t *pages) {
+    for (uint64_t done = 0u; done < bytes;) {
+        IOByteCount run = 0u;
+        const addr64_t pa = buffer->getPhysicalSegment(at + done, &run, kIOMemoryMapperNone);
+        if (pa == 0u || (pa & (opd2515_disk::kPage - 1u)) != 0u || run < opd2515_disk::kPage) return false;
+        for (uint64_t in = 0u; in + opd2515_disk::kPage <= run && done < bytes; in += opd2515_disk::kPage, done += opd2515_disk::kPage) *pages++ = pa + in;
+    }
+    return true;
+}
 
 struct Opd2515DiskWhole {
     opd2515_disk::Tally tally;

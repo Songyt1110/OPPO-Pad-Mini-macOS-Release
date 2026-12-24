@@ -236,6 +236,16 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         res = subprocess.run(["bash", "-n", str(SETUP_SH)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"setup_build.sh syntax error: {res.stderr}")
 
+    def test_scatter_list_builder_is_the_tested_one(self) -> None:
+        """The kernel carries its own copy of Opd2515UfsQueue.h; what the host test checks must be what runs."""
+        root = Path(__file__).resolve().parents[1] / "board" / "opd2515"
+        header = (root / "package" / "Opd2515UfsQueue.h").read_text(encoding="utf-8")
+        start = header.index("static inline uint32_t opd_ufs_prdt_from_pages(")
+        body = header[start:header.index("\n}\n", start) + 3]
+        patch = (root / "patches" / "xnu" / "0073-opd2515-ufs-pages.patch").read_text(encoding="utf-8")
+        added = "".join(line[1:] for line in patch.splitlines(keepends=True) if line.startswith("+") and not line.startswith("+++"))
+        self.assertIn(body, added)
+
     def test_ramblock_inline_patch_anchors_match(self) -> None:
         rb_cpp = UNIXNU_DIR / "drivers" / "RamBlock" / "NativeRamBlock.cpp"
         if not rb_cpp.is_file():

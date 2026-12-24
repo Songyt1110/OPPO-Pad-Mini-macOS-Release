@@ -38,7 +38,8 @@ extern "C" {
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 
-extern "C" volatile int opd2515_disk_async_kb;   // Opd2515DiskWorkers.h
+extern "C" volatile int opd2515_disk_async_kb, opd2515_disk_zero_copy;   // Opd2515DiskWorkers.h
+extern "C" volatile uint64_t opd2515_disk_zero_count[2];
 extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now);
 
 extern "C" {
@@ -181,6 +182,7 @@ static struct sysctl_oid       gOidSleepWakeAfter = {};
 static struct sysctl_oid       gOidSleepDepth = {};
 static struct sysctl_oid       gOidScreenWait = {};
 static struct sysctl_oid       gOidDiskAsync = {};
+static struct sysctl_oid       gOidDiskZero = {};
 static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
@@ -994,6 +996,16 @@ static int sysctlDiskAsync(struct sysctl_oid *, void *, int, struct sysctl_req *
     return 0;
 }
 
+static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = opd2515_disk_zero_copy;
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    IOLog("opd2515 disk: without a copy %d -> %d (so far %llu requests without, %llu with)\n", opd2515_disk_zero_copy, val, opd2515_disk_zero_count[0], opd2515_disk_zero_count[1]);
+    opd2515_disk_zero_copy = val;
+    return 0;
+}
+
 static int sysctlSleepDepth(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_sleep_depth(0, 0u);
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1170,6 +1182,7 @@ static void registerSysctls() {
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidSleepStatus, "sleep_status", kRoString, sysctlSleepStatus, "A", "OPD2515 platform sleep counters and last wake reason");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep, for tests: 0 off, 1 hypervisor, 2 SoC");
+    regChild(&gOidDiskZero, "disk_zero_copy", kRwIntRoot, sysctlDiskZero, "I", "1: the storage controller reads and writes the memory of a request itself; 0: through a buffer");
     regChild(&gOidDiskAsync, "disk_async_kb", kRwIntRoot, sysctlDiskAsync, "I", "Requests to the Data disk of this size (KB) and more are done by threads of their own; 0: by the caller");
     regChild(&gOidScreenWait, "screen_wait", kRwIntRoot, sysctlScreenWait, "I", "Screen state, bit 0 = off; written {state seen, ms}: wait for another one");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: run one console line (tests on battery)");

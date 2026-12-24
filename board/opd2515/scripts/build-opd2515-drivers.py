@@ -3106,7 +3106,8 @@ ram_block_patches = [
     (
         '*actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)',
         'auto runDisk = [&](auto &disk) __attribute__((noinline)) -> uint64_t {\n'
-        '      return directDiskIO(disk, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n'
+        '      uint8_t *const at = bops.zero ? reinterpret_cast<uint8_t *>(kNoStage) : buf;\n'
+        '      return directDiskIO(disk, overlay, store, at, bops.zero ? static_cast<uint32_t>(kMaxTransferBytes / 4096) : kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n'
         '    };\n'
         '    *actual = isBig ? runDisk(big)',
     ),
@@ -3123,14 +3124,41 @@ for old, new in (
     ('directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);',
      'directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited, uint64_t base);'),
     ('                                         uint64_t *waited)\n{\n', '                                         uint64_t *waited, uint64_t base)\n{\n'),
+    # Without a copy: the storage controller gets the pages of the request themselves (opd2515_store_pages). directDiskIO still decides page by
+    # page where the data is; its stage is an address nobody touches (kNoStage), and copying from or to it does nothing.
     ('    IOMemoryDescriptor *buffer;\n'
      '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }\n'
      '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }\n'
      '  } bops = {buffer};',
-     '    IOMemoryDescriptor *buffer;\n    uint64_t base;   // where in the buffer this piece of the request begins\n'
-     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(base + at, p, n); }\n'
-     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(base + at, p, n); }\n'
-     '  } bops = {buffer, base};'),
+     '    IOMemoryDescriptor *buffer;\n    uint64_t base;   // where in the buffer this piece of the request begins\n    bool zero;\n'
+     '    static bool nowhere(const void *p) { return reinterpret_cast<uintptr_t>(p) < 2u * kNoStage; }\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->readBytes(base + at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->writeBytes(base + at, p, n); }\n'
+     '  } bops = {buffer, base, false};'),
+    ('  uint8_t *buf = takeStage();\n',
+     '  uint64_t few[16], *pages = few;\n'
+     '  bops.zero = opd2515_disk_zero_copy != 0 && ((offset | bytes) & 4095) == 0 && bytes <= kMaxTransferBytes;\n'
+     '  uint8_t *buf = bops.zero && bytes <= sizeof few / sizeof few[0] * 4096 ? nullptr : takeStage();\n'
+     '  if (bops.zero) {\n'
+     '    if (buf) pages = reinterpret_cast<uint64_t *>(buf);\n'
+     '    bops.zero = opd2515_disk_pages(buffer, base, bytes, pages);\n'
+     '    if (!bops.zero && !buf) buf = takeStage();\n'
+     '    __atomic_fetch_add(&opd2515_disk_zero_count[bops.zero ? 0 : 1], 1, __ATOMIC_RELAXED);\n'
+     '  }\n'),
+    ('  StoreOps store; store.cached = writeBack;\n',
+     '  StoreOps store; store.cached = writeBack;\n'
+     '  if (bops.zero) { store.pages = pages; store.firstBlock = persist::pageBlock(overlay.pages, first); }\n'),
+    ('  if (!write && bytes > (uint64_t) kStagePages * 4096) {', '  if (!bops.zero && !write && bytes > (uint64_t) kStagePages * 4096) {'),
+    ('  giveStage(buf);\n  return *actual == bytes', '  if (buf) giveStage(buf);\n  return *actual == bytes'),
+    ('    bool cached = false;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { ',
+     '    bool cached = false;\n'
+     '    const uint64_t *pages = nullptr;   // the memory of the request, page by page; firstBlock is where its first page lies in the store\n'
+     '    uint64_t firstBlock = 0;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { if (pages) return opd2515_store_pages(b, n, pages + (b - firstBlock), 0, 0) != 0; '),
+    ('    bool write(uint64_t b, uint32_t n, const void *s) { return cached',
+     '    bool write(uint64_t b, uint32_t n, const void *s) { if (pages) return opd2515_store_pages(b, n, pages + (b - firstBlock), 1, cached ? 0 : 1) != 0; return cached'),
+    ('  static constexpr unsigned kReadExtra = 3;', '  static constexpr uint64_t kNoStage = 16ull << 20;   // no kernel address is this low\n  static constexpr unsigned kReadExtra = 3;'),
 ):
     require(ram_block_patched.count(old) == 1, f'NativeRamBlock directReadWrite anchor changed: {old[:60]!r}')
     ram_block_patched = ram_block_patched.replace(old, new)

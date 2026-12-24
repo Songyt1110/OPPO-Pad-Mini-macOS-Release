@@ -319,6 +319,39 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+// The entries, walked byte by byte, must name the same memory as the list of pages, whatever the pages look like.
+void testScatterListFromPages() {
+    uint64_t pages[64];
+    uint32_t words[4 * OPD_UFS_PRDT_MAX];
+    uint32_t seed = 7u;
+    for (int round = 0; round < 2000; ++round) {
+        const uint32_t blocks = 1u + (seed >> 8) % 64u;
+        for (uint32_t i = 0; i < blocks; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            const bool next = i != 0u && (seed >> 16) % 4u != 0u;   // mostly neighbours, as with 16 KB pages
+            pages[i] = next ? pages[i - 1] + 4096u : (0x880000000ull + (static_cast<uint64_t>(seed >> 4) << 12));
+        }
+        const uint32_t n = opd_ufs_prdt_from_pages(pages, blocks, words, OPD_UFS_PRDT_MAX);
+        assert(n >= 1u && n <= blocks);
+        uint32_t at = 0u;
+        for (uint32_t e = 0; e < n; ++e) {
+            const uint64_t pa = words[4 * e] | (static_cast<uint64_t>(words[4 * e + 1]) << 32);
+            const uint32_t bytes = words[4 * e + 3] + 1u;
+            assert(words[4 * e + 2] == 0u && bytes % 4096u == 0u && bytes <= 262144u);
+            for (uint32_t b = 0; b < bytes; b += 4096u) { assert(at < blocks && pages[at] == pa + b); ++at; }
+        }
+        assert(at == blocks);
+    }
+    for (uint32_t i = 0; i < 64u; ++i) pages[i] = 0x900000000ull + i * 4096ull;
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 1u && words[3] == 0x3ffffu);
+    pages[5] += 512u;                                                       // not a whole page
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 0u);
+    for (uint32_t i = 0; i < 64u; ++i) pages[i] = 0x900000000ull + i * 8192ull;
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, 63u) == 0u);          // no room
+    pages[3] = 0u;                                                          // no memory behind it
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +359,7 @@ int main() {
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
-    std::printf("PASS: ufs_queue_host_test (4/4 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testScatterListFromPages();
+    std::printf("PASS: ufs_queue_host_test (5/5 suites: scatter list from pages, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }

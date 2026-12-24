@@ -38,7 +38,9 @@ struct sm8845_ufs_run {   // the same in bsd/dev/sm8845_ufs.c
     uint64_t lba;
     uint32_t blocks;
     void *dst;
+    const uint64_t *pages;   // instead of dst: one physical address per 4 KB
 };
+int sm8845_ufs_write_pages(uint64_t lba, uint32_t count, const uint64_t *pages, int fua);
 int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
 void sm8845_usbcon_printf(const char *fmt, ...);
 int sm8845_ufs_gpt_verify(void);
@@ -143,7 +145,7 @@ __attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfs
         for (uint32_t i = 0; i < n; ++i) {
             if (!runs[i].dst || !runs[i].blocks || runs[i].rel >= gDataStore.openBlocks ||
                 runs[i].blocks > gDataStore.openBlocks - runs[i].rel) return 0;
-            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst};
+            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst, nullptr};
         }
         if (sm8845_ufs_read_runs(out, n) != 0) return 0;   // the commands of one call are in flight together
         runs += n;
@@ -166,6 +168,15 @@ __attribute__((visibility("hidden"))) int native_ufs_store_write_cached(uint64_t
         return 0;
     }
     return sm8845_ufs_write_blocks(gDataStore.openFirst + rel, blocks, src, 0) == 0 ? 1 : 0;
+}
+
+// Straight between the storage and the pages of a request, given as one physical address per 4 KB block. Nothing is copied.
+__attribute__((visibility("hidden"))) int opd2515_store_pages(uint64_t rel, uint32_t blocks, const uint64_t *pages, int write, int fua) {
+    const uint32_t mode = __atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE);
+    if (!mode || (write && mode != 2) || !pages || !blocks || rel >= gDataStore.openBlocks || blocks > gDataStore.openBlocks - rel) return 0;
+    if (write) return sm8845_ufs_write_pages(gDataStore.openFirst + rel, blocks, pages, fua) == 0 ? 1 : 0;
+    const sm8845_ufs_run run = {gDataStore.openFirst + rel, blocks, nullptr, pages};
+    return sm8845_ufs_read_runs(&run, 1u) == 0 ? 1 : 0;
 }
 
 __attribute__((visibility("hidden"))) int native_ufs_store_sync(void) {

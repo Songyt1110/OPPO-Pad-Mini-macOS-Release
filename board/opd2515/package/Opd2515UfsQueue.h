@@ -79,6 +79,26 @@ static inline uint32_t opd_ufs_utrd_dw7(uint32_t prdt_entries) {
     return ((OPD_UFS_UCD_PRDT_OFF / 4u) << 16) | (prdt_entries & 0xffffu);
 }
 
+/*
+ * The scatter list for memory given as one physical address per 4 KB block. Neighbours become one entry, at most 256 KB each (the count field
+ * has 18 bits). Four words an entry: address low, address high, 0, bytes - 1. Returns the entries, 0 when they do not fit or a page is not aligned.
+ */
+static inline uint32_t opd_ufs_prdt_from_pages(const uint64_t *pages, uint32_t blocks, uint32_t *words, uint32_t max_entries) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < blocks;) {
+        uint32_t run = 1u;
+        while (i + run < blocks && run < 64u && pages[i + run] == pages[i] + (uint64_t)run * OPD_UFS_BLOCK_SIZE) ++run;
+        if (n == max_entries || pages[i] == 0u || (pages[i] & (OPD_UFS_BLOCK_SIZE - 1u)) != 0u) return 0u;
+        words[4u * n + 0u] = (uint32_t)pages[i];
+        words[4u * n + 1u] = (uint32_t)(pages[i] >> 32);
+        words[4u * n + 2u] = 0u;
+        words[4u * n + 3u] = run * OPD_UFS_BLOCK_SIZE - 1u;
+        ++n;
+        i += run;
+    }
+    return n;
+}
+
 static inline uint16_t opd_ufs_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
