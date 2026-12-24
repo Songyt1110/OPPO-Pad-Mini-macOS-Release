@@ -13,14 +13,17 @@ namespace opd2515_aks {
 enum : uint32_t {
     kSwitchTokens = 1,    // calls 74..78, 84, 85, and kSwitchDiskKey
     kSwitchProofs = 2,    // call 75 tells AppleCredentialManager
+    kSwitchState = 4,     // call 142
     kSwitchDiskKey = 16,  // only /defaults/no-effaceable-storage, which apfs.kext needs to read a key bag written with it
-    kSwitchAll = 19,
+    kSwitchAll = 23,
 };
+constexpr uint32_t kCallExtendedState = 17, kCallInternalState = 142;
 
 // The switch that a call hangs on; 0 for the calls the old driver answers.
 static inline uint32_t switchOf(uint32_t selector) {
     switch (selector) {
     case 74: case 75: case 76: case 77: case 78: case 84: case 85: return kSwitchTokens;
+    case kCallInternalState: return kSwitchState;
     default: return 0;
     }
 }

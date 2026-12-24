@@ -182,7 +182,7 @@ static void proofs() {
 static void switches() {
     unsigned on = 0;
     for (uint32_t i = 0; i < 300; ++i) on += switchOf(i) != 0;
-    assert(on == 7 && !switchOf(142) && !switchOf(43) && !switchOf(150) && !switchOf(17));
+    assert(on == 8 && switchOf(142) == kSwitchState && !switchOf(43) && !switchOf(150) && !switchOf(17));
     const char *id = "A0A1A2A3-A4A5-A6A7-A8A9-AAABACADAEAF";
     UserRule rule{};
     char out[kRuleText];

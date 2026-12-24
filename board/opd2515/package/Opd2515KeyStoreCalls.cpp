@@ -6,6 +6,7 @@
 // is switched off (the default) comes back unchanged and gets the answer it always had.
 //   74..78, 84, 85   SecureToken: checking and changing a password (Opd2515KeyStoreToken.h)
 //   75 with context  the same check for a dialog that asks for an administrator
+//   142              internal state, for holders of com.apple.keystore.info: the answer of call 17
 //   sudo sysctl kern.opd2515_aks_calls=<bits>, kern.opd2515_aks_user=<rule> (Opd2515KeyStoreSwitch.h), kern.opd2515_aks_state
 // Passwords and keys live in one heap block for the time of a call and are never logged.
 // The kernel side follows drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), PR
@@ -403,6 +404,11 @@ uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, I
     if (!needs) return selector;
     const uint32_t calls = __atomic_load_n(&gAks.calls, __ATOMIC_ACQUIRE);
     if (!(calls & needs)) { bump(gAks.glue.off); return selector; }
+    if (selector == kCallInternalState) {
+        if (!entitled("com.apple.keystore.info")) { bump(gAks.glue.noEntitlement); *rc = kNotEntitled; return kAnswered; }
+        if (args->scalarInputCount != 1 || !args->scalarInput) { bump(gAks.glue.badShape); *rc = kIOReturnBadArgument; return kAnswered; }
+        return kCallExtendedState;
+    }
     *rc = tokenRequest(selector, args, calls);
     return kAnswered;
 }
