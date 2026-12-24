@@ -117,6 +117,15 @@ static void testModeAndCable() {
     // the same cable with a plug that heats up: 1.2 V over 1.6 A = 750 mOhm
     for (int i = 0; i < 9; ++i) assert(!bad.add(9640, 8440, 1600));
     assert(bad.add(9640, 8440, 1600) && bad.mohm == 750 && bad.worse() && bad.limitMa() == 0);
+    // Averages as measured one after the other with that cable, at the 480 step: the current does not go up and down with them.
+    Impedance edge;
+    const uint32_t seen[] = {477, 480, 473, 479, 481, 471, 478}, want[] = {2000, 1700, 1700, 1700, 1700, 1700, 1700};
+    for (int k = 0; k < 7; ++k) {
+        for (int i = 0; i < 10; ++i) (void)edge.add(8400 + seen[k] * 2, 8400, 2000);
+        assert(edge.mohm == seen[k] && edge.limitMa() == want[k]);
+    }
+    for (int i = 0; i < 10; ++i) (void)edge.add(8400 + 455 * 2, 8400, 2000);
+    assert(edge.limitMa() == 2000);
     // a good way that goes from 100 to 200 is still a good way
     Impedance ok;
     for (int i = 0; i < 10; ++i) (void)ok.add(8700, 8500, 2000);

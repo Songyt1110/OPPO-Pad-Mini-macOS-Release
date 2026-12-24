@@ -211,7 +211,8 @@ inline uint32_t impedanceLimitMa(uint32_t mohm) {
 
 // A plug that gets hot gets worse: half as much again as at the start ends the session, whatever the table says.
 struct Impedance {
-    uint32_t sum = 0u, n = 0u, mohm = 0u, first = 0u;
+    static constexpr uint32_t kBackMohm = 20u;    // a higher current again only when the way is better by so much: at a step the average jumps by 10
+    uint32_t sum = 0u, n = 0u, mohm = 0u, first = 0u, allowed = kImpedanceFreeMa;
     // True when a new average is there.
     bool add(uint32_t sourceMv, uint32_t pumpMv, uint32_t ma) {
         if (ma < kImpedanceFromMa) return false;
@@ -220,10 +221,13 @@ struct Impedance {
         mohm = sum / n;
         sum = n = 0u;
         if (first == 0u) first = mohm;
+        const uint32_t now = impedanceLimitMa(mohm), careful = impedanceLimitMa(mohm + kBackMohm);
+        if (now < allowed) allowed = now;
+        else if (careful > allowed) allowed = careful;
         return true;
     }
     bool worse() const { return mohm >= 250u && mohm > first + first / 2u; }
-    uint32_t limitMa() const { return worse() ? 0u : impedanceLimitMa(mohm); }
+    uint32_t limitMa() const { return worse() ? 0u : allowed; }
 };
 
 }  // namespace opd2515_ufcs
