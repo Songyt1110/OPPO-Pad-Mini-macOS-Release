@@ -110,6 +110,8 @@ volatile int32_t  gPollSays;     // what ended the wait: 1 key, 2 the key could 
 volatile uint32_t gPollMs = kPollMs, gPollFixed;   // now, and set by hand (0 = automatic)
 volatile uint32_t gAlarmS;       // wake by the PMIC's clock alarm after so many seconds (tests)
 volatile int32_t  gAlarmRc = 1;
+volatile uint32_t gLongestS = 7200u;   // no sleep is longer: the tablet looks after its battery level and its mail, then sleeps again (0 = no limit)
+volatile uint32_t gLongestOurs;
 
 // ---- How deep the boot core waits ----
 constexpr uint32_t kStates[4] = {0u, 0x00000004u, 0x01000054u, 0x0200b354u};   // idle-states of the live device tree
@@ -533,6 +535,7 @@ void goDown(void) {
     __atomic_fetch_add(&gWillSleep, 1u, __ATOMIC_RELAXED);
     gEntriesBefore = armcpu_sleep_stats.entries;
     gDispRc[0] = gDispOff && gDepth == 3u && !gVotesByHand ? opd2515_dpu_power_save() : 1;
+    if (gLongestS != 0u && armcpu_sleep_wake_after(0, 0u) == 0u) { (void)armcpu_sleep_wake_after(1, gLongestS); gLongestOurs = 1u; }
     fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     (void)armcpu_sleep_register_poll(poll, gPollMs);
@@ -559,6 +562,7 @@ void comeUp(const char *how) {
     __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gPoweredOn, 1u, __ATOMIC_RELAXED);
     guardOff();
+    if (gLongestOurs != 0u) { gLongestOurs = 0u; (void)armcpu_sleep_wake_after(1, 0u); }
     gDispRc[1] = gDispRc[0] == 0 ? opd2515_dpu_power_back() : 1;
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
@@ -818,6 +822,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "drain") == 0) {   // the battery in the last sleep
         sm8845_usbcon_printf("\r\n[slp] drain: %u readings, %u different, %u uV, rc=%d\r\n", gDrain.n, gDrain.changes, gDrain.uv, gDrain.rc);
         for (uint32_t k = 0; k < 3u; ++k) sm8845_usbcon_printf("[slp] drain %u: average %d/100 steps (%d..%d)\r\n", k, drainAverage(k), gDrain.min[k], gDrain.max[k]);
+    } else if (strcmp(what, "longest") == 0) {   // slp longest [seconds]: every sleep ends after this time at the latest, 0 = no limit
+        if (a[0]) gLongestS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
+        sm8845_usbcon_printf("\r\n[slp] longest sleep: %u s\r\n", gLongestS);
     } else if (strcmp(what, "alarm") == 0) {   // slp alarm [seconds]: the PMIC's clock ends the next sleeps, 0 = off
         if (a[0]) gAlarmS = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         sm8845_usbcon_printf("\r\n[slp] alarm: %u s, last rc=%d\r\n", gAlarmS, gAlarmRc);
@@ -948,6 +955,7 @@ extern "C" void opd2515_sleep_init(void) {
         uint32_t park = 0u;
         if (PE_parse_boot_argn("opd-sleep-gpu", &park, sizeof(park))) gGpuPark = park & 1u;
         if (PE_parse_boot_argn("opd-sleep-disp", &park, sizeof(park))) gDispOff = park & 1u;
+        if (PE_parse_boot_argn("opd-sleep-longest", &park, sizeof(park))) gLongestS = park;
         if (opd2515_ufs_park_init() != 0) gUfsGroups = 0u;
         gCmdCall = thread_call_allocate(runCmd, nullptr);
         if (gCmdCall) { sm8845_usbcon_register_cmd(cmdSlp); opd2515_cmd_note(cmdSlp); }

@@ -721,6 +721,10 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     gDdr.lastUfsOps = ufsOps;
     Opd2515GpuTelemetry gt = {};
     opd2515_gpu_get_telemetry(&gt);
+    // Dark the governor ticks far less often: two quiet ticks are enough there, 40 of them kept the memory high for seconds.
+    if (gDdr.autoSt.downStreak != 0u && opd2515_buttons_is_screen_off() != 0) {
+        gDdr.autoSt.downStreak = static_cast<uint16_t>(kDdrCpuCfg.downStreakTicks - 1u);
+    }
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
                                                    uiActive, ufsActive, inputActive);

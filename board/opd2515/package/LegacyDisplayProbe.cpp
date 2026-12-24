@@ -39,6 +39,7 @@ extern "C" void opd2515_dpu_get_telemetry(Opd2515DpuTelemetry *out);
 extern "C" volatile uint32_t native_legacy_scan_return[3];
 extern "C" volatile uint32_t native_legacy_frame_lag[8];
 extern "C" volatile uint32_t native_legacy_swap_timeouts;
+extern "C" { volatile uint32_t opd2515_fb_swaps_gone; }   // frames whose request the family had dropped already
 extern "C" volatile uint32_t native_legacy_swap_rejected_count;
 extern "C" volatile uint32_t opd2515_fb_perf_active;
 extern "C" volatile uint64_t opd2515_last_hid_inject_us;
@@ -733,7 +734,7 @@ static void fbPerfDump() {
     sm8845_usbcon_printf(
         "\r\n[fb] perf: active=%u win=%llums flips=%u distinct=%u distinct_fps=%u.%u intf=%u fps=%u.%u "
         "frame_p50_ms=%u.%02u frame_p95_ms=%u.%02u fps_p99_ms=%u.%02u idle_gaps=%u jank12ms=%u jank16ms=%u "
-        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p95_ms=%u.%02u scan_ovl=%u drop=%u cb3_fsr=0x%x\r\n",
+        "lag_late=%u fence_max_us=%u latch_max_us=%u in2photon_p95_ms=%u.%02u scan_ovl=%u drop=%u gone=%u cb3_fsr=0x%x\r\n",
         __atomic_load_n(&opd2515_fb_perf_active, __ATOMIC_RELAXED),
         (unsigned long long)winMs, gFbPerf.flips, gFbPerf.distinct, dfps10 / 10u, dfps10 % 10u,
         intfDelta, fps10 / 10u, fps10 % 10u,
@@ -743,7 +744,7 @@ static void fbPerfDump() {
         gFbPerf.idleGaps, gFbPerf.jank12ms, gFbPerf.jank16ms,
         lagLate, gFbPerf.fenceMaxUs, gFbPerf.latchMaxUs,
         in2p95Us / 1000u, (in2p95Us % 1000u) / 10u,
-        scanOvl, dropCnt, dt.cb3Fsr);
+        scanOvl, dropCnt, opd2515_fb_swaps_gone, dt.cb3Fsr);
 }
 
 } // namespace

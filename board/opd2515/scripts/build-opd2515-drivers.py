@@ -1863,6 +1863,32 @@ nld_patches = [
         'extern uint32_t opd2515_gpu_frame_fence(uint32_t now,uint32_t seen);\n'
         'extern void opd2515_gpu_note_frame(uint64_t at);\n',
     ),
+    # A frame whose request the family has already dropped (WindowServer restart, power change) can never be retired: without this the
+    # latch stayed set and no later frame was shown until a client gave up waiting after 5 s.
+    (
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n',
+        '    bool swapGone(const OriginalLegacySwapRequest *request) {\n'
+        '        if(!request || pendingSwapRequest()==request)return false;\n'
+        '        opd2515_fb_swaps_gone=opd2515_fb_swaps_gone+1;\n'
+        '        return true;\n'
+        '    }\n'
+        '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n',
+    ),
+    (
+        '        if(!retireSwap(request,true,confirmedTime))return;\n'
+        '        if(confirmedTime)lastIdlePaceAbs=confirmedTime;',
+        '        if(!retireSwap(request,true,confirmedTime) && !swapGone(request))return;\n'
+        '        if(confirmedTime)lastIdlePaceAbs=confirmedTime;',
+    ),
+    (
+        '        if(!retireSwap(request,force,confirmedTime))return;',
+        '        if(!retireSwap(request,force,confirmedTime) && !swapGone(request))return;',
+    ),
+    (
+        'extern void opd2515_gpu_note_frame(uint64_t at);\n',
+        'extern void opd2515_gpu_note_frame(uint64_t at);\n'
+        'extern volatile uint32_t opd2515_fb_swaps_gone;\n',
+    ),
 ]
 nld_patched = nld_orig
 for old, new in nld_patches:

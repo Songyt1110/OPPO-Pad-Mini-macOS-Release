@@ -299,7 +299,11 @@ void bgMonitorThread(void *, wait_result_t) {
 
         const BgWatchdogAction act = bgWatchdogStep(gBg.wdog, pid > 1, up);
         if (act == kBgWdogConfirm) {
-            (void)doConfirmHealthy("WindowServer-alive");
+            // One failed write would count this good start as a failed one, and two of those switch to the stable system.
+            for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
+                gBg.wdog.confirmed = false;
+                IOSleep(2000);
+            }
             break;
         }
         if (act == kBgWdogDone) {
