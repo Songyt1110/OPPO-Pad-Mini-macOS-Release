@@ -30,6 +30,7 @@
 #include "Opd2515ChargeGuard.h"
 extern "C" int sm8845_ufs_reset_now(void);
 extern "C" void sm8845_ufs_link_lost(void);
+extern "C" void opd2515_dpu_set_panel_sleep(int sleep);
 extern "C" int sm8845_ufs_gone(void);   // the storage was given up; nothing but a restart brings it back
 // slp trim: supplies that are given back for a deep sleep, one bit per step, off until each is measured and shown to come back. Android's board holds
 // none of them asleep: 1 = Bluetooth's, 2 = the microphone's (BOB1, after a recording), 4 = Bluetooth rests before the votes are written.
@@ -611,6 +612,7 @@ uint32_t gEntriesSeen;    // the last sleep whose end comeUp() has dealt with
 bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the root domain's thread, the late check from another
     for (uint32_t t = 0u; __atomic_exchange_n(&gWaking, 1u, __ATOMIC_SEQ_CST) != 0u; t += 10u) {
         if (t >= ms) return false;
+        guardPing();
         IOSleep(10);
     }
     return true;
@@ -665,7 +667,9 @@ void displayLost(void *, wait_result_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     const IOPMDriverAssertionID awake = root ? root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn, root, "opd2515 display lost") : 0;
     IOSleep(5000);   // the rest of the wake
+    const bool gone = (opd2515_dpu_rest_state() & 2u) != 0u;
     if (opd2515_dpu_power_back() >= 0) {
+        if (gone && opd2515_buttons_is_screen_off() == 0) opd2515_dpu_set_panel_sleep(0);   // the key's own try found no display
         if (root) root->releasePMAssertion(awake);
         thread_terminate(current_thread());
         return;
@@ -690,8 +694,10 @@ void comeUp(const char *how) {
         const bool missed = entries != gEntriesSeen && armcpu_sleep_stats.last_reason == kReasonSource && gPollSays != OpdPmicAlarm && gPollSays != kSaysAgain;
         gEntriesSeen = entries;
         IOPMrootDomain *domain = IOService::getPMRootDomain();
-        if (missed && domain) domain->requestUserActive(domain, "opd2515 power key");
-        if (missed) opd2515_buttons_wake_by_power();
+        const bool plug = gPollSays == OpdPmicPlug;
+        if (missed && domain) domain->requestUserActive(domain, plug ? "opd2515 charger" : "opd2515 power key");
+        if (missed && plug) { opd2515_battery_look_for_plug(); opd2515_buttons_show_plug(); }
+        else if (missed) opd2515_buttons_wake_by_power();
         wakingGive();
         return;
     }

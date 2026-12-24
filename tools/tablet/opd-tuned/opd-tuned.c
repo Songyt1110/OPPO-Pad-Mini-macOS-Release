@@ -214,13 +214,13 @@ static void energy(void) {
 
 static void ask(uint64_t state) {
     const unsigned mode = state & 15u;
-    if ((state & ~0x11fULL) != 0 || (state & 0x100u) == 0 || mode > 2u) return;
+    if ((state & ~0x13fULL) != 0 || (state & 0x100u) == 0 || mode > 2u) return;
     const char digit[2] = { (char)('0' + mode), 0 };
-    char *argv[] = { "pmset", (state & 0x10u) ? "-c" : "-b", "powermode", (char *)(uintptr_t)digit, NULL }, *env[] = { NULL };
+    char *argv[] = { "pmset", (state & 0x20u) ? "-a" : (state & 0x10u) ? "-c" : "-b", "powermode", (char *)(uintptr_t)digit, NULL }, *env[] = { NULL };
     pid_t pid = 0;
     int st = 0;
     if (posix_spawn(&pid, "/usr/bin/pmset", NULL, NULL, argv, env) == 0) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    say((state & 0x10u) ? "asked for energy mode, adapter:" : "asked for energy mode, battery:", mode, st == 0 ? "" : ": pmset refused");
+    say((state & 0x20u) ? "asked for energy mode, both:" : (state & 0x10u) ? "asked for energy mode, adapter:" : "asked for energy mode, battery:", mode, st == 0 ? "" : ": pmset refused");
     energy();
 }
 

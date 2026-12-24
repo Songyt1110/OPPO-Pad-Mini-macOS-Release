@@ -898,6 +898,51 @@ void test_requests_never_keep_the_worker_awake_for_nothing() {
     assert(opd_bt_work_waits(&idle, 12u, false) && !opd_bt_work_waits(&idle, 12u, true) && !opd_bt_work_waits(&idle, 0u, false));
 }
 
+// Without any random address in the controller, advertising would go out under the tablet's public address: nothing is advertised then.
+void test_madv_never_with_the_public_address() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+    uint8_t connCmd[29] = { 0x01, 0x0d, 0x20, 0x19 };
+    assert(opd_bt_process_host_pkt(&e, connCmd, sizeof(connCmd), 102u, EmitLog::emit, &host));
+    uint8_t connCs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20 };
+    opd_bt_process_chip_pkt(&e, connCs, sizeof(connCs), 103u, EmitLog::emit, &host);
+    assert(e.le_conn_creating && e.hw_rand_addr_valid == 0u);
+    uint8_t cr1[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc1 };
+    uint8_t dat1[10] = { 0x01, 0x4b, 0xfd, 0x06, 1u, 4u, 0x03, 0xff, 0x4c, 0x00 };
+    uint8_t en1[6] = { 0x01, 0x4d, 0xfd, 0x02, 1u, 1u };
+    (void)opd_bt_process_host_pkt(&e, cr1, sizeof(cr1), 104u, EmitLog::emit, &host);
+    (void)opd_bt_process_host_pkt(&e, dat1, sizeof(dat1), 105u, EmitLog::emit, &host);
+    (void)opd_bt_process_host_pkt(&e, en1, sizeof(en1), 106u, EmitLog::emit, &host);
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+    for (uint32_t now = 110u; now < 3000u; now += 10u) {
+        opd_bt_engine_tick(&e, now, EmitLog::emit, &host);
+        while (opd_bt_pop_chip_cmd(&e, now, cmd, &clen)) assert(opd_bt_rd16(cmd + 1u) != 0x2006u && !(opd_bt_rd16(cmd + 1u) == 0x200au && cmd[4] != 0u));
+    }
+}
+
+// The answer to "scan" gets lost: a new address from the host must not wait for it for good.
+void test_lost_scan_answer_holds_nothing_back() {
+    OpdBtEngine e;
+    opd_bt_engine_init(&e);
+    EmitLog host;
+    uint8_t scanOn[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x01 };
+    assert(opd_bt_process_host_pkt(&e, scanOn, sizeof(scanOn), 100u, EmitLog::emit, &host));
+    uint8_t addr[10] = { 0x01, 0x05, 0x20, 0x06, 1, 2, 3, 4, 5, 0xc6 };
+    uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
+    uint32_t clen = 0u;
+    for (uint32_t now = 110u; now < 700u; now += 10u) { opd_bt_engine_tick(&e, now, EmitLog::emit, &host); (void)opd_bt_pop_chip_cmd(&e, now, cmd, &clen); }
+    (void)opd_bt_process_host_pkt(&e, addr, sizeof(addr), 700u, EmitLog::emit, &host);
+    bool done = false;
+    for (uint32_t now = 710u; now < 6000u && !done; now += 10u) {
+        opd_bt_engine_tick(&e, now, EmitLog::emit, &host);
+        (void)opd_bt_pop_chip_cmd(&e, now, cmd, &clen);
+        done = !opd_bt_host_cmd_deferred(&e);
+    }
+    assert(done);
+}
+
 void test_host_rand_addr_and_madv_during_conn() {
     OpdBtEngine e;
     opd_bt_engine_init(&e);
@@ -923,7 +968,10 @@ void test_host_rand_addr_and_madv_during_conn() {
     assert(e.le_conn_creating);
 
     // 2. Multi-Adv MUST NOT freeze while le_conn_creating == true!
-    //    First set matching hw_rand_addr before 0x200D, or test madv slot programming without 0x2005 collision
+    //    The controller has an address already, another one than the set's: it stays until the connection attempt has ended.
+    const uint8_t anAddress[6] = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0xc6u};
+    std::memcpy(e.hw_rand_addr, anAddress, 6u);
+    e.hw_rand_addr_valid = 1u;
     uint8_t cr1[11] = { 0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc1 };
     assert(!opd_bt_process_host_pkt(&e, cr1, sizeof(cr1), 104u, EmitLog::emit, &host));
     uint8_t dat1[10] = { 0x01, 0x4b, 0xfd, 0x06, 1u, 4u, 0x03, 0xff, 0x4c, 0x00 };
@@ -1612,6 +1660,8 @@ int main() {
     test_legacy_le_refused_reset();
 
     test_host_rand_addr_and_madv_during_conn();
+    test_madv_never_with_the_public_address();
+    test_lost_scan_answer_holds_nothing_back();
     test_rlist_translation_and_serialization();
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();

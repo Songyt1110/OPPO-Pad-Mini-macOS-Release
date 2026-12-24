@@ -1558,6 +1558,11 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
     if (e->host_cmd_inflight_cnt > 0u && (uint32_t)(now_ms - e->host_cmd_inflight_ms) >= 500u) {
         e->host_cmd_inflight_cnt = 0u;
     }
+    /* A lost answer to 0x200C: without this every later command that waits for a quiet moment would wait for good. A late answer still counts. */
+    if (e->host_scan_q_cnt > 0u && (uint32_t)(now_ms - e->host_cmd_inflight_ms) >= 1500u) {
+        e->host_scan_q_cnt = 0u;
+        e->host_scan_q_bits = 0u;
+    }
     if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) >= 500u) {
         uint16_t expired_op = e->intern_inflight_op;
         e->intern_inflight_op = 0u;
@@ -1676,6 +1681,7 @@ static inline void opd_bt_madv_program_slot(OpdBtEngine *e, int slot_idx) {
         if (e->le_conn_creating) {
             /* Do not send 0x2005 while 0x200D is active (WCN7750 rejects 0x0C); sync when 0x200D finishes. */
             e->madv_need_addr_sync = 1u;
+            if (!e->hw_rand_addr_valid) return;   /* or it would be advertised under the tablet's public address */
         } else {
             if (e->hw_le_scan_on) {
                 const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };

@@ -61,13 +61,35 @@ int main() {
             if (w.lowRate && !low) low = at - 5000u;
             changes += w.lowRate != was; was = w.lowRate;
         }
-        assert(low >= kLowRateAfterMs && low < 2600u && changes == 1u && w.lowRate);
+        assert(low >= kLowRateAfterMs && low < 2600u && changes == (fps == 60u ? 3u : 1u) && w.lowRate);   // 60: one look at the full rate
         // One late picture is no reason to leave.
         uint32_t base = (at - 5000u) * fps / 1000u;
         for (uint32_t i = 0; i < 100u; ++i, at += 12u) { w = step(z, at, (at - 5000u) * fps / 1000u - (i > 50u ? 1u : 0u), kNever, false); assert(w.lowRate); }
         (void)base;
         // A touch: the full rate at once, and for as long as there is input.
         for (uint32_t i = 0; i < 200u; ++i, at += 12u) { w = step(z, at, (at - 5000u) * fps / 1000u, (i % 80u) * 12u, false); assert(!w.lowRate); }
+    }
+    {   // A game that managed 60 for a while and could do 120 later: at 60 Hz the panel shows it no more than 60, only a look at the full rate tells.
+        State g{}; Want v{}; uint32_t now = 1000u, shown = 0u, due = 0u, lowMs = 0u, lateLow = 0u;
+        for (uint32_t i = 0; i < 20000u; ++i, now += 5u) {
+            const uint32_t wants = now < 6000u ? 60u : 120u, fps = v.lowRate && wants > 60u ? 60u : wants;
+            due += 5u * fps;
+            if (due >= 1000u) { due -= 1000u; ++shown; }
+            v = step(g, now, shown, kNever, false);
+            if (v.lowRate) { lowMs += 5u; if (now > 12000u) lateLow += 5u; }
+        }
+        assert(lowMs > 1000u && lateLow == 0u);
+    }
+    {   // A real film of 60: the looks get rare, over two minutes less than a tenth of the time is spent at the full rate.
+        State g{}; Want v{}; uint32_t now = 1000u, shown = 0u, due = 0u, full = 0u, changes = 0u; bool was = false;
+        for (uint32_t i = 0; i < 48000u; ++i, now += 5u) {
+            due += 5u * 60u;
+            if (due >= 1000u) { due -= 1000u; ++shown; }
+            v = step(g, now, shown, kNever, false);
+            if (!v.lowRate) full += 5u;
+            changes += v.lowRate != was; was = v.lowRate;
+        }
+        assert(full < 24000u && changes >= 5u && changes <= 14u);
     }
     {   // Something else moves on top of a film of 30: the full rate within a few ticks.
         State z{}; uint32_t at = 5000u, n30 = 0u;

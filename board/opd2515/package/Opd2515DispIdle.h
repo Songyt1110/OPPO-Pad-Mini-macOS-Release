@@ -20,6 +20,8 @@ constexpr uint32_t kWindowMs       = 100u;   // animation = this many flips insi
 constexpr uint32_t kAnimFlips      = 3u;
 constexpr uint32_t kFilmWindowMs   = 500u;   // a film = this rate in each of kFilmWindows windows
 constexpr uint32_t kFilmWindows    = 3u;
+constexpr uint32_t kFilmLook      = 10u;    // at 60 Hz nothing can show more than 60: after this many windows a look at the full rate, then after twice as many ...
+constexpr uint32_t kFilmLookMost  = 160u;   // ... up to this
 constexpr uint32_t kFilmOverFlips  = 6u;     // this many flips in kWindowMs are more than a film of 30 a second
 constexpr uint32_t kAutorefEnable  = 0x80000000u;
 
@@ -46,6 +48,7 @@ struct State {
     uint32_t lastAnimMs;
     uint32_t filmStartMs, filmFlips;
     uint32_t film, filmSeen;   // the rate of the last window and how many windows in a row had it
+    uint32_t filmLook;         // the next look; 0 = no steady film yet
     bool     filmMissed;
     bool     init;
     bool     lowRate;
@@ -93,6 +96,12 @@ inline Want step(State &s, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs, 
     }
     const bool input = inputAgoMs < kInputActiveMs;
     if (input) s.filmSeen = 0u;
+    if (input || s.film != 60u) s.filmLook = 0u;
+    else if (s.filmLook == 0u && s.filmSeen >= kFilmWindows) s.filmLook = kFilmLook;
+    else if (s.filmLook != 0u && s.filmSeen >= kFilmWindows + s.filmLook) {   // a game in a heavy scene looks the same: does it want more by now?
+        s.filmSeen = 0u;
+        s.filmLook = s.filmLook * 2u < kFilmLookMost ? s.filmLook * 2u : kFilmLookMost;
+    }
     if (s.filmSeen >= kFilmWindows && inputAgoMs >= kLowRateAfterMs) s.lowRate = true;
     else if (input || s.lastAnimMs == nowMs) s.lowRate = false;
     else if (inputAgoMs >= kLowRateAfterMs && nowMs - s.lastAnimMs >= kLowRateAfterMs) s.lowRate = true;

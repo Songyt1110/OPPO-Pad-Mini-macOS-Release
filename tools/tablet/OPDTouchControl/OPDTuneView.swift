@@ -121,15 +121,20 @@ final class OPDTuneStore: ObservableObject {
     func resetAll() {
         values = [:]
         write()
-        setEnergy(.stock, adapter: false)
-        setEnergy(.stock, adapter: true)
+        energyBattery = .stock
+        sendEnergy(0x120)   // both in one: the state belongs to the name, a second one would replace the first
+        energyAdapter = .stock
     }
 
     func setEnergy(_ mode: EnergyMode, adapter: Bool) {
         if adapter { energyAdapter = mode } else { energyBattery = mode }
+        sendEnergy(UInt64(0x100 | (adapter ? 0x10 : 0) | mode.rawValue))
+    }
+
+    private func sendEnergy(_ state: UInt64) {
         var token: Int32 = 0
         guard notify_register_check("org.unixnu.opd.energy", &token) == NOTIFY_STATUS_OK else { return }
-        notify_set_state(token, UInt64(0x100 | (adapter ? 0x10 : 0) | mode.rawValue))
+        notify_set_state(token, state)
         notify_post("org.unixnu.opd.energy")
         // The state must still be there when opd-tuned looks.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
