@@ -446,6 +446,8 @@ struct AfState {
     uint32_t    moveErr;
     uint32_t    parkErr;
     uint32_t    refused;   // codes outside the range
+    af::AfMode   mode;     // "cam af on|once"; stays over streams
+    af::AfSearch search;
 };
 
 struct CamState {
@@ -1517,9 +1519,48 @@ void queueSlotToWmLocked(uint32_t excludeSlot, uint32_t keepRecent, uint32_t fra
     mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
 }
 
+// Needs gC.lock. False also when the motor failed, which ends autofocus until it is switched on again.
+bool afRunningLocked() {
+    if (gC.af.mode == af::kAfOff || !gC.st.active || gC.st.stopReq || !gC.st.sensorStreaming ||
+        gC.st.cam != kCamRear) return false;
+    if (gC.af.motorOn) return true;
+    if (!afMotorOnLocked()) {
+        gC.af.mode = af::kAfOff;
+        sm8845_usbcon_printf("[cam] af: motor does not answer, autofocus off\r\n");
+        return false;
+    }
+    af::beginSearch(&gC.af.search, gC.af.range, gC.af.mode, gC.af.pos);
+    return true;
+}
+
+// Autofocus for one published frame. The measurement runs without the lock.
+__attribute__((noinline))
+void afOnFrame(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, bool exposureSteady) {
+    IOLockLock(gC.lock);
+    const bool want = afRunningLocked() && af::needsFrame(&gC.af.search);
+    IOLockUnlock(gC.lock);
+    if (!want) return;
+
+    const af::AfMeasure m = af::measureSharpness(frame, w, h, stride, black);
+
+    IOLockLock(gC.lock);
+    if (afRunningLocked()) {
+        const int32_t dac = af::onMeasure(&gC.af.search, m, exposureSteady);
+        if (dac >= 0 && !afMoveLocked(static_cast<uint32_t>(dac))) {
+            gC.af.mode = af::kAfOff;
+            afMotorParkLocked();
+            sm8845_usbcon_printf("[cam] af: move to %d failed, autofocus off\r\n", dac);
+        } else if (gC.af.search.mode == af::kAfOff) {
+            gC.af.mode = af::kAfOff;       // "once" is done; the lens stays where it is
+        }
+    }
+    IOLockUnlock(gC.lock);
+}
+
 __attribute__((noinline))
 void streamWorkerThread(void *, wait_result_t) {
     uint32_t aeCounter = 0u;
+    uint32_t aeMovedAt = 0u;
     uint64_t lastActivityNs = nowNs();
     uint64_t lastDoneNs = 0ULL;
     for (;;) {
@@ -1645,13 +1686,16 @@ void streamWorkerThread(void *, wait_result_t) {
         gC.st.lastFrameNs         = nowNs();
         (void)smmuReadFsrLocked();
         updateShmHeaderLocked();
+        const bool afOn   = (cam == kCamRear) && gC.af.mode != af::kAfOff;
+        const bool aeHeld = afOn && gC.af.motorOn && af::holdsExposure(gC.af.search);
         IOLockWakeup(gC.lock, &gC.st.waitToken, false);
         IOLockUnlock(gC.lock);
 
         // Run ultra-fast subsampled AE (<0.05 ms) AFTER userspace is already debayering this frame!
-        if (doAe) {
+        if (doAe && !aeHeld) {
             const uint32_t gMean8 = measureRaw10GreenMean8(slotPtr, w, h, strd, bl);
             if (stepAutoExposure(&newExp, &newGain, vts, gMean8)) {
+                aeMovedAt = aeCounter;
                 IOLockLock(gC.lock);
                 if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
                     if (applySensorExpGainLocked(cam, newExp, newGain, false)) {
@@ -1662,6 +1706,8 @@ void streamWorkerThread(void *, wait_result_t) {
                 IOLockUnlock(gC.lock);
             }
         }
+        // Steady: the exposure was looked at since its last change (every 8th frame) and left alone.
+        if (afOn) afOnFrame(slotPtr, w, h, strd, bl, aeCounter - aeMovedAt >= 8u);
     }
 }
 
@@ -2066,6 +2112,7 @@ bool afProbeLocked() {
 
 __attribute__((noinline))
 bool afManualMoveLocked(uint32_t dac) {
+    gC.af.mode = af::kAfOff;
     if (!afMotorOnLocked()) {
         sm8845_usbcon_printf("[cam] af pos: motor does not answer\r\n");
         return false;
@@ -2114,17 +2161,33 @@ void cmdCamAfLocked(const char *arg) {
             powerDownSensorLocked(kCamRear);
         }
         sm8845_usbcon_printf("[cam] af %s: %s, pwr=%u\r\n", probe ? "probe" : "pos", ok ? "OK" : "FAIL", gC.pwrMask);
-    } else if (strcmp(arg, "park") == 0) {
+    } else if (strcmp(arg, "park") == 0 || strcmp(arg, "off") == 0) {
+        gC.af.mode = af::kAfOff;
         afMotorParkLocked();
-        sm8845_usbcon_printf("[cam] af park: motor off, parkErr=%u pwr=%u\r\n", gC.af.parkErr, gC.pwrMask);
+        sm8845_usbcon_printf("[cam] af %s: motor off, parkErr=%u pwr=%u\r\n", arg, gC.af.parkErr, gC.pwrMask);
+    } else if (strcmp(arg, "on") == 0 || strcmp(arg, "once") == 0) {
+        gC.af.mode = (arg[2] == '\0') ? af::kAfOn : af::kAfOnce;
+        if (gC.af.motorOn) af::beginSearch(&gC.af.search, gC.af.range, gC.af.mode, gC.af.pos);
+        sm8845_usbcon_printf("[cam] af %s: %s\r\n", arg,
+                             (powered && gC.st.active) ? "running" : "starts with the next rear stream");
     } else if (*arg == '\0') {
         sm8845_usbcon_printf(
             "[cam] af: motor=%u pos=%u range=%u..%u(%s) moves=%u errors: cal=%u init=%u move=%u park=%u refused=%u\r\n",
             gC.af.motorOn ? 1u : 0u, gC.af.pos, gC.af.range.lo, gC.af.range.hi,
             gC.af.range.calibrated ? "calibrated" : "stock default", gC.af.moves,
             gC.af.calErr, gC.af.initErr, gC.af.moveErr, gC.af.parkErr, gC.af.refused);
+        const af::AfSearch &s = gC.af.search;
+        sm8845_usbcon_printf(
+            "[cam] af: mode=%u phase=%u focused=%u sharp=%u ref=%u sweeps=%u found=%u flat=%u disturbed=%u dark=%u\r\n",
+            gC.af.mode, s.phase, s.focused ? 1u : 0u, s.last, s.ref, s.sweeps, s.found, s.flat, s.disturbed, s.gaveUp);
+        for (uint32_t i = 0u; i < s.coarseN; ++i) {
+            sm8845_usbcon_printf("[cam] af walk 1: %u -> %u\r\n", af::detail::coarsePos(s, i), s.coarse[i]);
+        }
+        for (uint32_t i = 0u; i < s.fineN; ++i) {
+            sm8845_usbcon_printf("[cam] af walk 2: %u -> %u\r\n", s.first + i * af::fineStep(s), s.fine[i]);
+        }
     } else {
-        sm8845_usbcon_printf("[cam] usage: cam af [probe|pos <0..1023>|park]\r\n");
+        sm8845_usbcon_printf("[cam] usage: cam af [on|off|once|probe|pos <0..1023>|park]\r\n");
     }
 }
 
@@ -2240,7 +2303,7 @@ int cmdCam(const char *line) {
         }
         sm8845_usbcon_printf("[cam] vtsOverride=%d\r\n", gC.vtsOverride);
     } else {
-        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|af [probe|pos <n>|park]|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
+        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|af [on|off|once|probe|pos <n>|park]|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
     }
     IOLockUnlock(gC.lock);
     return 1;

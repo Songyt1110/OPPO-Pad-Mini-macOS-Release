@@ -2,10 +2,13 @@
 // Host test of Opd2515CameraAf.h: focus motor of the rear camera.
 // Expected values are from stock OPD2515_16.0.8.310(CN01), not from the header: file offsets are in
 // com.qti.sensormodule.ivymain.bin, addresses in camera.qcom.core.so (CamX).
+// The search runs against a small optical model: packed BGGR10 frames of a scene whose blur follows the lens.
 #include "../board/opd2515/package/Opd2515CameraAf.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace opd2515_cam_af;
 
@@ -107,15 +110,276 @@ static void testParse() {
     }
 }
 
+// ---- Sharpness ----
+constexpr uint32_t kW = 480u, kH = 360u, kStride = 608u, kBlack = 64u;   // 600 bytes of pixels, padded rows
+
+static void putPixel(std::vector<uint8_t> &f, uint32_t x, uint32_t y, uint32_t v) {
+    uint8_t *g = f.data() + y * kStride + (x / 4u) * 5u;
+    const uint32_t lane = x & 3u;
+    g[lane] = static_cast<uint8_t>(v >> 2);
+    g[4] = static_cast<uint8_t>((g[4] & ~(3u << (2u * lane))) | ((v & 3u) << (2u * lane)));
+}
+
+static AfMeasure stripes(uint32_t a, uint32_t b, bool onlyOutside) {
+    std::vector<uint8_t> f(kStride * kH, 0u);
+    for (uint32_t y = 0; y < kH; ++y) for (uint32_t x = 0; x < kW; ++x) {
+        const bool middle = x >= kW / 3u && x < kW * 2u / 3u && y >= kH / 3u && y < kH * 2u / 3u;
+        putPixel(f, x, y, (onlyOutside && middle) ? a : ((x & 2u) ? b : a));
+    }
+    return measureSharpness(f.data(), kW, kH, kStride, kBlack);
+}
+
+static void testSharpness() {
+    // Greens 264 and 164 side by side over black 64: mean 150, difference 100, sums all equal:
+    // 100^2 * 65536 / 150^2 = 29127.1
+    AfMeasure m = stripes(264, 164, false);
+    EXPECT_EQ(m.mean, 150);
+    EXPECT_EQ(m.sharp, 29127);
+    // Twice the light, same scene: 200^2 * 65536 / 300^2, the same number
+    m = stripes(464, 264, false);
+    EXPECT_EQ(m.mean, 300);
+    EXPECT_EQ(m.sharp, 29127);
+    // Only the middle counts; an even area has no sharpness; no light, no number
+    EXPECT_EQ(stripes(264, 164, true).sharp, 0);
+    EXPECT_EQ(stripes(300, 300, false).sharp, 0);
+    m = stripes(60, 40, false);
+    EXPECT_EQ(m.sharp, 0);
+    EXPECT_EQ(m.mean, 0);
+    EXPECT_EQ(measureSharpness(nullptr, kW, kH, kStride, kBlack).sharp, 0);
+}
+
+// ---- Search against the model ----
+struct Sim {
+    AfSearch s = {};
+    double focus = 240.0;       // code at which the scene is sharp
+    double contrast = 1.0;      // 0: a white wall
+    double light = 1.0;
+    uint32_t lens = 0u;         // where the motor stands
+    uint32_t shown = 0u;        // where it stood when the frame being read out was exposed
+    uint32_t seed = 1u, scene = 7u;
+    uint32_t frames = 0u, moves = 0u, outside = 0u, held = 0u;
+    std::vector<uint8_t> f = std::vector<uint8_t>(kStride * kH, 0u);
+
+    uint32_t rnd() { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7fffu; }
+
+    void render(uint32_t at) {
+        // Bars of irregular width, blurred by a box that grows by one pixel each 12 codes away from the focus.
+        double bar[kW + 1], sum[kW + 2];
+        uint32_t q = scene, left = 0u;
+        double v = 0.0;
+        for (uint32_t x = 0; x <= kW; ++x) {
+            if (left == 0u) { q = q * 1103515245u + 12345u; left = 5u + ((q >> 16) % 17u); v = ((q >> 8) & 0xffu) / 255.0; }
+            --left;
+            bar[x] = v;
+        }
+        sum[0] = 0.0;
+        for (uint32_t x = 0; x <= kW; ++x) sum[x + 1] = sum[x] + bar[x];
+        const double r = 0.8 + std::fabs(static_cast<double>(at) - focus) / 12.0;
+        const auto upTo = [&](double x) {
+            if (x < 0.0) x = 0.0;
+            if (x > kW) x = kW;
+            const uint32_t i = static_cast<uint32_t>(x);
+            return sum[i] + (x - i) * bar[i < kW ? i : kW];
+        };
+        double row[kW];
+        for (uint32_t x = 0; x < kW; ++x) {
+            const double blurred = (upTo(x + 0.5 + r) - upTo(x + 0.5 - r)) / (2.0 * r);
+            row[x] = 220.0 * light * (1.0 + contrast * (blurred - 0.5));
+        }
+        for (uint32_t y = kH / 3u; y < kH * 2u / 3u; y += 4u) for (uint32_t x = 1u; x < kW; x += 2u) {
+            const double n = (static_cast<double>(rnd() % 7u) - 3.0) * std::sqrt(light);
+            const double p = kBlack + row[x] + n;
+            putPixel(f, x, y, p < 0.0 ? 0u : (p > 1023.0 ? 1023u : static_cast<uint32_t>(p)));
+        }
+    }
+
+    void frame(bool exposureSteady = true) {
+        ++frames;
+        if (holdsExposure(s)) ++held;
+        const uint32_t exposedAt = shown;
+        shown = lens;                       // the next frame is exposed from now on
+        if (!needsFrame(&s)) return;
+        render(exposedAt);
+        const int32_t dac = onMeasure(&s, measureSharpness(f.data(), kW, kH, kStride, kBlack), exposureSteady);
+        if (dac < 0) return;
+        ++moves;
+        if (!dacInRange(s.range, static_cast<uint32_t>(dac))) ++outside;
+        lens = static_cast<uint32_t>(dac);
+    }
+    void run(uint32_t n) { while (n--) frame(); }
+    uint32_t runUntil(uint8_t phase, uint32_t most) {
+        uint32_t n = 0u;
+        while (s.phase != phase && n < most) { frame(); ++n; }
+        return n;
+    }
+    double off() const { return std::fabs(static_cast<double>(lens) - focus); }
+};
+
+static const AfRange kCal = { 95u, 460u, 150u, true };
+
+static void testFindsFocus() {
+    // Half a fine step is about 4 codes; the lens must be nearer than one fine step wherever the subject is.
+    static const AfRange ranges[] = { kDefaultRange, kCal };
+    for (const AfRange &range : ranges) {
+        for (uint32_t at = range.lo + 8u; at + 8u <= range.hi; at += 23u) {
+            Sim sim;
+            sim.focus = at;
+            sim.scene = at;
+            beginSearch(&sim.s, range, kAfOn, 0u);
+            const uint32_t n = sim.runUntil(kAfHold, 200u);
+            EXPECT_EQ(sim.s.phase, kAfHold);
+            EXPECT_TRUE(sim.s.focused);
+            EXPECT_TRUE(n < 90u);
+            EXPECT_EQ(sim.outside, 0);
+            if (sim.off() > 6.0) {
+                std::fprintf(stderr, "FAIL: focus at %u, lens at %u\n", at, sim.lens);
+                ++gFail;
+            }
+            const uint32_t moved = sim.moves;
+            sim.run(600u);                  // 20 s of the same scene: no pumping
+            EXPECT_EQ(sim.moves, moved);
+            EXPECT_EQ(sim.s.sweeps, 1);
+        }
+    }
+}
+
+static void testNothingToFocusOn() {
+    Sim wall;
+    wall.contrast = 0.0;
+    beginSearch(&wall.s, kCal, kAfOn, 0u);
+    wall.run(150u);
+    EXPECT_EQ(wall.s.phase, kAfHold);
+    EXPECT_TRUE(!wall.s.focused);
+    EXPECT_EQ(wall.s.flat, 1);
+    EXPECT_EQ(wall.lens, 150);              // the code for 5 m
+    wall.run(900u);
+    EXPECT_EQ(wall.s.sweeps, 1);
+
+    Sim night;
+    night.light = 0.04;                     // 9 of 1023 above black
+    beginSearch(&night.s, kCal, kAfOn, 0u);
+    night.run(600u);
+    EXPECT_EQ(night.moves, 0);
+    beginSearch(&night.s, kCal, kAfOnce, 0u);
+    night.run(100u);
+    EXPECT_EQ(night.moves, 0);
+    EXPECT_EQ(night.s.gaveUp, 1);
+    EXPECT_EQ(night.s.mode, kAfOff);
+}
+
+static void testSceneChanges() {
+    Sim sim;
+    sim.focus = 130.0;
+    beginSearch(&sim.s, kDefaultRange, kAfOn, 0u);
+    sim.runUntil(kAfHold, 200u);
+    EXPECT_TRUE(sim.off() <= 6.0);
+
+    // A hand for half a second (15 frames, at most 4 looks): the lens stays
+    const uint32_t moved = sim.moves;
+    sim.focus = 420.0; sim.run(15u);
+    sim.focus = 130.0; sim.run(300u);
+    EXPECT_EQ(sim.moves, moved);
+    // Nor do several short ones add up
+    for (int i = 0; i < 6; ++i) {
+        sim.focus = 420.0; sim.run(10u);
+        sim.focus = 130.0; sim.run(40u);
+    }
+    EXPECT_EQ(sim.moves, moved);
+
+    // Something near, and it stays: one new search, focused again
+    sim.focus = 400.0;
+    sim.run(200u);
+    EXPECT_EQ(sim.s.phase, kAfHold);
+    EXPECT_EQ(sim.s.sweeps, 2);
+    EXPECT_TRUE(sim.off() <= 6.0);
+    sim.run(600u);
+    EXPECT_EQ(sim.s.sweeps, 2);
+
+    // Light alone (the exposure has not followed yet) is no reason to move
+    const uint32_t still = sim.moves;
+    sim.light = 0.6; sim.run(200u);
+    EXPECT_EQ(sim.moves, still);
+}
+
+static void testLightDuringTheWalk() {
+    Sim sim;
+    beginSearch(&sim.s, kDefaultRange, kAfOn, 0u);
+    sim.runUntil(kAfCoarse, 50u);
+    sim.run(9u);
+    sim.light = 2.0;
+    sim.run(200u);
+    EXPECT_EQ(sim.s.disturbed, 1);
+    EXPECT_EQ(sim.s.sweeps, 2);
+    EXPECT_EQ(sim.s.phase, kAfHold);
+    EXPECT_TRUE(sim.s.focused && sim.off() <= 6.0);
+
+    // The scene moves between the walks and the last look: search again
+    Sim late;
+    late.focus = 120.0;
+    beginSearch(&late.s, kDefaultRange, kAfOn, 0u);
+    late.runUntil(kAfFinal, 200u);
+    late.focus = 380.0;
+    late.runUntil(kAfHold, 200u);
+    EXPECT_EQ(late.s.disturbed, 1);
+    EXPECT_TRUE(late.s.focused && late.off() <= 6.0);
+
+    // Light that never rests ends the search at the far code, not in an endless one
+    Sim disco;
+    beginSearch(&disco.s, kCal, kAfOn, 0u);
+    for (uint32_t i = 0; i < 400u && disco.s.phase != kAfHold; ++i) {
+        disco.light = (i / 12u) % 2u ? 2.0 : 0.7;
+        disco.frame();
+    }
+    EXPECT_EQ(disco.s.phase, kAfHold);
+    EXPECT_TRUE(!disco.s.focused);
+    EXPECT_EQ(disco.s.disturbed, kAfTries);
+    EXPECT_EQ(disco.lens, 150);
+}
+
+static void testOnceAndExposure() {
+    // Not before the exposure rests, and the exposure is only held during the walk
+    Sim sim;
+    beginSearch(&sim.s, kDefaultRange, kAfOn, 0u);
+    for (int i = 0; i < 100; ++i) sim.frame(false);
+    EXPECT_EQ(sim.moves, 0);
+    EXPECT_EQ(sim.held, 0);
+    sim.runUntil(kAfHold, 200u);
+    EXPECT_TRUE(sim.held > 10u);
+    EXPECT_TRUE(!holdsExposure(sim.s));
+
+    // Once: one search, then the lens stays, whatever comes
+    Sim once;
+    once.focus = 300.0;
+    beginSearch(&once.s, kDefaultRange, kAfOnce, 0u);
+    once.runUntil(kAfIdle, 200u);
+    EXPECT_EQ(once.s.mode, kAfOff);
+    EXPECT_TRUE(once.s.focused && once.off() <= 6.0);
+    const uint32_t moved = once.moves;
+    once.focus = 80.0;
+    once.run(300u);
+    EXPECT_EQ(once.moves, moved);
+
+    Sim off;
+    beginSearch(&off.s, kDefaultRange, kAfOff, 0u);
+    off.run(100u);
+    EXPECT_EQ(off.moves, 0);
+}
+
 int main() {
     testMotorCommandsAreStock();
     testRange();
     testPark();
     testParse();
+    testSharpness();
+    testFindsFocus();
+    testNothingToFocusOn();
+    testSceneChanges();
+    testLightDuringTheWalk();
+    testOnceAndExposure();
     if (gFail != 0) {
         std::fprintf(stderr, "camera_af_host_test: %d failure(s)\n", gFail);
         return 1;
     }
-    std::printf("camera_af_host_test: ALL PASSED (motor commands, range, calibration, parking)\n");
+    std::printf("camera_af_host_test: ALL PASSED (motor commands, range, calibration, parking, sharpness, search)\n");
     return 0;
 }
