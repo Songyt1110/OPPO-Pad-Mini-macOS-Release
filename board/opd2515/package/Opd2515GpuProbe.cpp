@@ -4201,12 +4201,13 @@ void gpuUnpark() {
 volatile uint32_t gHangMs = 6000u;      // so long without any progress; 0 = only reported, as before
 volatile uint32_t gHangWant = 0u;       // console: 1 = queue a job that never ends
 volatile uint32_t gHangReplay = 1u;     // 0 = everything counts as done, as before
-volatile uint32_t gHangEarly = 0u;      // 1 = also a hang: 1.5 s without progress while nothing behind the command processor works
+volatile uint32_t gHangEarly = 0u;      // 1 = also a hang: 1.5 s without progress while nothing behind the command processor works; 2 = only count
 volatile uint32_t gHangTell = 0u;       // 1 = GetStatus tells the program that hung about a fault
 uint32_t gHangSeen = 0u, gHangLostJobs = 0u, gHangLastMs = 0u, gHangRepeated = 0u, gHangBegan = 0u;
 opd2515_gpu_jobs::Watch gHangWatch = {};
 
-// Does anything behind the command processor work: shaders, rasterizer, caches? 1 yes, 0 no, -1 not to be read now.
+// Does anything behind the command processor work: shaders, rasterizer, caches? 1 yes, 0 no, -1 not to be read now. Takes the lock of the
+// ring and may wait for the GMU with it: asked only with `gpu hang early 1|2`.
 int gpuShading() {
     constexpr uint32_t kGpuBusyIgnAhbCp = 1u << 22;     // RBBM_STATUS of the A8xx (Mesa, a6xx.xml)
     int busy = -1;
@@ -4221,7 +4222,7 @@ bool gpuStuck() {
     uint64_t ns = 0ULL;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return opd2515_gpu_jobs::stuck(gHangWatch, __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE), gFenceView[kFenceOff / 4u], gFenceView[0],
-                                   ns / NSEC_PER_MSEC, gHangMs, gHangEarly != 0u, gpuShading);
+                                   ns / NSEC_PER_MSEC, gHangMs, gHangEarly, gpuShading);
 }
 
 // gSubmitLock and gSpaceLock held, the GPU stands still: who has to go, and who runs again.
@@ -4291,7 +4292,7 @@ void gpuRestartStuck(uint32_t fsr) {
     IOSleep(3);
     parkDown();
     if (__atomic_load_n(&gGpuAcdQmpOk, __ATOMIC_ACQUIRE) != 0u) (void)sendAopAcdQmp(false);
-    __atomic_store_n(&gParkState, 2u, __ATOMIC_SEQ_CST);
+    // gParkState stays 1 until gpuUnpark() makes it 3: with 2 a sleep that begins now would take the GPU for off while it comes up again.
     gpuPlanRestart(retired, issued);
     IOLockUnlock(gSpaceLock);
     // Up to here everything is over. With jobs to run again the GPU itself brings the lost one's number back, as its first fence; the other
@@ -5762,12 +5763,12 @@ static int opd2515GpuUsbconCmd(const char *line) {
         if (strcmp(a, "test") == 0) __atomic_store_n(&gHangWant, 1u, __ATOMIC_RELEASE);
         else if (*a >= '0' && *a <= '9') gHangMs = static_cast<uint32_t>(strtoul(a, nullptr, 0));
         else if (strcmp(a, "replay 0") == 0 || strcmp(a, "replay 1") == 0) gHangReplay = static_cast<uint32_t>(a[7] - '0');
-        else if (strcmp(a, "early 0") == 0 || strcmp(a, "early 1") == 0) gHangEarly = static_cast<uint32_t>(a[6] - '0');
+        else if (strncmp(a, "early ", 6) == 0 && a[6] >= '0' && a[6] <= '2' && a[7] == '\0') gHangEarly = static_cast<uint32_t>(a[6] - '0');
         else if (strcmp(a, "tell 0") == 0 || strcmp(a, "tell 1") == 0) gHangTell = static_cast<uint32_t>(a[5] - '0');
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
         sm8845_usbcon_printf("\r\n[gpu] hang: limit=%u ms seen=%u jobs lost=%u last restart took %u ms, done=%u failed=%u\r\n", gHangMs, gHangSeen, gHangLostJobs,
                              gHangLastMs, gRestartDone, gRestartLost);
-        sm8845_usbcon_printf("[gpu] hang: replay=%u (run again %u, not written down %u, refused %u) early=%u (after 1 s: shaders busy %u, idle %u) tell=%u\r\n",
+        sm8845_usbcon_printf("[gpu] hang: replay=%u (run again %u, not written down %u, refused %u) early=%u (0 off, 1 on, 2 count; after 1 s: shaders busy %u, idle %u) tell=%u\r\n",
                              gHangReplay, gHangRepeated, gJobs ? gJobs->missed : ~0u, gHangRefused, gHangEarly, gHangWatch.sawBusy, gHangWatch.sawIdle, gHangTell);
         return 1;
     }

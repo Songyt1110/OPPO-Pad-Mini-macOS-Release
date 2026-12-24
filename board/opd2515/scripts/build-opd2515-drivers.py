@@ -2745,6 +2745,7 @@ surf_imports = {
     '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
     '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
     '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
+    '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
     '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
     '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
     '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,

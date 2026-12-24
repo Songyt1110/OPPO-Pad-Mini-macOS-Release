@@ -25,7 +25,7 @@
 
 namespace opd2515_gpu_jobs {
 
-constexpr uint32_t kJobs = 256u, kIbs = 2048u;      // powers of two; the ring holds about 130 jobs or 2000 command buffers
+constexpr uint32_t kJobs = 256u, kIbs = 2048u;      // powers of two; the ring holds at most 210 jobs or 1916 command buffers
 constexpr uint32_t kNobody = 0xffffffffu;           // a job of the driver itself
 
 struct Ib { uint64_t at; uint32_t dwords, unused; };
@@ -85,7 +85,11 @@ struct Plan {
 constexpr uint32_t jobWords(uint32_t ibs) { return 16u + 4u * ibs + 45u; }
 constexpr uint32_t kFenceWords = 13u;
 
-// The job behind this fence if it is to run again; nullptr: only its number goes onto the ring.
+// The job behind this fence if it is to run again; nullptr: only its number goes onto the ring. That is also what a fence without a job
+// in the journal gets, as the driver's own have none: a program's job that could not be written down would be lost alone, not take all
+// others with it. It should not happen: the smallest job takes 39 of the ring's 8192 words and one with 128 command buffers 547, so the
+// ring is full before the journal is. (Not counted: the few words the command processor has read ahead of the job it stands in, whose
+// room is free again.) `missed` tells.
 inline const Job *repeats(const Journal &j, const Plan &p, uint32_t fence) {
     const Job *const job = fence == p.hung ? nullptr : find(j, fence);
     return job != nullptr && job->space != p.space ? job : nullptr;
@@ -138,10 +142,12 @@ inline void strike(Strikes &s, uint64_t nowNs) {
 inline bool refused(const Strikes &s, bool compositor) { return !compositor && s.inARow >= kMostHangs; }
 
 // ---- is it a hang? ----
-// No fence and no step in the ring for limitMs. With `early`, much sooner when nothing behind the command processor works: it waits for
+// No fence and no step in the ring for limitMs. With kLookAct much sooner, when nothing behind the command processor works: it waits for
 // something that does not come. A long computation keeps the shaders busy. shading(): 1 busy, 0 not, -1 cannot be read now; asked a
-// second after the last progress and every half second from then on.
+// second after the last progress and every half second from then on, but never with kLookNever: the question holds up everybody who has
+// a job for the ring.
 constexpr uint32_t kLookMs = 1000u, kLookAgainMs = 500u;
+enum : uint32_t { kLookNever = 0u, kLookAct = 1u, kLookCount = 2u };       // kLookCount: only for the status line
 struct Watch {
     uint32_t fence, rptr;
     uint64_t sinceMs, lookedMs;     // 0: nothing is on its way
@@ -149,7 +155,7 @@ struct Watch {
     uint32_t sawBusy, sawIdle;      // for the status line
 };
 template <class Shading>
-bool stuck(Watch &w, uint32_t issued, uint32_t retired, uint32_t rptr, uint64_t nowMs, uint32_t limitMs, bool early, Shading shading) {
+bool stuck(Watch &w, uint32_t issued, uint32_t retired, uint32_t rptr, uint64_t nowMs, uint32_t limitMs, uint32_t look, Shading shading) {
     if (issued == retired || retired != w.fence || rptr != w.rptr || w.sinceMs == 0ULL) {
         w.fence = retired;
         w.rptr = rptr;
@@ -161,13 +167,13 @@ bool stuck(Watch &w, uint32_t issued, uint32_t retired, uint32_t rptr, uint64_t 
     const uint64_t still = nowMs - w.sinceMs;
     if (limitMs == 0u) return false;
     if (still >= limitMs) return true;
-    if (still < kLookMs || (w.lookedMs != 0ULL && nowMs - w.lookedMs < kLookAgainMs)) return false;
+    if (look == kLookNever || still < kLookMs || (w.lookedMs != 0ULL && nowMs - w.lookedMs < kLookAgainMs)) return false;
     w.lookedMs = nowMs;
     const int busy = shading();
     if (busy > 0) w.sawBusy = w.sawBusy + 1u;
     if (busy == 0) w.sawIdle = w.sawIdle + 1u;
     w.idle = busy == 0 ? w.idle + 1u : 0u;
-    return early && w.idle >= 2u;
+    return look == kLookAct && w.idle >= 2u;
 }
 
 }  // namespace opd2515_gpu_jobs

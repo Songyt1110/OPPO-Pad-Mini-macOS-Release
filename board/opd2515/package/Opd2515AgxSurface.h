@@ -16,7 +16,7 @@
  *     (IOSurfaceSetPurgeable: Empty, then NonVolatile);
  *   - a submission that wrote the surface notes its fence here and makes the cache the current one, before it returns to its
  *     program;
- *   - the control function waits for that fence, at most a second (50 ms in the compositor), and never takes a lock of the driver.
+ *   - the control function waits for that fence, at most 250 ms (50 ms in the compositor), and never takes a lock of the driver.
  *
  * Who counts as the last writer: ONLY an access with both bits, read and write (3). Write without read (2) means "may be written":
  * the client's residency sets name what shaders can reach, not what they write, and the kernel cleans and invalidates the CPU's
@@ -25,6 +25,11 @@
  * Order of the two sides, without a common lock. The driver: note the fence, full barrier, look whether the cache is the current
  * one, make it so if not. The lock: take the current one off (under the surface's lock), full barrier, read the fence. So either
  * the lock sees the fence, or the driver sees that its cache was taken off and puts it back for the next lock.
+ *
+ * How long: whoever comes to a surface while somebody waits for it sleeps in IOSurface until that wait is over, with no limit of its
+ * own. So the compositor's 50 ms hold only together with everybody's limit: 250 + 50 ms behind one program that waits. A program that
+ * reads back a job which takes longer gets its lock after 250 ms with the picture not finished, as it always did before the driver had
+ * caches (`late` counts them). Who wants the end of a long job waits for the command buffer; that wait has no such limit.
  *
  * Learnt from the OnePlus Pad 2 Pro port, github.com/yzddmr6/onepluspad-2pro-macos, commits 0bc4e3660 and 14e60b833 (MIT): the
  * device cache as the place for this, the control function's operations and their meaning, the trap with a cache that is not
@@ -57,6 +62,25 @@ inline bool parseName(const char *text, uint32_t bytes, uint32_t *id) {
     *id = v;
     return v != 0u;
 }
+
+// The number could be any surface's: the import must be that surface's own memory, from its first page on and not longer than it.
+constexpr uint64_t kPageBytes = 4096u;
+struct Span { uint64_t first, last, bytes; };       // the first and the last page's physical address; bytes 0: nothing
+// at(offset): the physical address there, 0 = none. bytes: whole pages.
+template <class At> Span spanOf(uint64_t bytes, At at) {
+    if (bytes < kPageBytes || (bytes & (kPageBytes - 1u)) != 0u) return Span{0u, 0u, 0u};
+    return Span{at(0u), at(bytes - kPageBytes), bytes};
+}
+// A surface may begin inside a page; the import begins with that page.
+template <class At> bool isItsMemory(const Span &import, uint64_t surfaceBytes, At at) {
+    if (import.bytes == 0u || import.first == 0u || import.last == 0u || surfaceBytes == 0u) return false;
+    const uint64_t begin = at(0u), head = begin & (kPageBytes - 1u);
+    if (begin - head != import.first || import.bytes - 1u > ((head + surfaceBytes - 1u) | (kPageBytes - 1u))) return false;
+    return import.bytes == kPageBytes || at(import.bytes - kPageBytes - head) == import.last;
+}
+
+// ---- how long a CPU lock waits, in ms ----
+constexpr uint32_t waitLimitMs(bool compositor) { return compositor ? 50u : 250u; }
 
 // ---- the surfaces that are watched ----
 // Open addressing, keyed by the cache. watch() and drop() run under one lock of the caller's; lastWrite() takes none: whoever calls
@@ -170,7 +194,8 @@ inline bool lastWrite(const Table &t, const void *cache, uint32_t *fence) {
 
 // ---- the driver's side, over the few things it needs from the system ----
 // Os: done(fence), wait(fence, ms) -> 0 or not, limitMs(), now(); cacheFor(surface) -> retained and listed, or null;
-// setControl(cache); current(surface); setCurrent(cache); signal(event, value); release(object); lockTable(), unlockTable().
+// setControl(cache); current(surface); setCurrent(cache); markValid(cache); signal(event, value); release(object); lockTable(),
+// unlockTable().
 enum : uint32_t { kCacheWait = 2u, kCacheRelease = 3u, kCacheSignal = 9u };
 struct SignalRequest {              // the argument of operation 9 (IOSurfaceDeviceCache::signalEventOperation)
     uint64_t operation, value;
@@ -179,6 +204,7 @@ struct SignalRequest {              // the argument of operation 9 (IOSurfaceDev
 };
 struct Stats {
     uint32_t named, refused;        // surfaces with a cache; names that led to none
+    uint32_t other;                 // of these: the import is not that surface's memory
     uint32_t marks;                 // times a cache was made the current one
     uint32_t asked, waited, late;   // waits asked for; the GPU was not done yet; it was not done in time either
     uint64_t waitedAbs, longestAbs;
@@ -251,13 +277,18 @@ int attach(Os &os, Table &t, Stats &s, void *surface) {
 }
 
 // A submission wrote the surface: after its fence is known, before it returns to its program, and without any lock of the driver.
+// Each time the surface is told that its memory holds the picture, also when our cache is still the current one since the last write:
+// a surface that was emptied and asked for again keeps its current cache but has forgotten this, and would be emptied at once the next
+// time it is made volatile. It takes the surface's lock for a moment and leaves its seed alone.
 template <class Os>
 void wrote(Os &os, Table &t, Stats &s, int slot, uint32_t fence) {
     noteWrite(t, slot, fence);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (os.current(t.entries[slot].surface) == t.entries[slot].cache) return;   // still ours since the last write
-    os.setCurrent(t.entries[slot].cache);
-    __atomic_add_fetch(&s.marks, 1u, __ATOMIC_RELAXED);
+    if (os.current(t.entries[slot].surface) != t.entries[slot].cache) {
+        os.setCurrent(t.entries[slot].cache);
+        __atomic_add_fetch(&s.marks, 1u, __ATOMIC_RELAXED);
+    }
+    os.markValid(t.entries[slot].cache);
 }
 
 }  // namespace opd2515_surface

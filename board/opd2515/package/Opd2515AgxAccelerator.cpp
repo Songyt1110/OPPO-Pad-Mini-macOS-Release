@@ -1358,6 +1358,7 @@ OSObject * agx_surface_lookup(OSObject * root, unsigned id, task_t task) __asm("
 IOSurfaceDeviceCache * agx_surface_cache(OSObject * surface, void * accelerator, unsigned device, unsigned plane)
 __asm("__ZN9IOSurface25deviceCacheForAcceleratorEPvjj");
 IOSurfaceDeviceCache * agx_surface_current(const OSObject * surface) __asm("__ZNK9IOSurface21getCurrentDeviceCacheEv");
+IOMemoryDescriptor * agx_surface_memory(OSObject * surface, IOService * device) __asm("__ZN9IOSurface19getMemoryDescriptorEP9IOService");
 void agx_cache_control(IOSurfaceDeviceCache *, void * context, AGXCacheControl) __asm("__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE");
 int agx_cache_current(IOSurfaceDeviceCache *) __asm("__ZN20IOSurfaceDeviceCache10setCurrentEv");
 void agx_cache_valid(IOSurfaceDeviceCache *, bool flush) __asm("__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb");
@@ -1382,7 +1383,7 @@ struct AGXSurfaceOs {
 
 		/* (another program's long job must not hold up the whole desktop; a frame is 7 ms) */
 		proc_selfname(name, sizeof(name));
-		return agx_is_render_server(name, sizeof(name)) ? 50 : 1000;
+		return opd2515_surface::waitLimitMs(agx_is_render_server(name, sizeof(name)));
 	}
 	uint64_t now(void) { return mach_absolute_time(); }
 	/* device 1: 0 is the CPU, and a lock does not wait for a device with its own number */
@@ -1392,8 +1393,9 @@ struct AGXSurfaceOs {
 	void setCurrent(void * cache)
 	{
 		(void)agx_cache_current((IOSurfaceDeviceCache *)cache);
-		agx_cache_valid((IOSurfaceDeviceCache *)cache, false);  /* the GPU writes the surface's own pages: nothing is lost by purging */
 	}
+	/* the GPU writes the surface's own pages: nothing is lost when it is made volatile */
+	void markValid(void * cache) { agx_cache_valid((IOSurfaceDeviceCache *)cache, false); }
 	void signal(void * event, uint64_t value) { agx_event_signal((IOSurfaceSharedEvent *)event, value); }
 	void release(void * object) { ((OSObject *)object)->release(); }
 	void lockTable(void) { IOLockLock(agx_watched_lock); }
@@ -1418,9 +1420,36 @@ agx_surface_unwatch(uint32_t watch)
 	}
 }
 
-/* the surface a client of `task` named, watched from now on: its place + 1, or 0 */
+static inline uint64_t
+agx_page_at(IOMemoryDescriptor * wired, uint64_t offset)
+{
+	IOByteCount got = 0;
+
+	return wired->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
+}
+
+/* Is the import the surface's own memory? The surface's pages are wired for the look: they are the import's, which are wired already. */
+static bool
+agx_surface_holds(OSObject * surface, const opd2515_surface::Span &import)
+{
+	IOMemoryDescriptor * const md = agx_surface_memory(surface, NULL);
+	bool same = false;
+
+	if (md == NULL) {
+		return false;
+	}
+	md->retain();
+	if (md->prepare() == kIOReturnSuccess) {
+		same = opd2515_surface::isItsMemory(import, md->getLength(), [md](uint64_t offset) { return agx_page_at(md, offset); });
+		md->complete();
+	}
+	md->release();
+	return same;
+}
+
+/* the surface a client of `task` named for the memory `import`, watched from now on: its place + 1, or 0 */
 static uint32_t
-agx_surface_watch(void * accelerator, uint32_t id, task_t task)
+agx_surface_watch(void * accelerator, uint32_t id, task_t task, const opd2515_surface::Span &import)
 {
 	AGXSurfaceOs os = { accelerator };
 	OSObject * const root = agx_surface_root();
@@ -1439,7 +1468,12 @@ agx_surface_watch(void * accelerator, uint32_t id, task_t task)
 		IOLockUnlock(agx_clients_lock);
 	}
 	if (agx_watched.entries != NULL && accelerator != NULL && root != NULL && (surface = agx_surface_lookup(root, id, task)) != NULL) {
-		slot = opd2515_surface::attach(os, agx_watched, agx_watch_stats, surface);
+		if (agx_surface_holds(surface, import)) {
+			slot = opd2515_surface::attach(os, agx_watched, agx_watch_stats, surface);
+		} else {
+			__atomic_add_fetch(&agx_watch_stats.other, 1, __ATOMIC_RELAXED);
+			surface->release();
+		}
 	}
 	if (slot < 0) {
 		__atomic_add_fetch(&agx_watch_stats.refused, 1, __ATOMIC_RELAXED);
@@ -1461,8 +1495,9 @@ opd2515_agx_cpulock(int on)
 	}
 	absolutetime_to_nanoseconds(s.waitedAbs, &all);
 	absolutetime_to_nanoseconds(s.longestAbs, &longest);
-	sm8845_usbcon_printf("\r\n[agx] cpulock=%u surfaces=%u (now %u, no room %u, not found %u) marks=%u asked=%u waited=%u late=%u all=%lluus "
-	    "longest=%lluus\r\n", agx_cpulock, s.named, agx_watched.used, agx_watched.full, s.refused, s.marks, s.asked, s.waited, s.late,
+	sm8845_usbcon_printf("\r\n[agx] cpulock=%u surfaces=%u (now %u, no room %u, refused %u, of these other memory %u) marks=%u asked=%u waited=%u "
+	    "late=%u all=%lluus longest=%lluus\r\n", agx_cpulock, s.named, agx_watched.used, agx_watched.full, s.refused, s.other, s.marks, s.asked,
+	    s.waited, s.late,
 	    (unsigned long long)(all / 1000), (unsigned long long)(longest / 1000));
 }
 
@@ -3307,6 +3342,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 				}
 			}
 		}
+		/* It may give lock_ up, and then another thread of the program can fill ib_ and dw_ or free a buffer: they are looked at only
+		 * after it, and lock_ is held from there until the GPU half has them. */
+		if ((r = holdBack(waited)) != kIOReturnSuccess) {
+			break;
+		}
 		for (uint32_t i = 0; i < s->buffer_count && r == kIOReturnSuccess; i++) {
 			const AGXAbiSubmitBuffer * b = &s->buffers[i];
 
@@ -3320,9 +3360,6 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			}
 		}
 		if (r != kIOReturnSuccess) {
-			break;
-		}
-		if ((r = holdBack(waited)) != kIOReturnSuccess) {
 			break;
 		}
 		{
@@ -3513,18 +3550,31 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 }
 
 /* The client said which IOSurface an import is (Opd2515AgxSurface.h, parseName): from now on a CPU lock of it waits for what this
- * connection draws into it. Without lock_ held. A surface the client may not see, or no room: as if it had not said it. */
+ * connection draws into it. Without lock_ held. A surface the client may not see, one with other memory than the import's, or no
+ * room: as if it had not said it. */
 void
 AGXDeviceUserClient::nameImport(uint64_t handle, uint32_t id)
 {
-	uint32_t watch = agx_cpulock != 0 ? agx_surface_watch(getProvider(), id, task_) : 0, was = watch;
+	opd2515_surface::Span import = {};
+	uint32_t watch, was;
 	AGXBo * bo;
 
-	if (watch == 0) {
+	if (agx_cpulock == 0) {
 		return;
 	}
 	IOLockLock(lock_);
 	bo = closed_ || stopped_ ? NULL : find(handle);
+	if (bo != NULL && bo->imported) {       /* (under lock_: its pages stay wired only as long as nobody frees it) */
+		import = opd2515_surface::spanOf(bo->bytes, [bo](uint64_t offset) { return agx_page_at(bo->memory, bo->from + offset); });
+	}
+	IOLockUnlock(lock_);
+	watch = import.bytes != 0 ? agx_surface_watch(getProvider(), id, task_, import) : 0;
+	if (watch == 0) {
+		return;
+	}
+	was = watch;
+	IOLockLock(lock_);
+	bo = closed_ || stopped_ ? NULL : find(handle);         /* a handle never comes back: still the same memory */
 	if (bo != NULL) {
 		was = bo->watch;
 		bo->watch = watch;
