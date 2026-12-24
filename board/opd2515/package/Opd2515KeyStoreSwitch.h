@@ -12,8 +12,9 @@ namespace opd2515_aks {
 // opd-aks=<n>, kern.opd2515_aks_calls
 enum : uint32_t {
     kSwitchTokens = 1,    // calls 74..78, 84, 85, and kSwitchDiskKey
+    kSwitchProofs = 2,    // call 75 tells AppleCredentialManager
     kSwitchDiskKey = 16,  // only /defaults/no-effaceable-storage, which apfs.kext needs to read a key bag written with it
-    kSwitchAll = 17,
+    kSwitchAll = 19,
 };
 
 // The switch that a call hangs on; 0 for the calls the old driver answers.

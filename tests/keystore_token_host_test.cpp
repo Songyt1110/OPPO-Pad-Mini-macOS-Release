@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Software SecureToken (Opd2515KeyStoreToken.h) and its switches (Opd2515KeyStoreSwitch.h).
-// The four blobs were computed with Python's hashlib and hmac from the layout in the header's comment, not by this code. The order of the calls is opendirectoryd's.
+// The four blobs were computed with Python's hashlib and hmac from the layout in the header's comment, not by this code. The proofs
+// for AppleCredentialManager are the frames of PR #415 of the OnePlus Pad 2 Pro port, with the user's UUID in the field that
+// AppleCredentialManager of 26C5035r reads as the user's. The order of the calls is opendirectoryd's.
 #include "keystore_host_env.h"
 #include "../board/opd2515/package/Opd2515KeyStoreSwitch.h"
 #include "../board/opd2515/package/Opd2515KeyStoreToken.h"
@@ -8,8 +10,15 @@
 using namespace opd2515_aks;
 
 struct Env : HostEnv {
+    std::vector<Bytes> frames;
+    int32_t acm = 0;
+    size_t acmFailsAt = 0;
     UserRule rule{UserRule::kAll, {}};
     bool mayHoldToken(const uint8_t user[16]) { return ruleAllows(rule, user); }
+    int32_t addCredential(const uint8_t *f, size_t n) {
+        frames.emplace_back(f, f + n);
+        return acmFailsAt == frames.size() ? acm : 0;
+    }
 };
 
 static const Bytes kUser = counted(0xa0, 16), kToken = counted(0xb0, 16), kVolume = counted(0xc0, 24), kContext = counted(0xd0, 16);
@@ -40,9 +49,9 @@ struct Reply {
 
 static TokenCounts gCounts;
 
-static Reply call(Env &env, uint32_t selector, const Bytes &in, std::vector<uint64_t> scalars = {}) {
+static Reply call(Env &env, uint32_t selector, const Bytes &in, std::vector<uint64_t> scalars = {}, bool proofs = true, size_t room = 4096) {
     TokenWork<Env> w{};
-    TokenRequest r{selector, {0, 0, 0, 0}, slice(in)};
+    TokenRequest r{selector, {0, 0, 0, 0}, slice(in), room, proofs};
     for (size_t i = 0; i < scalars.size(); ++i) r.scalar[i] = scalars[i];
     const int32_t rc = tokenCall<Env>(env, w, gCounts, r);
     return {rc, rc == kOk ? Bytes(w.out, w.out + w.outLen) : Bytes{}, w.number};
@@ -65,7 +74,7 @@ static void vectors() {
     env.drawn = 0;
     assert(call(env, 77, sequence({kVolume, kPassword, kVerifier, kUser, text("new one")})).out == sequence({kRewrapped}));
     const Reply ok = call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, kNone}));
-    assert(ok.rc == kOk && ok.out == (Bytes{0x30, 0x00}));
+    assert(ok.rc == kOk && ok.out == (Bytes{0x30, 0x00}) && env.frames.empty());
     // After the change of password: the new one opens the token, the old one does not.
     assert(call(env, 75, sequence({kVolume, text("new one"), kRewrapped, kBound, kNone})).rc == kOk);
     assert(call(env, 75, sequence({kVolume, kPassword, kRewrapped, kBound, kNone})).rc == kWrongPassword);
@@ -95,7 +104,7 @@ static void state() {
 static void refusals() {
     Env env;
     const auto verify = [&](const Bytes &password, const Bytes &verifier, const Bytes &token) {
-        return call(env, 75, sequence({kVolume, password, verifier, token, kNone})).rc;
+        return call(env, 75, sequence({kVolume, password, verifier, token, kContext})).rc;
     };
     assert(verify(text("correct horsf"), kVerifier, kBound) == kWrongPassword && verify(kNone, kVerifier, kBound) == kWrongPassword);
     // One changed bit anywhere, another device, the wrong kind of blob.
@@ -116,6 +125,7 @@ static void refusals() {
     env.drawn = 99;
     const Bytes theirs = call(env, 76, sequence({kVolume, kPassword, counted(1, 16)})).out;
     assert(verify(kPassword, Bytes(theirs.end() - 128, theirs.end()), kBound) == kWrongPassword);
+    assert(env.frames.empty());
     // Ownership belongs to a Secure Enclave.
     assert(call(env, 84, sequence({kNone, kNone, kNone, kNone}), {16, 0}).rc == kNoSuchMode);
     assert(call(env, 84, sequence({kNone, kNone, kNone, kNone}), {17, 0}).rc == kNoSuchMode);
@@ -147,9 +157,26 @@ static void shapes() {
 }
 
 static void proofs() {
-    // With an ACM context somebody waits for a proof: without one the call must not succeed.
+    const Bytes request = sequence({kVolume, kPassword, kVerifier, kBound, kContext});
+    const Bytes head = unhex("4452435305000002") + kContext;
+    const Bytes first = head + unhex("01000000" "01000000" "00000000" "ffffffff" "00000000" "00000000" "00000000" "1c000000") +
+                        unhex("02000000" "0000000000000000") + kUser + unhex("01000000");
+    const Bytes second = head + unhex("0a000000" "01000000" "00000000" "ffffffff" "00000000" "00000000" "00000000" "34000000") +
+                         unhex("18000000") + kUser + kToken + kUser + unhex("01000000");
+    assert(first.size() == 88 && second.size() == 112);
     Env env;
-    assert(call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, kContext})).rc == kNotPermitted);
+    assert(call(env, 75, request).rc == kOk && env.frames == (std::vector<Bytes>{first, second}));
+    // Switched off, no room for the answer, half a context: nothing is proved.
+    env.frames.clear();
+    assert(call(env, 75, request, {}, false).rc == kNotPermitted && call(env, 75, request, {}, true, 1).rc == kNoSpace);
+    assert(call(env, 75, sequence({kVolume, kPassword, kVerifier, kBound, Bytes(15)})).rc == kBadArgument && env.frames.empty());
+    // A failure of AppleCredentialManager is a failure of the call.
+    for (size_t at : {1u, 2u}) {
+        env.frames.clear();
+        env.acm = static_cast<int32_t>(0xe00002bc);
+        env.acmFailsAt = at;
+        assert(call(env, 75, request).rc == kFailed && env.frames.size() == at);
+    }
 }
 
 static void switches() {
@@ -190,5 +217,5 @@ int main() {
     shapes();
     proofs();
     switches();
-    std::puts("PASS: key store SecureToken calls, blobs and switches");
+    std::puts("PASS: key store SecureToken calls, blobs, proofs and switches");
 }

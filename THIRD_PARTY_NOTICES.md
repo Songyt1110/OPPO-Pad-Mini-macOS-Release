@@ -35,7 +35,7 @@ The following upstream components and derived works are licensed under
   - `Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.`
   - Portions adapted in: `board/opd2515/package/Opd2515KeyStoreState.h`.
   - Portions adapted by way of `drivers/common/platform/KeyStoreStandIn.cpp` in **onepluspad-2pro-macos**
-    (`https://github.com/yzddmr6/onepluspad-2pro-macos`, PR #294 by `snwct`) in:
+    (`https://github.com/yzddmr6/onepluspad-2pro-macos`, PRs #294 and #415 by `snwct`) in:
     `board/opd2515/package/Opd2515KeyStore{Codec,Token}.h` and `Opd2515KeyStoreCalls.cpp`.
 - **VerifiedRoot** (`https://github.com/UniXNU/VerifiedRoot`)
   - `Copyright (c) 2026, VerifiedRoot contributors. All rights reserved.`

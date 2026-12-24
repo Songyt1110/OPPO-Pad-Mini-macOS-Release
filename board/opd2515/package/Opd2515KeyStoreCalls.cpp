@@ -5,15 +5,18 @@
 // OPPO Pad Mini (OPD2515): key store calls that need more than an answer. NativeKeyStoreEvents asks opd2515_aks_route() first; a call that
 // is switched off (the default) comes back unchanged and gets the answer it always had.
 //   74..78, 84, 85   SecureToken: checking and changing a password (Opd2515KeyStoreToken.h)
+//   75 with context  the same check for a dialog that asks for an administrator
 //   sudo sysctl kern.opd2515_aks_calls=<bits>, kern.opd2515_aks_user=<rule> (Opd2515KeyStoreSwitch.h), kern.opd2515_aks_state
 // Passwords and keys live in one heap block for the time of a call and are never logged.
 // The kernel side follows drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos), PR
-// #294 by snwct.
+// #294 and #415 by snwct.
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -38,7 +41,7 @@ const char kDiskKeyProperty[] = "no-effaceable-storage";
 
 // Why a call never reached the shared code, apart from its own counters.
 struct GlueCounts {
-    uint32_t off, noEntitlement, noAdmin, badShape, badInput, noMemory, noRoom;
+    uint32_t off, noEntitlement, noAdmin, badShape, badInput, noMemory, noRoom, noAcm, acmRefused;
 };
 
 struct State {
@@ -129,7 +132,44 @@ struct Env {
         lck_spin_unlock(gAks.lock);
         return yes;
     }
+
+    int32_t addCredential(const uint8_t *frame, size_t n);
 };
+
+// What AppleCredentialManager's performCommandV3 takes as its last argument. -2 is the kernel; without it the credential is refused.
+struct __attribute__((packed)) AcmCaller {
+    int32_t pid;
+    uint64_t task;
+    uint8_t command;
+    uint8_t reserved[19];
+};
+static_assert(sizeof(AcmCaller) == 32, "size read by performCommandGated");
+
+OPD_AKS_CALL IOService *findAcm() {
+    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
+    OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    IOService *acm = it ? OSDynamicCast(IOService, it->getNextObject()) : nullptr;
+    if (acm) acm->retain();
+    OSSafeReleaseNULL(it);
+    return acm;
+}
+
+OPD_AKS_CALL int32_t Env::addCredential(const uint8_t *frame, size_t n) {
+    IOService *acm = findAcm();
+    if (!acm) { bump(gAks.glue.noAcm); return kFailed; }
+    IOReturn rc = kIOReturnNoMemory;
+    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withAddress(const_cast<uint8_t *>(frame), n, kIODirectionOut)) {
+        AcmCaller caller{-2, 0, 5, {}};
+        uint32_t outLength = 0;
+        rc = acm->callPlatformFunction("performCommandV3", true, d, nullptr, &outLength, &caller);
+        d->release();
+    }
+    acm->release();
+    if (rc == kIOReturnSuccess) return kOk;
+    bump(gAks.glue.acmRefused);
+    return kFailed;
+}
 
 size_t outputRoom(const IOExternalMethodArguments *a) {
     return a->structureOutputDescriptor ? static_cast<size_t>(a->structureOutputDescriptor->getLength())
@@ -190,7 +230,7 @@ OPD_AKS_CALL IOReturn tokenRights(uint32_t selector, const IOExternalMethodArgum
     return kIOReturnSuccess;
 }
 
-OPD_AKS_CALL IOReturn tokenRequest(uint32_t selector, IOExternalMethodArguments *a) {
+OPD_AKS_CALL IOReturn tokenRequest(uint32_t selector, IOExternalMethodArguments *a, uint32_t calls) {
     TokenShape shape{};
     if (!tokenShape(selector, shape) || a->scalarInputCount != shape.scalars || a->scalarOutputCount != shape.results ||
         (shape.scalars && !a->scalarInput) || (shape.results && !a->scalarOutput)) {
@@ -205,7 +245,7 @@ OPD_AKS_CALL IOReturn tokenRequest(uint32_t selector, IOExternalMethodArguments 
     if (rc != kIOReturnSuccess) { bump(gAks.glue.badInput); return rc; }
     if (!work.alloc(sizeof(TokenWork<Env>))) { bump(gAks.glue.noMemory); return kIOReturnNoMemory; }
     TokenWork<Env> &w = *reinterpret_cast<TokenWork<Env> *>(work.data);
-    TokenRequest r{selector, {}, {in.data, in.size}};
+    TokenRequest r{selector, {}, {in.data, in.size}, outputRoom(a), (calls & kSwitchProofs) != 0};
     for (uint32_t i = 0; i < shape.scalars; ++i) r.scalar[i] = a->scalarInput[i];
     TokenCounts n{};
     Env env;
@@ -311,17 +351,22 @@ OPD_AKS_CALL void describe(Text &t) {
     t.add("input", g.badInput);
     t.add("memory", g.noMemory);
     t.add("room", g.noRoom);
+    t.add("no_acm", g.noAcm);
+    t.add("acm", g.acmRefused);
 }
 
 OPD_AKS_CALL void describeToken(Text &t) {
     const TokenCounts &c = gAks.token;
     t.add("\ntoken:");
     t.add("done", c.done);
+    t.add("proofs", c.proofs);
     t.add("wrong_password", c.wrongPassword);
     t.add("user", c.refusedUser);
     t.add("proof_off", c.refusedProof);
+    t.add("proof_failed", c.failedProof);
     t.add("der", c.badDer);
     t.add("blob", c.badBlob);
+    t.add("room", c.noRoom);
     t.add("mode", c.unknownMode);
 }
 
@@ -358,7 +403,7 @@ uint32_t opd2515_aks_route(uint32_t selector, IOExternalMethodArguments *args, I
     if (!needs) return selector;
     const uint32_t calls = __atomic_load_n(&gAks.calls, __ATOMIC_ACQUIRE);
     if (!(calls & needs)) { bump(gAks.glue.off); return selector; }
-    *rc = tokenRequest(selector, args);
+    *rc = tokenRequest(selector, args, calls);
     return kAnswered;
 }
 

@@ -6,8 +6,9 @@
 // No kernel headers; tests/keystore_token_host_test.cpp compiles this file.
 //
 // Ported from drivers/common/platform/KeyStoreStandIn.cpp of the OnePlus Pad 2 Pro port (yzddmr6/onepluspad-2pro-macos): the calls and
-// the blobs from their PR #294 (1ff8c12f) by snwct. The blob format is kept byte for byte. Argument shapes and error numbers were compared
-// with AppleSEPKeyStore of 26C5035r.
+// the blobs from their PR #294 (1ff8c12f), the two proofs for AppleCredentialManager from PR #415, both by snwct. The blob format is kept
+// byte for byte. Argument shapes, the error numbers, the credential sizes and flags were compared with AppleSEPKeyStore and
+// AppleCredentialManager of 26C5035r.
 //
 // Two kinds of blob. A verifier holds a random key (KEK) under the user's password. An access token holds a second random key under that
 // KEK, or "unbound" under the device key alone. macOS keeps both, in the key bag of the APFS container and in the user's record; the
@@ -46,7 +47,7 @@ constexpr size_t kMaxParams = 24;         // sizeof(aks_fv_param_s), a volume UU
 constexpr size_t kMaxTokenDer = 4096;     // what AppleKeyStore.framework uses for these calls
 constexpr size_t kMaxPassword = 1024;
 constexpr uint32_t kPasswordRounds = 100000;
-constexpr size_t kAcmHandle = 16;
+constexpr size_t kAcmHandle = 16, kPasscodeProof = 88, kTokenProof = 112;
 
 // How many scalars a call has and where the address of its DER is (-1: the DER is the structure input).
 struct TokenShape {
@@ -69,12 +70,13 @@ static inline bool tokenShape(uint32_t selector, TokenShape &s) {
 
 // Every way out has a counter of its own.
 struct TokenCounts {
-    uint32_t done, badDer, badBlob, wrongPassword, refusedUser, refusedProof, unknownMode;
+    uint32_t done, badDer, badBlob, wrongPassword, refusedUser, refusedProof, noRoom, failedProof, proofs, unknownMode;
 };
 
 // E: the hashes (Sha256, Sha512) and
 //   bool deviceKey(uint8_t[32]);  void random(void *, size_t);
 //   bool mayHoldToken(const uint8_t user[16]);      false: this user gets no verifier
+//   int32_t addCredential(const uint8_t *, size_t); hands one command to AppleCredentialManager
 template <class E>
 struct TokenWork {
     HmacWork<E> hmac;
@@ -82,6 +84,7 @@ struct TokenWork {
     uint8_t dev[kKeyBytes], kek[kKeyBytes], vek[kKeyBytes];
     uint8_t wrap[kKeyBytes], mask[kKeyBytes], mac[kKeyBytes];
     uint8_t kid[kUuidBytes];
+    uint8_t frame[kTokenProof];
     uint8_t blob[kBlobBytes];
     Slice item[5];
     DerField field[12];
@@ -94,6 +97,8 @@ struct TokenRequest {
     uint32_t selector;
     uint64_t scalar[4];
     Slice der;
+    size_t room;    // for the structure output
+    bool proofs;    // hand proofs to AppleCredentialManager
 };
 
 static inline Slice label(const char *s) { return Slice{reinterpret_cast<const uint8_t *>(s), textLength(s)}; }
@@ -184,6 +189,37 @@ OPD_AKS_CALL static int32_t openBlob(TokenWork<E> &w, TokenCounts &n, Slice b, u
     return kOk;
 }
 
+// AddCredential for AppleCredentialManager: 8 bytes of command header, the caller's context, a credential (32 bytes and its data) and the
+// scope. Type 1, "passcode validated", is what a policy asks for that wants the owner of the device; type 10 carries the bits for a
+// SecureToken and for BootPolicy. _DeserializeCredential of 26C5035r takes 28 and 52 bytes of data for these types.
+// Type 10 holds three UUIDs. AppleCredentialManager calls them userUuid, tokenUuid and kekGroupUuid (_Exec_ACMContextCredential-
+// GetProperty_Impl, properties 0x1f5 and 0x1f7) and compares the first two when a policy names a user (__findValidCredential). PR #415
+// put the volume first, which such a policy would refuse; here the user comes first. What belongs in the third is not known: the user,
+// as in PR #415.
+static inline size_t proofFrame(uint8_t f[kTokenProof], bool token, const uint8_t *context, const uint8_t *user, const uint8_t *tokenId) {
+    wipe(f, kTokenProof);
+    const uint32_t data = token ? 52 : 28;
+    putLe32(f, 0x53435244);            // "DRCS"
+    f[4] = 5;                          // AddCredential
+    f[7] = 2;                          // protocol version
+    __builtin_memcpy(f + 8, context, kAcmHandle);
+    putLe32(f + 24, token ? 10 : 1);   // credential: type, version, (domain), tag, ..., length of the data
+    putLe32(f + 28, 1);
+    putLe32(f + 36, 0xffffffff);
+    putLe32(f + 52, data);
+    if (token) {
+        putLe32(f + 56, 1u << 4 | 1u << 3);   // BootPolicy, SecureToken
+        __builtin_memcpy(f + 60, user, kUuidBytes);
+        __builtin_memcpy(f + 76, tokenId, kUuidBytes);
+        __builtin_memcpy(f + 92, user, kUuidBytes);
+    } else {
+        putLe32(f + 56, 1u << 1);             // validated against the device's key bag
+        __builtin_memcpy(f + 68, user, kUuidBytes);
+    }
+    putLe32(f + 56 + data, 1);         // scope: this context only
+    return 56 + data + 4;
+}
+
 template <class E>
 static inline int32_t blobReply(TokenWork<E> &w, TokenCounts &n) {
     uint8_t *o = w.out;
@@ -237,16 +273,25 @@ OPD_AKS_CALL static int32_t rewrapVerifier(E &env, TokenWork<E> &w, TokenCounts 
     return blobReply<E>(w, n);
 }
 
-// SEQUENCE { params, password, verifier, access token, ACM context or empty }. With a context the caller wants proof of the check in
-// AppleCredentialManager; that is refused here.
+// SEQUENCE { params, password, verifier, access token, ACM context or empty }. With a context, AppleCredentialManager is told that the
+// password was right; without that a dialog that asks for an administrator turns the right password down.
 template <class E>
-OPD_AKS_CALL static int32_t verifyUser(TokenWork<E> &w, TokenCounts &n, const TokenRequest &r) {
+OPD_AKS_CALL static int32_t verifyUser(E &env, TokenWork<E> &w, TokenCounts &n, const TokenRequest &r) {
     if (r.scalar[2] >> 32 || !derOctets(r.der, w.item, 5) || w.item[0].len > kMaxParams || w.item[1].len > kMaxPassword ||
         (w.item[4].len && w.item[4].len != kAcmHandle)) { ++n.badDer; return kBadArgument; }
-    if (w.item[4].len) { ++n.refusedProof; return kNotPermitted; }
+    if (w.item[4].len && !r.proofs) { ++n.refusedProof; return kNotPermitted; }
+    // Before anything is proved: a caller that cannot take the answer must not leave a credential behind.
+    if (r.room < 2) { ++n.noRoom; return kNoSpace; }
     int32_t rc = openBlob<E>(w, n, w.item[2], kTypeVerifier, false, w.item[1], w.kek);
     if (rc == kOk) rc = openBlob<E>(w, n, w.item[3], kTypeToken, false, Slice{nullptr, 0}, w.vek);
     if (rc != kOk) return rc;
+    if (w.item[4].len) {
+        const uint8_t *user = w.item[2].data + kAtId, *token = w.item[3].data + kAtId;
+        for (unsigned i = 0; i < 2 && rc == kOk; ++i)
+            rc = env.addCredential(w.frame, proofFrame(w.frame, i == 1, w.item[4].data, user, token));
+        if (rc != kOk) { ++n.failedProof; return kFailed; }
+        ++n.proofs;
+    }
     w.out[0] = 0x30;   // an empty SEQUENCE: no key to hand out
     w.out[1] = 0;
     w.outLen = 2;
@@ -310,7 +355,7 @@ static inline int32_t tokenCall(E &env, TokenWork<E> &w, TokenCounts &n, const T
     if (!env.deviceKey(w.dev)) return kFailed;
     switch (r.selector) {
     case kCallNewToken: return newToken<E>(env, w, n, r);
-    case kCallVerifyUser: return verifyUser<E>(w, n, r);
+    case kCallVerifyUser: return verifyUser<E>(env, w, n, r);
     case kCallNewVerifier: return newVerifier<E>(env, w, n, r);
     case kCallRewrapVerifier: return rewrapVerifier<E>(env, w, n, r);
     case kCallSetProtection: return setProtection<E>(env, w, n, r);
