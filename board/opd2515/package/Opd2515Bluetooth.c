@@ -141,7 +141,8 @@ static volatile uint32_t gTraceMode = 0u;
 static volatile uint32_t gTraceBudget = 0u;
 
 /* Protocol engine + framers + IBS + TX self-heal guard (pump thread owns these once up) */
-static OpdBtEngine      gEngine;
+static OpdBtEngine     *gEngineMem;     /* allocated: the prelinked kernel has no room for it among the drivers' data */
+#define gEngine         (*gEngineMem)
 static OpdBtIbs         gIbs;
 static OpdBtHostFramer  gHostFramer;
 static OpdBtChipFramer  gChipFramer;
@@ -2232,7 +2233,8 @@ void opd2515_bt_init(void) {
     gTxBuf = (uint8_t *)IOMallocData(OPD_BT_FIFO_SZ);
     gHpBuf = (uint8_t *)IOMallocData(OPD_BT_PKT_MAX + 8u);
     gCpBuf = (uint8_t *)IOMallocData(OPD_BT_PKT_MAX + 8u);
-    if (!gBtLock || !gRxBuf || !gTxBuf || !gHpBuf || !gCpBuf) return;
+    gEngineMem = (OpdBtEngine *)IOMallocData(sizeof(*gEngineMem));
+    if (!gBtLock || !gRxBuf || !gTxBuf || !gHpBuf || !gCpBuf || !gEngineMem) return;
 
     opd_bt_engine_init(&gEngine);
     opd_bt_host_framer_init(&gHostFramer, gHpBuf, OPD_BT_PKT_MAX);
