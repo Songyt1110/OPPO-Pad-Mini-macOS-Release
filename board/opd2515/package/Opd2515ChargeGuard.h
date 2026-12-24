@@ -132,6 +132,15 @@ static inline bool tempKnown(const opd2515_watch::BatterySample &s) {
     return s.up && s.tempOk && s.ageMs[opd2515_watch::kTemp] <= kTempAgeMs;
 }
 
+// For the power-off: the battery's temperature, or the hotter reading of two that contradict each other. A hot battery must not get away with
+// a second sensor that lags behind.
+static inline bool hotKnown(const opd2515_watch::BatterySample &s, int32_t *outCentiC) {
+    using namespace opd2515_watch;
+    if (tempKnown(s)) { *outCentiC = s.centiC; return true; }
+    *outCentiC = s.hotCentiC;
+    return s.up && s.hotOk && s.ageMs[kTemp] <= kTempAgeMs && (s.ageMs[kOemTemp] == kNever || s.ageMs[kOemTemp] <= kTempAgeMs);
+}
+
 static inline void guardLimits(Guard &g, const Look &l, bool known) {
     if (g.noTemp) {
         keepWant(g.k[kCurr], 0);
@@ -172,13 +181,15 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     uint32_t ev = 0u;
     const bool known = tempKnown(l.s);
     // Too hot: three readings over a second. Independent of a charger.
-    if (known && l.s.centiC >= kHotOffCentiC) {
+    int32_t hotC = 0;
+    const bool hotSeen = hotKnown(l.s, &hotC);
+    if (hotSeen && hotC >= kHotOffCentiC) {
         if (l.newTemp) {
             if (g.hot == 0u) g.hotAt = l.now;
             if (g.hot < 255u) g.hot++;
             if (g.hot >= kHotReads && l.now - g.hotAt >= kHotMs) ev |= kEvPowerOff;
         }
-    } else if (known) {
+    } else if (hotSeen) {
         g.hot = 0u;
     }
 

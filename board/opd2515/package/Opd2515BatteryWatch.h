@@ -37,16 +37,18 @@ struct TempWatch {
 
 static inline bool tempInRange(int32_t centiC) { return centiC > kTempOpenCentiC && centiC < kTempShortCentiC; }
 
-// The hotter of both sensors' readings. False: none, or one of them is not connected, or they contradict each other.
-static inline bool tempHotter(bool has, int32_t centiC, bool hasOem, int32_t oemCentiC, int32_t *out) {
+// The hotter of both sensors' readings. False: none, or one of them is not connected. Enough to switch a hot battery off.
+static inline bool tempHottest(bool has, int32_t centiC, bool hasOem, int32_t oemCentiC, int32_t *out) {
     if (!has && !hasOem) return false;
     if ((has && !tempInRange(centiC)) || (hasOem && !tempInRange(oemCentiC))) return false;
-    if (has && hasOem) {
-        const int32_t apart = (centiC > oemCentiC) ? centiC - oemCentiC : oemCentiC - centiC;
-        if (apart > kTempApartCentiC) return false;
-    }
     *out = !has ? oemCentiC : (!hasOem || centiC > oemCentiC) ? centiC : oemCentiC;
     return true;
+}
+// To charge by it they must not contradict each other either.
+static inline bool tempHotter(bool has, int32_t centiC, bool hasOem, int32_t oemCentiC, int32_t *out) {
+    if (!tempHottest(has, centiC, hasOem, oemCentiC, out)) return false;
+    const int32_t apart = !has || !hasOem ? 0 : (centiC > oemCentiC) ? centiC - oemCentiC : oemCentiC - centiC;
+    return apart <= kTempApartCentiC;
 }
 
 // One new reading. True: *out is the battery's temperature. Once wrong with the pumps on it stays wrong until they rest.
@@ -93,6 +95,8 @@ struct BatterySample {
     int32_t  centiC;           // the hotter sensor, with the pumps' step added back
     int32_t  oemCentiC;        // property 67 as read
     int32_t  hidden;
+    bool     hotOk;            // for the power-off alone: both are within the sensor's range, whatever tempOk says
+    int32_t  hotCentiC;
 };
 
 enum Fault : uint8_t { kFine = 0, kNoChannel, kOldSoc, kOldVolt, kOldCurr, kOldTemp, kOddSoc, kOddVolt, kOddTemp };

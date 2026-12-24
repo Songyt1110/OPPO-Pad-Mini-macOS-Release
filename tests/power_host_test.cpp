@@ -1359,10 +1359,17 @@ static void testFreshness() {
     b.pumpsOn = 0u;
     tick();
     assert(fault() == kFine);
+    temp = 6700;                         // 85 and 67 C: no temperature to charge by, enough for the power-off
+    oem = 8500;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kOddTemp && t.watch.hotOk && t.watch.hotCentiC == 8500);
+    temp = oem = 3800;
+    tick();
     // The charger's processor restarts: the values from before are nobody's battery.
     b.setChannelUp(false);
     b.getTelemetry(&t);
-    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel);
+    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel && !t.watch.hotOk);
     b.setChannelUp(true);
     b.req.cancelTimeout();
     assert(fault() == kOldSoc);          // up again and nothing read yet

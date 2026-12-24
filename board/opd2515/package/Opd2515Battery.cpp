@@ -297,6 +297,8 @@ struct Opd2515Battery : BatteryPollFixture {
     opd2515_watch::TempWatch tempWatch = {};
     int32_t watchCentiC = 0;
     bool watchTempOk = false;
+    int32_t hotCentiC = 0;            // the hotter reading as it is, for the power-off
+    bool hotOk = false;
 
     // Diagnostic scan state (`rproc bat scan`)
     bool scanning = false;
@@ -460,10 +462,11 @@ struct Opd2515Battery : BatteryPollFixture {
         if (plug.tripped && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
         l.s = t.watch;
         const uint32_t ev = guardStep(guard, l);
-        const uint32_t near = (l.s.tempOk && l.s.centiC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
+        int32_t hotC = 0;
+        const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
         if (near > hotWatch && refreshTimer) refreshTimer->setTimeoutMS(kFastRefreshMs);
         hotWatch = near;
-        if (ev & kEvPowerOff) opd2515_thermal_battery_off(l.s.centiC);
+        if (ev & kEvPowerOff) opd2515_thermal_battery_off(hotC);
         if (ev & kEvNoTemp) {
             sm8845_usbcon_printf("\r\n[bat] CHARGING STOPPED: no battery temperature (%d/%d raw, %u/%u ms old), input %s\r\n", t.batCentiC, l.s.oemCentiC,
                                  l.s.ageMs[opd2515_watch::kTemp], l.s.ageMs[opd2515_watch::kOemTemp], guard.k[kInput].want == 0 ? "off" : "on for the tablet");
@@ -610,6 +613,7 @@ struct Opd2515Battery : BatteryPollFixture {
         goodAt[idx] = nowMs() | 1u;
         if (idx != kIdxTemp && idx != kIdxOemTemp) return;
         int32_t raw = 0;
+        hotOk = opd2515_watch::tempHottest(goodAt[kIdxTemp] != 0u, vals[kIdxTemp], goodAt[kIdxOemTemp] != 0u, vals[kIdxOemTemp], &hotCentiC);
         watchTempOk = opd2515_watch::tempHotter(goodAt[kIdxTemp] != 0u, vals[kIdxTemp], goodAt[kIdxOemTemp] != 0u, vals[kIdxOemTemp], &raw) &&
                       opd2515_watch::tempWatchStep(tempWatch, raw, __atomic_load_n(&pumpsOn, __ATOMIC_ACQUIRE) != 0u, nowMs(), &watchCentiC);
     }
@@ -659,6 +663,8 @@ public:
         w.centiC = watchCentiC;
         w.oemCentiC = goodAt[kIdxOemTemp] != 0u ? vals[kIdxOemTemp] : 0;
         w.hidden = tempWatch.hidden;
+        w.hotOk = hotOk;
+        w.hotCentiC = hotCentiC;
         if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         out->vbusAtMs = goodAt[11];
@@ -672,7 +678,7 @@ public:
         validMask = 0u;
         for (unsigned i = 0u; i < kPollCount; ++i) goodAt[i] = 0u;
         tempWatch = {};
-        watchTempOk = false;
+        watchTempOk = hotOk = false;
     }
 
     void setChannelUp(bool up) {

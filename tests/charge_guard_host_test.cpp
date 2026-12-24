@@ -364,6 +364,28 @@ void testPowerOff() {
     u.l.s.tempOk = false;
     u.steps(100u);
     assert((u.events & kEvPowerOff) == 0u && (u.events & kEvNoTemp) != 0u);
+    // The two properties are 18 C apart: nobody charges by that, but the hotter one is enough to switch off.
+    const auto two = [](Sim &s, int32_t p12, int32_t p67) {
+        opd2515_watch::BatterySample &b = s.l.s;
+        b.tempOk = opd2515_watch::tempHotter(true, p12, true, p67, &b.centiC);
+        b.hotOk = opd2515_watch::tempHottest(true, p12, true, p67, &b.hotCentiC);
+    };
+    Sim a;
+    two(a, 6700, 8500);
+    assert(!a.l.s.tempOk);
+    a.steps(3u, 500u);
+    assert(a.events == kEvPowerOff);
+    Sim b;                                     // apart, but not hot; and one that is not connected says nothing
+    two(b, 5000, 6900);
+    b.steps(100u, 500u);
+    assert(b.events == 0u);
+    two(b, 8500, -4000);
+    b.steps(100u, 500u);
+    assert(!b.l.s.hotOk && b.events == 0u);
+    two(b, 6700, 8500);                        // read long ago
+    b.l.s.ageMs[opd2515_watch::kOemTemp] = 16000u;
+    b.steps(100u, 500u);
+    assert(b.events == 0u);
 }
 
 void testSleep() {
