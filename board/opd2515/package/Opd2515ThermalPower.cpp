@@ -526,6 +526,14 @@ static volatile uint32_t gFrameFloorKhz = 1862400u;
 static volatile uint32_t gLowPower;   // s6 pm low <0|1>
 static volatile uint32_t gPowerMode;  // kern.opd2515.power_mode, PowerMode
 static CpuBounce gBounce[kScmiMaxDomains];
+// The control centre's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
+static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid;
+static uint32_t gHoldLoadMs[kScmiMaxDomains];
+static ThermalPolicyParams gPolicyTuned;
+static volatile uint32_t gPolicyUse;
+static const ThermalPolicyParams &policyNow(uint8_t profile) {
+    return __atomic_load_n(&gPolicyUse, __ATOMIC_ACQUIRE) != 0u ? gPolicyTuned : thermalPolicyParams(profile);
+}
 extern "C" unsigned int opd2515_amp_busy;   // XNU patch 0070
 static bool powerSaver(void) { return gLowPower != 0u || gPowerMode == kPowerSaver; }
 extern "C" void opd2515_gpu_wake_on_input(void);
@@ -682,7 +690,9 @@ static const char *thermalProfileName(uint8_t p) {
 __attribute__((noinline))
 static void applyThermalProfile(uint8_t p) {
     if (p > kThermalProfileFree) p = kThermalProfileBalanced;
-    const ThermalPolicyParams &pol = thermalPolicyParams(p);
+    gPolicyTuned = thermalPolicyTuned(thermalPolicyParams(p), gTuneDieC, gTuneGpuC);
+    __atomic_store_n(&gPolicyUse, (gTuneDieC | gTuneGpuC) != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    const ThermalPolicyParams &pol = policyNow(p);
     if (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gMcHotCapKhz[0], pol.mcHotCapKhz[0], __ATOMIC_RELEASE);
         __atomic_store_n(&gMcHotCapKhz[1], pol.mcHotCapKhz[1], __ATOMIC_RELEASE);
@@ -735,7 +745,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
     }
     const uint32_t targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
                                                    busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                                                   uiActive, ufsActive, inputActive);
+                                                   uiActive, ufsActive, inputActive || (gTuneMemHigh != 0u && opd2515_buttons_is_screen_off() == 0));
     if (targetKbps != 0u) {
         if (targetKbps >= kDdrCpuCfg.highKbps) {
             if (ddrVoteKbps(targetKbps, true, true) == 0) {
@@ -891,14 +901,14 @@ static void notifyIopmThermal(uint8_t pressure) {
 __attribute__((noinline))
 static void govInitDomains() {
     const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
+    const ThermalPolicyParams &pol = policyNow(curProfile);
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
         const ScmiDomainState &ds = gScmi.dom[d];
         uint32_t topS = ds.topSustainedIdx;
         uint32_t ceilFloor = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, kThermalCeilFloorKhz);
         gGov.tcap[d].init(topS, ceilFloor);
 
-        gGov.cfg[d].headroomPct         = 145u;
+        gGov.cfg[d].headroomPct         = gTuneRamp != 0u ? gTuneRamp : 145u;
         gGov.cfg[d].uiFloorIdx          = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
         gGov.cfg[d].yieldFloorIdx       = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
         gGov.cfg[d].topSustainedIdx     = topS;
@@ -989,7 +999,7 @@ static void govTickOnce() {
 
     const uint32_t pgen = __atomic_load_n(&gGov.profileGen, __ATOMIC_ACQUIRE);
     const uint8_t curProfile = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(curProfile);
+    const ThermalPolicyParams &pol = policyNow(curProfile);
     bool profileSwitched = false;
     if (pgen != gGov.appliedProfileGen) {
         gGov.appliedProfileGen = pgen;
@@ -1155,8 +1165,10 @@ static void govTickOnce() {
             if (powerSaver()) {
                 modeIdx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, kSaverCapKhz[d]);
             } else if (gPowerMode == kPowerStock) {
-                modeIdx = cpuBounceStep(gBounce[d], modeIdx, scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, kStockHoldKhz[d]),
-                                        gGov.dom[d].curIdx, tickMs, !off && inputActive);
+                const uint32_t hold = gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d];
+                const uint32_t holdIdx = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, hold);
+                const bool later = cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs, gGov.dom[d].curIdx >= holdIdx, tickMs);
+                modeIdx = cpuBounceStep(gBounce[d], modeIdx, holdIdx, gGov.dom[d].curIdx, tickMs, later || (!off && inputActive));
             }
             if (modeIdx < effShellCap) effShellCap = modeIdx;
             gGov.cfg[d].maxBoostIdx = modeIdx > topIdx ? modeIdx : topIdx;
@@ -1180,6 +1192,11 @@ static void govTickOnce() {
                                         p, uiActive, gGov.shutdown.latchedReason != 0u);
             if (ioActive && gIoFloorKhz != 0u && p < 2u && gGov.shutdown.latchedReason == 0u) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ioFloorKhz);
+                if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
+                if (next < f) gGov.dom[d].curIdx = next = f;
+            }
+            if (gTuneCpuMin != 0u && !off && p < 2u && gGov.shutdown.latchedReason == 0u) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gTuneCpuMin * 1000u);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
@@ -1963,7 +1980,7 @@ static int parseStage7Cmd(const char *line) {
             applyThermalProfile(kThermalProfileLegacy);
         }
         const uint8_t cur = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-        const ThermalPolicyParams &pol = thermalPolicyParams(cur);
+        const ThermalPolicyParams &pol = policyNow(cur);
         sm8845_usbcon_printf(
             "\r\n[thermal] profile=%u(%s) die_soft=%d.%dC die_hot=%d.%dC gpu_decouple=%u gpu_passive=%d.%dC mcap=%u/%uMHz\r\n",
             cur, thermalProfileName(cur),
@@ -2305,7 +2322,7 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
                                                int32_t *outCoolDeciC,
                                                const uint32_t **outCapTable) {
     const uint8_t prof = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
-    const ThermalPolicyParams &pol = thermalPolicyParams(prof);
+    const ThermalPolicyParams &pol = policyNow(prof);
     const uint8_t press = pol.gpuDecoupleDie
         ? __atomic_load_n(&gGov.shellPressure, __ATOMIC_ACQUIRE)
         : __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
@@ -2333,7 +2350,7 @@ extern "C" int opd2515_thermal_set_profile(uint32_t p) {
 
 // The mode and macOS's Low Power Mode, which counts as "saver" while it is on.
 static void powerModeApply(void) {
-    opd2515_amp_busy = powerSaver() ? 0u : 1u;
+    opd2515_amp_busy = powerSaver() || gTuneBusyMid != 0u ? 0u : 1u;
     const uint8_t want = (gPowerMode == kPowerFree && !powerSaver()) ? kThermalProfileFree : kThermalProfileBalanced;
     if (__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE) != want) applyThermalProfile(want);
     static const char *const kNames[3] = { "stock", "saver", "free" };
@@ -2341,6 +2358,49 @@ static void powerModeApply(void) {
 }
 
 extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
+
+extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
+extern "C" void opd2515_backlight_boost(uint32_t on);
+static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
+static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
+static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE)); }
+static void tuneMode(uint32_t) { powerModeApply(); }
+static void tuneRamp(uint32_t v) {
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
+}
+static void tuneBg(uint32_t v) {   // 1 = no limit for background work
+    __atomic_store_n(&gGov.bgCapKhz, v > 1u ? v * 1000u : BgCapConfig{}.capKhz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.bgCapOn, v == 1u ? 0u : 1u, __ATOMIC_RELEASE);
+}
+static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
+    { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
+    { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
+    { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
+    { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
+    { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
+    { "cpu.temp",   60u,   93u,    &gTuneDieC,    tunePolicy },    // C
+    { "cpu.ramp",   105u,  160u,   &gTuneRamp,    tuneRamp },      // percent of the measured need
+    { "cpu.bg",     1u,    3322u,  &gTuneBgMhz,   tuneBg },        // MHz for pure background work, 1 = no limit
+    { "cpu.busymid", 1u,   1u,     &gTuneBusyMid, tuneMode },      // busy ordinary threads stay on the middle cores
+    { "gpu.min",    160u,  1225u,  nullptr,       opd2515_gpu_tune_min },   // MHz while the GPU works
+    { "gpu.temp",   60u,   98u,    &gTuneGpuC,    tunePolicy },    // C
+    { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
+    { "screen.boost", 1u,  1u,     nullptr,       opd2515_backlight_boost },   // full brightness goes into the panel's high brightness range
+};
+static bool tuneCmd(const char *p) {
+    for (const auto &t : kTunes) {
+        const size_t n = strlen(t.name);
+        if (strncmp(p, t.name, n) != 0 || p[n] != ' ') continue;
+        const char *q = p + n + 1;
+        const uint32_t v = parseU32(q);
+        if (v != 0u && (v < t.lo || v > t.hi)) return false;
+        if (t.to) *t.to = v;
+        if (t.then) t.then(v);
+        sm8845_usbcon_printf("\r\n[tune] %s = %u\r\n", t.name, v);
+        return true;
+    }
+    return false;
+}
 
 extern "C" int opd2515_power_mode_set(uint32_t mode) {
     if (mode > kPowerFree) return -1;
@@ -2450,6 +2510,10 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (strcmp(arg, "pm low 1") == 0 || strcmp(arg, "pm low 0") == 0) {   // macOS's Low Power Mode, told by opd-sleepd
         gLowPower = arg[7] == '1' ? 1u : 0u;
         powerModeApply();
+        return 1;
+    }
+    if (strncmp(arg, "tune ", 5) == 0) {
+        if (!tuneCmd(arg + 5)) sm8845_usbcon_printf("\r\n[tune] refused: %s\r\n", arg + 5);
         return 1;
     }
     if (strcmp(arg, "pm chg_resume") == 0) {

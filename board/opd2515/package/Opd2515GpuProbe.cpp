@@ -668,7 +668,7 @@ constexpr GpuOpp kAlorGpuOpps[] = {
 // The control centre's limits. gCapMhz: no step above it (0 = none). gOverMhz: one step more than the stock table, at the voltage of the
 // stock table's highest step, which is also the highest the rail has (cmd-db: gfx.lvl ends at 448). So it is only what this chip can do
 // without more voltage; too much shows as wrong pictures or a stuck GPU, which restarts by itself. Never kept by the driver.
-volatile uint32_t gCapMhz = 0u, gOverMhz = 0u, gOverAsk = 0u;
+volatile uint32_t gCapMhz = 0u, gOverMhz = 0u, gOverAsk = 0u, gMinMhz = 0u;
 constexpr uint32_t kOverMaxMhz = 1400u;
 
 struct GmuOpp { uint32_t mhz, level; };
@@ -1977,9 +1977,15 @@ void gpuDcvsTick() {
     }
 
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
-    const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
+    uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
         nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
+    if (const uint32_t least = gMinMhz; least != 0u && gDcvs.idleMs < 200ULL && press == 0u && gpuDeci < passiveDeci) {
+        uint32_t o = 1u;
+        while (o < gDcvs.maxOpp && gGpuMhz[o] < least) ++o;
+        if (bwGxCapOpp != 0u && o > bwGxCapOpp) o = bwGxCapOpp;
+        if (nextOpp < o) gDcvs.curOpp = nextOpp = o;
+    }
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool wantMinBw = (nextOpp == prevOpp) &&
@@ -4588,6 +4594,8 @@ int opd2515_gpu_sleep_vote(void) {
 
 // Thread context. on = 1: switch the GPU off and keep it off, waits up to ms for it; 0 = the next frame may have it again.
 // 0 = off (or allowed again), 1 = no GPU service, negative = it stayed on.
+void opd2515_gpu_tune_min(uint32_t mhz) { gMinMhz = mhz; }
+
 int opd2515_gpu_park(int on, uint32_t ms) {
     if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return 1;
     __atomic_store_n(&gParkWant, on ? 1u : 0u, __ATOMIC_RELEASE);

@@ -724,6 +724,26 @@ inline uint32_t cpuBounceStep(CpuBounce &st, uint32_t maxIdx, uint32_t limitIdx,
     return maxIdx - st.down;
 }
 
+// "Stay at full speed for so long": true while the lasting load is younger than delayMs. Rest is forgotten at half the pace.
+inline bool cpuHoldLater(uint32_t &loadMs, uint32_t delayMs, bool loaded, uint32_t dtMs) {
+    if (loaded) loadMs = loadMs + dtMs < delayMs + 1000u ? loadMs + dtMs : delayMs + 1000u;
+    else loadMs = loadMs > dtMs / 2u ? loadMs - dtMs / 2u : 0u;
+    return loadMs < delayMs;
+}
+
+// The user's own limits on top of a profile (0 = the profile's). dieC: where the processor steps down; gpuC: where the GPU does. The pressure
+// levels, the case limits and the emergency shutdown stay as they are, and no limit is higher than that of the freest profile.
+inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC) {
+    ThermalPolicyParams p = base;
+    if (dieC >= 60u && dieC <= 93u) {
+        const int32_t t = static_cast<int32_t>(dieC) * 10;
+        p.dieSoftDeciC = t - 40; p.dieCoolDeciC = t; p.dieHotDeciC = t + 30;
+        p.boostMaxTempDeciC = t + 10;
+    }
+    if (gpuC >= 60u && gpuC <= 98u) { p.gpuPassiveDeciC = static_cast<int32_t>(gpuC) * 10; p.gpuCoolDeciC = p.gpuPassiveDeciC - 50; }
+    return p;
+}
+
 struct CpuGovDomainState {
     uint32_t curIdx;
     uint32_t lastLimIdx;

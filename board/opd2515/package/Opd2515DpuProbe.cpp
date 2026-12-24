@@ -273,6 +273,7 @@ void restoreBank() {
 
 static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
+static volatile uint32_t gBlBoost = 0u;   // 100 % goes to the top of the panel's high brightness range (s6 tune screen.boost)
 static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
 static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
@@ -769,7 +770,7 @@ void runDsiDcsRead() {
 static volatile uint32_t gBlDim;
 
 void runDsiBacklight(uint32_t level, bool allowHbm = false) {
-    const uint32_t cap = allowHbm ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
+    const uint32_t cap = allowHbm || gBlBoost != 0u ? opd2515_disp::kDsiBlHbmMax : opd2515_disp::kDsiBlNormalMax;
     // The power button uses zero to blank the OLED on the original driver.
     if ((level && opd2515_buttons_is_screen_off()) ||
         level != __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE)) return;
@@ -1448,8 +1449,12 @@ static void requestBacklight(int requested, bool manual) {
     } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
     const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
     __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
-    __atomic_store_n(&gBlTarget, opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
+    __atomic_store_n(&gBlTarget, gBlBoost != 0u && pct >= 100 ? opd2515_disp::kDsiBlHbmMax : opd2515_bl::dbv(pct), __ATOMIC_RELEASE);
     launchWorker(kMaskBlSet);
+}
+extern "C" void opd2515_backlight_boost(uint32_t on) {
+    gBlBoost = on;
+    if (__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) >= 100) requestBacklight(100, true);
 }
 void opd2515_dpu_step_backlight(int deltaPct) {
     requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);

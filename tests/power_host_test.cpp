@@ -960,6 +960,28 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+static void testTunes() {
+    using namespace opd2515_power;
+    const ThermalPolicyParams &b = thermalPolicyParams(kThermalProfileBalanced);
+    ThermalPolicyParams p = thermalPolicyTuned(b, 0u, 0u);
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC && p.boostMaxTempDeciC == b.boostMaxTempDeciC);
+    p = thermalPolicyTuned(b, 70u, 75u);
+    assert(p.dieSoftDeciC == 660 && p.dieCoolDeciC == 700 && p.dieHotDeciC == 730 && p.gpuPassiveDeciC == 750 && p.gpuCoolDeciC == 700);
+    assert(p.dieTripDeciC[2] == b.dieTripDeciC[2] && p.shellOffsetDeciC == b.shellOffsetDeciC);   // the protections stay
+    p = thermalPolicyTuned(b, 99u, 120u);   // out of range: the profile's
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC);
+    const ThermalPolicyParams &f = thermalPolicyParams(kThermalProfileFree);
+    p = thermalPolicyTuned(b, 93u, 98u);
+    assert(p.dieHotDeciC <= f.dieHotDeciC && p.gpuPassiveDeciC <= f.gpuPassiveDeciC);
+    uint32_t load = 0u, ms = 0u;
+    assert(!cpuHoldLater(load, 0u, true, 12u));   // no delay: the stock rule at once
+    for (load = 0u; cpuHoldLater(load, 10000u, true, 12u); ms += 12u) {}
+    assert(ms >= 9900u && ms <= 10000u);
+    for (int k = 0; k < 100; ++k) assert(!cpuHoldLater(load, 10000u, true, 200u));   // stays down while the load goes on
+    for (ms = 0u; ms < 30000u; ms += 12u) (void)cpuHoldLater(load, 10000u, false, 12u);
+    assert(load == 0u);
+}
+
 static void testPowerModes() {
     // Stock: 24 levels, limit at 13. Full speed for 50 ms, then a step every 50..60 ms down to the limit, never below; up again after rest.
     CpuBounce b = {};
@@ -990,6 +1012,7 @@ int main() {
     testTsensV2();
     testScmiPerf();
     testPowerModes();
+    testTunes();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();
