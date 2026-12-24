@@ -189,6 +189,114 @@ static inline bool isSensorStalled(bool accelActive,
     return age >= threshMs;
 }
 
+// ---- Sound guard ----
+// Sound goes to the audio DSP in blocks of 10 ms, four of them at a time, and each one comes back when it has been played. When
+// blocks are out and none comes back for two seconds, the sound has stopped for good: nothing else in the driver would notice.
+// Whether the DSP as a whole is gone or only the sound path is asked with one message that it answers in any state.
+static constexpr uint32_t kSoundQuietMs = 2000u;    // 50 times the length of the four blocks
+static constexpr uint32_t kSoundGapMs   = 500u;     // nobody looked for longer than this (system sleep, a long command): not counted
+static constexpr uint32_t kSoundAskMs   = 30000u;   // a DSP that did not answer is asked again
+static constexpr uint32_t kSoundProofMs = 60000u;   // sound for this long after a rebuild: it helped, a later stop may have another
+
+enum class SoundState : uint8_t { Ok = 0, Asking = 1, PathDead = 2, DspDead = 3 };
+enum class SoundEvent : uint8_t { None, Stopped, AskAgain, Rebuild, Back };
+
+struct SoundSample {
+    uint64_t nowMs;
+    uint64_t done;        // blocks that came back, ever
+    uint32_t out;         // blocks at the DSP now
+    uint32_t dspRead;     // where the DSP reads in our message queue
+    uint32_t dspSent;     // messages from the DSP, all services
+    bool     running;     // the sound path is up
+    bool     mayRebuild;  // allowed, nobody records, no memory fault, the system stays awake
+};
+
+struct SoundGuard {
+    uint64_t lastMs = 0u, done = 0u;
+    uint32_t quietMs = 0u, sinceAskMs = 0u, flowMs = 0u;
+    uint32_t readThen = 0u, sentThen = 0u;
+    uint32_t stops = 0u, dspStops = 0u, rebuilds = 0u, backs = 0u;
+    SoundState state = SoundState::Ok, before = SoundState::Ok;
+    bool rebuilt = false, dspReads = false, dspSends = false;
+
+    SoundEvent step(const SoundSample &s) {
+        const uint64_t past = s.nowMs > lastMs ? s.nowMs - lastMs : 0u;
+        const uint32_t gap = (lastMs == 0u || past > kSoundGapMs) ? 0u : static_cast<uint32_t>(past);
+        lastMs = s.nowMs;
+        if (rebuilt && state == SoundState::Ok && s.running && (flowMs += gap) >= kSoundProofMs) rebuilt = false;
+        if (s.done != done) {
+            done = s.done;
+            const bool back = state != SoundState::Ok;
+            if (back) { backs++; flowMs = 0u; }
+            state = SoundState::Ok;
+            restart(s);
+            return back ? SoundEvent::Back : SoundEvent::None;
+        }
+        if (!s.running || s.out == 0u) {
+            restart(s);
+            return SoundEvent::None;
+        }
+        quietMs += gap;
+        if (quietMs < kSoundQuietMs / 2u) { readThen = s.dspRead; sentThen = s.dspSent; }
+        if (quietMs < kSoundQuietMs) return SoundEvent::None;
+        dspReads = s.dspRead != readThen;
+        dspSends = s.dspSent != sentThen;
+        switch (state) {
+        case SoundState::Ok:
+            stops++;
+            ask();
+            return SoundEvent::Stopped;
+        case SoundState::PathDead:
+            if (rebuilt || !s.mayRebuild) break;
+            rebuilt = true;
+            rebuilds++;
+            restart(s);
+            return SoundEvent::Rebuild;
+        case SoundState::DspDead:
+            if ((sinceAskMs += gap) < kSoundAskMs) break;
+            ask();
+            return SoundEvent::AskAgain;
+        case SoundState::Asking: break;
+        }
+        return SoundEvent::None;
+    }
+
+    // The sound path rested and does not start any more: the DSP may have died in the meantime, with no block out.
+    SoundEvent startFailed() {
+        if (state == SoundState::Asking || state == SoundState::DspDead) return SoundEvent::None;
+        const bool first = state == SoundState::Ok;
+        if (first) stops++;
+        quietMs = 0u;
+        dspReads = dspSends = false;
+        ask();
+        return first ? SoundEvent::Stopped : SoundEvent::AskAgain;
+    }
+
+    // The answer to Stopped and AskAgain. True: this is news, worth a line in the log.
+    bool answered(bool yes) {
+        if (state != SoundState::Asking) return false;
+        state = yes ? SoundState::PathDead : SoundState::DspDead;
+        if (!yes && before != SoundState::DspDead) dspStops++;
+        sinceAskMs = 0u;
+        return state != before;
+    }
+
+    // The DSP answered some other request.
+    void heard() {
+        if (state == SoundState::DspDead) state = SoundState::PathDead;
+    }
+
+private:
+    void ask() { before = state; state = SoundState::Asking; }
+    void restart(const SoundSample &s) { quietMs = 0u; readThen = s.dspRead; sentThen = s.dspSent; }
+};
+
+// The memory of the sound blocks may be taken away from the DSP only when it has confirmed the end of everything that uses it. A
+// DSP that touches it later faults, and that brings the whole SoC down (L-19). No answer, or a no, counts as "still in use".
+static inline bool maySoundMemoryGo(uint32_t unconfirmed, bool linkUp, bool mapped) {
+    return unconfirmed == 0u && (linkUp || !mapped);
+}
+
 // ---- Qualcomm GLINK SSR ("glink_ssr") wire protocol ----
 // Standard 48-byte DO_CLEANUP request and 12-byte CLEANUP_DONE reply exchanged with
 // peer DSPs (e.g. ADSP over pt[01]) so peers tear down direct SMEM GLINK partitions

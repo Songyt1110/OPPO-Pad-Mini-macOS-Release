@@ -1190,6 +1190,20 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
         assert(h.hasUplink && !h.hasReset);
         assert(h.seqTag == rdLe16(leg + 12u));
 
+        // Two frames in a row whose bytes have the same sum: a pen frame, one number later and one byte shorter. The second one was taken for
+        // the first, never acknowledged, and the controller waited.
+        uint8_t one[16] = {}, two[16] = {};
+        one[0] = 0x80u; one[1] = 0x05u; one[2] = 0x78u; one[4] = 0x2au; one[6] = 0x50u; one[7] = 0x03u;
+        memcpy(two, one, sizeof(two));
+        two[4] = 0x2bu; two[6] = 0x4fu;
+        fillGoodixChecksum16Le(one, 14u);
+        fillGoodixChecksum16Le(two, 14u);
+        const GoodixHbpHeader h1 = parseGoodixHbpHeader(one, proto, 4096u), h2 = parseGoodixHbpHeader(two, proto, 4096u);
+        assert(h1.status == kHbpHdrOk && h2.status == kHbpHdrOk && h1.seqTag == h2.seqTag);
+        assert(h1.frameTag != h2.frameTag && judgeFrame(h2.frameTag, h1.frameTag, 0u) == kFrameNew);
+        // The same frame again: just acknowledged, or the acknowledgement was lost.
+        assert(judgeFrame(h1.frameTag, h1.frameTag, 19u) == kFrameSeen && judgeFrame(h1.frameTag, h1.frameTag, 20u) == kFrameStuck);
+
         // Corrupt checksum rejected cleanly
         leg[4] ^= 0x04u;
         h = parseGoodixHbpHeader(leg, proto, 4096u);
