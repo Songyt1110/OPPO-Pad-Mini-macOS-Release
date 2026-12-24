@@ -3119,6 +3119,21 @@ ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
+for old, new in (
+    ('directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);',
+     'directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited, uint64_t base);'),
+    ('                                         uint64_t *waited)\n{\n', '                                         uint64_t *waited, uint64_t base)\n{\n'),
+    ('    IOMemoryDescriptor *buffer;\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }\n'
+     '  } bops = {buffer};',
+     '    IOMemoryDescriptor *buffer;\n    uint64_t base;   // where in the buffer this piece of the request begins\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(base + at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(base + at, p, n); }\n'
+     '  } bops = {buffer, base};'),
+):
+    require(ram_block_patched.count(old) == 1, f'NativeRamBlock directReadWrite anchor changed: {old[:60]!r}')
+    ram_block_patched = ram_block_patched.replace(old, new)
 # A request in direct mode: what doAsyncReadWrite did on the caller's thread moves into runJob, which one of the disk's own threads
 # (large requests) or still the caller (small ones) runs; see Opd2515DiskWorkers.h.
 job_from = '    uint64_t done = 0, waited = gated - entered;\n'
@@ -3126,11 +3141,13 @@ job_to = '    completion->action(completion->target, completion->parameter, resu
 require(ram_block_patched.count(job_from) == 1 and ram_block_patched.count(job_to) == 1, 'NativeRamBlock direct request anchors changed')
 job_at, job_end = ram_block_patched.index(job_from), ram_block_patched.index(job_to) + len(job_to)
 job_body = ram_block_patched[job_at:job_end]
-for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('completion->', 'job.done.')):
+for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('&done, &waited)', '&done, &waited, job.at)'),
+                 ('const IOReturn result', 'IOReturn result'), ('completion->', 'job.done.'),
+                 ('    IOLockLock(gate);\n', '    if (!workers.last(job, &result, &done)) return;\n    IOLockLock(gate);\n')):
     require(old in job_body, f'NativeRamBlock direct request: {old} missing')
     job_body = job_body.replace(old, new)
 ram_block_patched = (ram_block_patched[:job_at] +
-                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
+                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion, 0, nullptr};\n'
                      '    if (!workers.give(job)) runJob(job);\n' + ram_block_patched[job_end:])
 method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
 require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
