@@ -62,6 +62,7 @@ namespace {
 constexpr unsigned long kSiocSa80211 = 0x802869c8UL; // _IOW('i', 200, apple80211req)
 constexpr unsigned long kSiocGa80211 = 0xc02869c9UL; // _IOWR('i', 201, apple80211req)
 constexpr int32_t  kA80211IocCardCaps         = 12;
+constexpr int32_t  kA80211IocCipherKey        = 3;
 constexpr int32_t  kA80211IocVirtualIfCreate  = 94;
 constexpr int32_t  kA80211IocVirtualIfDelete  = 95;
 constexpr int32_t  kA80211IocGatewayAddress   = 450;
@@ -161,10 +162,19 @@ void deriveBoardMac(uint8_t out[6]) {
 }  // namespace
 
 // ---- User client for macOS CoreWLAN / airportd / wifip2pd (IOServiceOpen type 0) ----
+
+// eapolclient is a platform binary that runs as the console user (uid 501,
+// non-admin) but holds the Apple-private 802.1X supplicant entitlement. The
+// CIPHER_KEY/MSK setter must accept that client (or an administrator) while
+// rejecting arbitrary unprivileged processes that happen to race the short
+// enterprise KEYS window. Verified on OPD2515 macOS 27.3 eapolclient codesign.
+constexpr const char *kOpdEntWlanAuthentication = "com.apple.wlan.authentication";
+
 class Opd2515WifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(Opd2515WifiUserClient)
     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
     bool fAdmin = false;
+    bool fWlanAuthEntitled = false;
     bool fIsAwdl = false;
     int  fPid = 0;
     char fProc[20] = {};
@@ -185,11 +195,21 @@ public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
         fAdmin = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        // copyClientEntitlement returns a retained OSObject* (+1) when present.
+        // The boolean entitlement is kOSBooleanTrue; release the reference.
+        OSObject *wlanEnt = IOUserClient::copyClientEntitlement(owningTask, kOpdEntWlanAuthentication);
+        if (wlanEnt) {
+            fWlanAuthEntitled = (wlanEnt == kOSBooleanTrue);
+            wlanEnt->release();
+        }
         fPid = proc_selfpid();
         memset(fProc, 0, sizeof(fProc));
         proc_selfname(fProc, sizeof(fProc));
         return true;
     }
+
+    bool mskCallerAuthorized() const { return fAdmin || fWlanAuthEntitled; }
+    bool isWlanAuthEntitled() const { return fWlanAuthEntitled; }
 
     void haltEventPipe() {
         OSAsyncReference64 oldRef = {};
@@ -378,13 +398,22 @@ public:
                 else if (room != 0u && room != 4u) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
                 memcpy(input + kRequestAt + 24u, &length, 4u);
             }
+            // The enterprise MSK setter is only reachable by an administrator
+            // or a client holding com.apple.wlan.authentication (eapolclient),
+            // and only while the enterprise L2 join is waiting for the RSN
+            // handshake. The state window alone must not widen access to every
+            // unprivileged process that can open this UserClient.
+            const bool enterpriseMskWindow = !fIsAwdl &&
+                mskCallerAuthorized() &&
+                reqType == kA80211IocCipherKey &&
+                opd2515_wifi_enterprise_msk_window_open();
             if (!((isSet || code == kSiocGa80211) && length <= kDataMax && sent <= kDataMax)) {
                 sm8845_usbcon_printf("[wifi-uc] REJECT proc=%s(%d) bad args code=0x%x type=%d sent=%u len=%u room=%u\r\n",
                                      fProc, fPid, code, reqType, sent, length, room);
-            } else if (isSet && !fAdmin) {
+            } else if (isSet && !fAdmin && !enterpriseMskWindow) {
                 result = kIOReturnNotPrivileged;
-                sm8845_usbcon_printf("[wifi-uc] REJECT NotPrivileged proc=%s(%d) admin=%u SET type=%d sent=%u len=%u\r\n",
-                                     fProc, fPid, fAdmin ? 1u : 0u, reqType, sent, length);
+                sm8845_usbcon_printf("[wifi-uc] REJECT NotPrivileged proc=%s(%d) admin=%u wlanAuth=%u SET type=%d sent=%u len=%u\r\n",
+                                     fProc, fPid, fAdmin ? 1u : 0u, fWlanAuthEntitled ? 1u : 0u, reqType, sent, length);
             } else {
                 if (sent < length) memset(input + kDataAt + sent, 0, length - sent);
                 if (!fIsAwdl && gAwdlEnabled && isSet && reqType == kA80211IocVirtualIfCreate) {
@@ -545,9 +574,10 @@ public:
         static uint32_t sClientOpens = 0u;
         uint32_t n = __atomic_add_fetch(&sClientOpens, 1u, __ATOMIC_RELAXED);
         if (n <= 64u) {
-            sm8845_usbcon_printf("[wifi-net] newUserClient #%u opened proc=%s(%d) awdl=%u admin=%u type=%u\r\n",
+            sm8845_usbcon_printf("[wifi-net] newUserClient #%u opened proc=%s(%d) awdl=%u admin=%u wlanAuth=%u type=%u\r\n",
                                  n, client->clientProc(), client->clientPid(),
-                                 fIsAwdl ? 1u : 0u, client->isAdmin() ? 1u : 0u, type);
+                                 fIsAwdl ? 1u : 0u, client->isAdmin() ? 1u : 0u,
+                                 client->isWlanAuthEntitled() ? 1u : 0u, type);
         }
         if (!fIsAwdl) opd2515_wifi_net_on_client_opened();
         *handler = client;

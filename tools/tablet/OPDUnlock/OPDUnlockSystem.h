@@ -15,11 +15,14 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <Security/Security.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <map>
+#include <cerrno>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -33,6 +36,7 @@ static constexpr const char *kBackupDir       = "/Library/Application Support/or
 static constexpr const char *kVaultPath       = "/Library/Application Support/org.unixnu.OPDUnlock/vault.json";
 static constexpr const char *kLockoutPath     = "/Library/Application Support/org.unixnu.OPDUnlock/lockout.json";
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
+static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
@@ -102,25 +106,26 @@ inline bool readTextFile(const char *path, std::string &out) {
 
 inline bool writeTextFileAtomic(const char *path, const std::string &content, mode_t mode) {
     if (!ensureBaseDir()) return false;
-    std::string tmpPath = std::string(path) + ".tmp." + std::to_string(getpid());
-    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+    std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+    int fd = mkstemp(tmpPath.data());
     if (fd < 0) return false;
-    fchmod(fd, mode);
-    fchown(fd, 0, 0);
-    size_t off = 0;
-    while (off < content.size()) {
-        ssize_t w = write(fd, content.data() + off, content.size() - off);
-        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
-        off += static_cast<size_t>(w);
-    }
-    fsync(fd);
-    close(fd);
-    if (rename(tmpPath.c_str(), path) != 0) {
+    if (fchown(fd, 0, 0) != 0 || fchmod(fd, mode) != 0) {
+        close(fd);
         unlink(tmpPath.c_str());
         return false;
     }
-    chmod(path, mode);
-    chown(path, 0, 0);
+    size_t off = 0;
+    while (off < content.size()) {
+        ssize_t w = write(fd, content.data() + off, content.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
+        off += static_cast<size_t>(w);
+    }
+    const bool synced = fsync(fd) == 0;
+    if (close(fd) != 0 || !synced || rename(tmpPath.c_str(), path) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -440,6 +445,125 @@ inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
     }
 }
 
+inline bool ensureAuthDbBackupDir(std::string &errMsg) {
+    // Ensure the parent (/Library/Application Support/org.unixnu.OPDUnlock)
+    // first: mkdir(kBackupDir) alone fails ENOENT when the base dir is absent
+    // (standalone call / future vault-less mode).
+    if (!ensureBaseDir()) {
+        errMsg = std::string("ensure parent dir ") + kBaseDir + " failed";
+        return false;
+    }
+    if (mkdir(kBackupDir, 0700) != 0) {
+        if (errno != EEXIST) {
+            errMsg = std::string("mkdir ") + kBackupDir + " failed: " + std::strerror(errno);
+            return false;
+        }
+        // EEXIST: validate it is actually a directory (concurrent callers / a
+        // stray file must not make later backup writes fail obscurely).
+        struct stat st = {};
+        if (stat(kBackupDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            errMsg = std::string(kBackupDir) + " exists and is not a directory";
+            return false;
+        }
+    }
+    (void)chmod(kBackupDir, 0700);
+    (void)chown(kBackupDir, 0, 0);
+    return true;
+}
+
+// Ensure the pristine AuthorizationDB backup for one right exists. An existing
+// backup is the immutable restore point and is never overwritten. When missing,
+// snapshot the LIVE right via `security authorizationdb read`; for
+// system.login.console the pure planConsoleBackup() policy refuses to snapshot
+// an already-plugin-modified DB (which would destroy the ability to restore the
+// stock mechanism). The blob is validated as a plist and written atomically
+// with 0600 root:wheel permissions. This closes the first-install gap where
+// enable-authdb required backups that no shipped step ever created.
+inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
+                                std::string &errMsg) {
+    @autoreleasepool {
+        if (!right || !*right || !backupPath || !*backupPath) {
+            errMsg = "ensureAuthDbBackup: bad arguments";
+            return false;
+        }
+        // Self-contained: ensure the backup directory (and its parent) even if
+        // this helper is invoked without enableAuthDb()'s explicit preparation.
+        std::string dirErr;
+        if (!ensureAuthDbBackupDir(dirErr)) {
+            errMsg = dirErr;
+            return false;
+        }
+        // A backup is the immutable restore point: accept only a real,
+        // non-empty regular file. lstat (instead of fileExistsAtPath:) rejects
+        // a symlink/directory placeholder, and st_size>0 rejects truncated
+        // leftovers from a crashed writer. Anything else fails closed rather
+        // than being silently reused as the "pristine" restore point.
+        struct stat bakSt = {};
+        if (lstat(backupPath, &bakSt) == 0) {
+            if (S_ISREG(bakSt.st_mode) && bakSt.st_size > 0) return true;
+            errMsg = std::string("backup path ") + backupPath +
+                     " exists but is not a non-empty regular file; refusing to reuse";
+            return false;
+        } else if (errno != ENOENT) {
+            errMsg = std::string("lstat ") + backupPath + " failed: " + std::strerror(errno);
+            return false;
+        }
+
+        std::string xml;
+        if (!runTask(@"/usr/bin/security",
+                     @[@"authorizationdb", @"read", [NSString stringWithUTF8String:right]],
+                     nil, &xml) || xml.empty()) {
+            errMsg = std::string("failed to read current ") + right + " for pristine backup";
+            return false;
+        }
+
+        if (std::strcmp(right, "system.login.console") == 0) {
+            opd_unlock::AuthDbBackupPlan plan = opd_unlock::planConsoleBackup(
+                false, xml, "loginwindow:login", kPluginMechanism);
+            if (plan.action != opd_unlock::AuthDbBackupAction::CreateFromCurrent) {
+                errMsg = std::string("refusing to snapshot ") + right + " as pristine backup: " +
+                         (plan.reason ? plan.reason : "unrecognized authorizationdb");
+                return false;
+            }
+        }
+
+        NSData *data = [NSData dataWithBytes:xml.data() length:xml.size()];
+        NSError *perr = nil;
+        id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                             options:0 format:nil error:&perr];
+        if (!plist) {
+            errMsg = std::string("current ") + right + " is not a valid plist: " +
+                     (perr ? perr.localizedDescription.UTF8String : "unknown error");
+            return false;
+        }
+        // Shape validation. Every authorizationdb right entry is a dictionary.
+        // system.login.console additionally carries the `mechanisms` array that
+        // enableAuthDb() rewrites. system.login.screensaver instead carries a
+        // `rule` array (verified verbatim on macOS 27), so requiring
+        // `mechanisms` for it would reject a valid stock screensaver backup.
+        if (![plist isKindOfClass:[NSDictionary class]]) {
+            errMsg = std::string("current ") + right + " plist is not a dictionary";
+            return false;
+        }
+        if (std::strcmp(right, "system.login.console") == 0) {
+            id mechanisms = [(NSDictionary *)plist objectForKey:@"mechanisms"];
+            if (![mechanisms isKindOfClass:[NSArray class]]) {
+                errMsg = "current system.login.console plist lacks an NSArray mechanisms";
+                return false;
+            }
+        }
+
+        // Atomic 0600 root:wheel write. writeTextFileAtomic() fchmod/fchown the
+        // temp fd BEFORE rename, so there is no transient world-readable 0644
+        // window (NSDataWritingAtomic + post-hoc chmod had one under umask).
+        if (!writeTextFileAtomic(backupPath, xml, 0600)) {
+            errMsg = std::string("failed writing backup ") + backupPath;
+            return false;
+        }
+        return true;
+    }
+}
+
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
         // Safety check: refuse to enable if plugin bundle or backup is missing or no vault slot is enabled
@@ -447,15 +571,30 @@ inline bool enableAuthDb(std::string &errMsg) {
             errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
             return false;
         }
-        NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
-        NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
-        if (!bakData) {
-            errMsg = "Missing backup system.login.console.plist";
-            return false;
-        }
         opd_unlock::VaultEnvelope env;
         if (!loadVault(env) || (!env.pinSlot.enabled && !env.patternSlot.enabled)) {
             errMsg = "No PIN or pattern configured in vault";
+            return false;
+        }
+
+        // Self-heal the pristine AuthDB backups. First-time installs used to
+        // fail here with "Missing backup ..." because no install step created
+        // them; snapshot the live stock rights now (never clobber an existing
+        // backup). Both rights are needed by restore_authdb.sh / disableAuthDb.
+        std::string backupErr;
+        const std::string consoleBak = std::string(kBackupDir) + "/system.login.console.plist";
+        const std::string screensaverBak = std::string(kBackupDir) + "/system.login.screensaver.plist";
+        if (!ensureAuthDbBackupDir(backupErr) ||
+            !ensureAuthDbBackup("system.login.console", consoleBak.c_str(), backupErr) ||
+            !ensureAuthDbBackup("system.login.screensaver", screensaverBak.c_str(), backupErr)) {
+            errMsg = backupErr;
+            return false;
+        }
+
+        NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
+        NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
+        if (!bakData) {
+            errMsg = "Missing backup system.login.console.plist after auto-backup";
             return false;
         }
 
@@ -528,10 +667,114 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
 
 // -----------------------------------------------------------------------------
 // Root IOKit HID kDevControl (0x27c6:0x9969) Touch Mode Guard
+// Opt-in L1 macOS VM Sandbox Mock: if `OPD_UNLOCK_MOCK_HID_PATH` is explicitly
+// set in the environment, read/write a JSON state file at that path instead of
+// opening physical 0x27c6:0x9969 IOHIDDevice. Strictly inactive when unset.
 // -----------------------------------------------------------------------------
 class HidTouchModeGuard {
+    static const char *mockHidPath() {
+        const char *p = getenv("OPD_UNLOCK_MOCK_HID_PATH");
+        return (p && p[0] != '\0') ? p : nullptr;
+    }
+
+    static bool mockReadState(const char *path, uint32_t &mode, opd2515_touch::GestureConfig &cfg) {
+        mode = opd2515_touch::kModeTrackpad;
+        cfg = opd2515_touch::defaultGestureConfig();
+        struct stat st = {};
+        if (lstat(path, &st) != 0) {
+            return errno == ENOENT; // only missing file defaults to fresh state; other errors fail
+        }
+        if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            return false; // refuse symlinks and non-regular files (root safety)
+        }
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        std::string txt;
+        char buf[1024];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) {
+            txt.append(buf, static_cast<size_t>(n));
+            if (txt.size() > 65536u) { close(fd); return false; }
+        }
+        close(fd);
+        if (n < 0) return false;
+        if (txt.empty()) return false;
+
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:txt.data() length:txt.size()];
+            NSError *err = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+            if (!obj || ![obj isKindOfClass:[NSDictionary class]]) return false;
+            NSDictionary *dict = (NSDictionary *)obj;
+            if ([dict[@"mode"] isKindOfClass:[NSNumber class]]) {
+                mode = [dict[@"mode"] unsignedIntValue];
+            }
+            if ([dict[@"rot"] isKindOfClass:[NSNumber class]]) {
+                uint32_t norm = opd_unlock::normalizeDisplayRotationDeg([dict[@"rot"] intValue]);
+                cfg.displayRotation = static_cast<uint8_t>((norm / 90u) & 3u);
+            }
+            if ([dict[@"auto_rot"] isKindOfClass:[NSNumber class]]) {
+                cfg.autoRotateEnable = [dict[@"auto_rot"] boolValue];
+            }
+            if ([dict[@"rot_lock"] isKindOfClass:[NSNumber class]]) {
+                cfg.rotationLocked = [dict[@"rot_lock"] boolValue];
+            }
+            if ([dict[@"dyn_vol"] isKindOfClass:[NSNumber class]]) {
+                cfg.dynamicVolumeKeys = [dict[@"dyn_vol"] boolValue];
+            }
+        }
+        return true;
+    }
+
+    static bool mockWriteState(const char *path, uint32_t mode, const opd2515_touch::GestureConfig &cfg) {
+        struct stat st = {};
+        if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) {
+            return false; // never follow or overwrite symlinks
+        }
+        char buf[192];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}\n",
+                         mode,
+                         static_cast<unsigned>(cfg.displayRotation & 3u) * 90u,
+                         cfg.autoRotateEnable ? 1u : 0u,
+                         cfg.rotationLocked ? 1u : 0u,
+                         cfg.dynamicVolumeKeys ? 1u : 0u);
+        if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
+
+        std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+        std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
+        if (fd < 0) return false;
+        (void)fchmod(fd, 0600);
+        size_t off = 0u;
+        const size_t total = static_cast<size_t>(n);
+        while (off < total) {
+            ssize_t w = write(fd, buf + off, total - off);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                close(fd);
+                unlink(tmpl.data());
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
+        close(fd);
+        if (rename(tmpl.data(), path) != 0) {
+            unlink(tmpl.data());
+            return false;
+        }
+        return true;
+    }
+
 public:
     bool readMode(uint32_t &outMode, opd2515_touch::GestureConfig *outCfg = nullptr) {
+        if (const char *mp = mockHidPath()) {
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            if (!mockReadState(mp, outMode, cfg)) return false;
+            if (outCfg) *outCfg = cfg;
+            return true;
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -566,6 +809,12 @@ public:
     }
 
     bool writeMode(uint32_t newMode) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = 0u;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            return mockWriteState(mp, newMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -597,6 +846,17 @@ public:
     // Sync rotation & dynamic-volume-key flags to kernel kDevControl (0x27c6:0x9969)
     // using ONLY kCtrlApplyRotation so existing trackpad gesture settings stay untouched.
     bool writeRotation(uint32_t rotDeg, bool autoRotate, bool rotLocked, bool dynVol) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = opd2515_touch::kModeTrackpad;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            uint32_t norm = opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg));
+            cfg.displayRotation   = static_cast<uint8_t>((norm / 90u) & 3u);
+            cfg.autoRotateEnable  = autoRotate;
+            cfg.rotationLocked    = rotLocked;
+            cfg.dynamicVolumeKeys = dynVol;
+            return mockWriteState(mp, curMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };

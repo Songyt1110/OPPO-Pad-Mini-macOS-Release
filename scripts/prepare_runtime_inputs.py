@@ -36,6 +36,7 @@ import sys
 import tempfile
 import uuid
 import zlib
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -325,6 +326,25 @@ def validate_dbr_seed(path: Path, expected_uuid: str = DEFAULT_VOLUME_UUID) -> d
     }
 
 
+def _verify_vroot_signature(header: bytes, key: bytes) -> bool:
+    """Verify the fixed RSA-3072/SHA-256 PKCS#1 v1.5 signature in a VROOT01 header."""
+    # The caller has already checked the signed-header length and VROOTKEY
+    # format (3072-bit odd modulus, exponent 65537).
+    modulus = int.from_bytes(key[8:-3], "big")
+    signature = int.from_bytes(header[VROOT_HEADER_BYTES:], "big")
+    if signature >= modulus:
+        return False
+
+    # RFC 8017 sections 8.2.2 and 9.2: compare the complete recovered encoding
+    # with EMSA-PKCS1-v1_5, including padding and the SHA-256 DigestInfo prefix.
+    digest_info = (bytes.fromhex("3031300d060960864801650304020105000420")
+                   + hashlib.sha256(header[:VROOT_HEADER_BYTES]).digest())
+    padding = b"\xff" * (VROOT_SIGNATURE_BYTES - len(digest_info) - 3)
+    expected = b"\x00\x01" + padding + b"\x00" + digest_info
+    recovered = pow(signature, 65537, modulus).to_bytes(VROOT_SIGNATURE_BYTES, "big")
+    return recovered == expected
+
+
 def validate_root_policies(policy_dir: Path) -> dict:
     """Validate verified-root-26C5035r/{OS,SystemOS,App}/{manifest.header.bin,trusted-key.bin,verification.json}."""
     if not policy_dir.is_dir():
@@ -344,8 +364,11 @@ def validate_root_policies(policy_dir: Path) -> dict:
         key = key_p.read_bytes()
         hdr = hdr_p.read_bytes()
         key_sha = hashlib.sha256(key).hexdigest()
-        if len(key) != 395 or key[:8] != b"VROOTKEY" or key[-3:] != b"\x01\x00\x01":
-            raise ValueError(f"{key_p}: invalid 395-byte VROOTKEY anchor")
+        if (
+            len(key) != 395 or key[:8] != b"VROOTKEY" or key[-3:] != b"\x01\x00\x01"
+            or not (key[8] & 0x80) or not (key[-4] & 1)
+        ):
+            raise ValueError(f"{key_p}: invalid 395-byte RSA-3072 VROOTKEY anchor")
         if len(hdr) != 544 or hdr[:8] != b"VROOT01\x00":
             raise ValueError(f"{hdr_p}: invalid 544-byte VROOT01 signed header")
         magic, ver, hsz, bsz, flags, img_b, cnt, vol_u, img_h, tbl_h, key_h, gen = struct.unpack_from(
@@ -366,6 +389,8 @@ def validate_root_policies(policy_dir: Path) -> dict:
             or gen < 1
         ):
             raise ValueError(f"{hdr_p}: header fields do not match pinned 26C5035r {name} invariants")
+        if not _verify_vroot_signature(hdr, key):
+            raise ValueError(f"{hdr_p}: invalid RSA-3072 signature for {name}")
         if (
             rec.get("real_c_signature_and_block_verification") is not True
             or rec.get("original_image_modified") is not False
@@ -718,8 +743,10 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
     runtime_dir.mkdir(parents=True, exist_ok=True)
     local_toml = unixnu_dir / "unixnu.local.toml"
 
-    with tempfile.TemporaryDirectory(prefix="opd-rt-import-") as td:
-        td_p = Path(td)
+    with ExitStack() as staging:
+        td_p = Path(staging.enter_context(
+            tempfile.TemporaryDirectory(prefix=".opd-rt-import-", dir=runtime_dir)
+        ))
         staged_gpu = td_p / "gpu.bin"
         staged_trust = td_p / "trust.bundle"
         staged_data = td_p / "data.dbr"
@@ -743,8 +770,9 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
             shutil.copy2(trust_src, staged_trust)
             shutil.copy2(data_src, staged_data)
         else:
-            fat_img = td_p / "fat32.img"
             if args.boot_img:
+                boot_stage = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix="opd-rt-boot-")))
+                fat_img = boot_stage / "fat32.img"
                 _extract_ramdisk_from_bootimg(args.boot_img.expanduser().resolve(), fat_img)
                 prefixes = ("kernel.macho",)
             else:
@@ -767,7 +795,7 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
             if not copied_ok:
                 raise SystemExit("ERROR: Could not extract .gpuaddon, .trustcache, and scratch-data.img from image")
 
-        # Validate all 3 extracted files strictly before touching runtime/
+        # Validate all 3 extracted files before replacing any existing runtime payload.
         gpu_meta = validate_gpu_addon(staged_gpu)
         trust_meta = validate_trust_bundle(staged_trust)
         data_meta = validate_dbr_seed(staged_data)
@@ -781,17 +809,24 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
         dst_trust = runtime_dir / "opd2515-owner-trust-gpu.bundle"
         dst_data = runtime_dir / data_name
 
-        for src, dst in ((staged_gpu, dst_gpu), (staged_trust, dst_trust), (staged_data, dst_data)):
-            tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
-            shutil.copy2(src, tmp_dst)
-            os.replace(tmp_dst, dst)
-
+        pending = [(staged_gpu, dst_gpu), (staged_trust, dst_trust), (staged_data, dst_data)]
         if local_toml.is_file():
-            update_local_toml_key(local_toml, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
-            update_local_toml_key(local_toml, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
-            update_local_toml_key(local_toml, "data_ramdisk", str(RUNTIME_REL / dst_data.name))
+            # Preserve a symlink to the local configuration by replacing its target.
+            toml_target = local_toml.resolve()
+            toml_stage = Path(staging.enter_context(
+                tempfile.TemporaryDirectory(prefix=".opd-rt-config-", dir=toml_target.parent)
+            )) / toml_target.name
+            shutil.copy2(toml_target, toml_stage)
+            update_local_toml_key(toml_stage, "gpu_addon", str(RUNTIME_REL / dst_gpu.name))
+            update_local_toml_key(toml_stage, "owner_trust_cache", str(RUNTIME_REL / dst_trust.name))
+            update_local_toml_key(toml_stage, "data_ramdisk", str(RUNTIME_REL / dst_data.name))
+            pending.append((toml_stage, toml_target))
 
+        # Generating or checking local root policies can fail, for example if
+        # OpenSSL is unavailable. Finish that step before publishing the import.
         pmeta = ensure_root_policies(unixnu_dir)
+        for src, dst in pending:
+            os.replace(src, dst)
 
         print("SUCCESS: Imported and verified all 3 runtime payloads from your existing installation!")
         print(f"  1. {dst_gpu.name:34s} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries, sha256={gpu_meta['sha256'][:16]}...)")

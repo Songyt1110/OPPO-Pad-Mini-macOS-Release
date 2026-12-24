@@ -7,6 +7,7 @@
 // battery percentage, charging status, voltage, current, temperature, and adapter details.
 //
 // Build rule: compiled with __mod_init_func stripped; static init runs via preModLoad/postModLoad.
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -20,6 +21,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
 #include <mach/kmod.h>
 #include <string.h>
 
@@ -41,6 +43,8 @@ void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.c
 extern kmod_info_t g_kernel_kmod_info;
 
 static volatile uint32_t gPretendBattery;   // s6 pm battery <0|1>
+#endif
+
 namespace {
 
 constexpr uint32_t kBattmgrOwner    = 32778u; // 0x800a
@@ -55,13 +59,34 @@ constexpr uint32_t kOpSoccpGet      = 0x301u; // Verified from oplus_chg_v2.ko b
 constexpr uint32_t kRingSlots       = 16u;
 constexpr uint32_t kMaxMsg          = OPD2515_GLINK_MAX_MSG;
 constexpr uint32_t kReqTimeoutMs    = 1500u;
+constexpr uint32_t kMaxSendRetries  = 8u;
 constexpr uint32_t kRefreshMs       = 5000u;
 constexpr uint32_t kRestRefreshMs   = 20000u;   // on battery, as a Mac does it: a charger tells of itself, and every round wakes powerd and its listeners
 constexpr uint32_t kFastRefreshMs   = 500u;     // while fast charging: the adapter is told the voltage, the stock driver reads it as often
 constexpr uint32_t kKeptRefreshMs   = 200u;     // VBUS is away, the plug still in: back within 3 s or unplugged
 constexpr uint32_t kFastFullEvery   = 10u;
 constexpr uint32_t kPlugWatchMs     = 3000u;    // as often for this long after the charger side has said that something about the plug changed
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
 constexpr uint32_t kMaxGlinkOwners  = 4u;
+
+static uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+// Publish at workloop callback boundaries. Sysctl readers never enter
+// the workloop or read a partially advanced cursor/timer pair.
+struct PollSnapshot {
+    uint32_t up, cycles, cursor, inFlight, retryPending, scanning;
+    uint32_t rxOk, rxErr, timeouts, sendErr, sendDrop;
+    int32_t lastSendRc;
+    uint32_t lastSendOp, lastSendProp;
+    uint64_t lastProgressMs, lastFinishMs;
+    uint32_t refreshFire, reqArm, reqFire, rxMismatch, recoverStall, chanDownCnt, chanUpCnt;
+};
+static PollSnapshot gPollSnapshot = {};
+static uint32_t timerAddErr = 0, rxDrop = 0;
 
 struct PmicGlinkOwnerSlot {
     uint32_t            owner;
@@ -94,6 +119,8 @@ static void notifyGlinkOwnersState(int up) {
         }
     }
 }
+
+#endif
 
 // SM8845P (Alor) / OPD2515 PMIC-GLINK BATTMGR property IDs (verified live via `rproc bat scan` on Boot #50)
 enum BatProp : uint32_t {
@@ -156,12 +183,6 @@ static inline bool isPlugNews(uint32_t code) {
     return code == 0x32u || code == 0x51u || code == 0x53u || code == 0x55u || code == 0x57u || code == 0x58u;
 }
 
-static inline uint64_t uptimeMs() {
-    uint64_t ns = 0ULL;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000ULL;
-}
-
 static inline uint32_t le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
@@ -177,6 +198,7 @@ static inline void put32(uint8_t *p, uint32_t v) {
 
 } // namespace
 
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
 // powerd reads the battery per pack and per bank and looks for these two objects every 250 ms while they are missing. This battery is one
 // pack with one bank.
 class AppleSmartBatteryPack : public IOService {
@@ -203,9 +225,8 @@ class Opd2515Battery : public IOPMPowerSource {
     uint32_t ringHead = 0, ringCount = 0;
 
     OpdGlinkHandle *chan = nullptr;
-    volatile uint32_t chanUp = 0, chanChanged = 0;
     volatile uint32_t refreshReq = 0, plugLookReq = 0, probeSuspReq = 0, probeOutSuspReq = 0;
-    volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0, chgSuspActive = 0;
+    volatile uint32_t chgSuspReqSec = 0, chgResumeReq = 0;
     volatile uint32_t chgLimitSetReq = 0, chgLimitReqEn = 0, chgLimitReqPct = 80u, chgLimitPaused = 0;
     volatile uint32_t oemGetReq = 0, oemGetProp = 0, oemGetPendingProp = 0xffffffffu;
     volatile uint32_t oemGetSeq = 0, oemSetSeq = 0, pdoSeq = 0;
@@ -222,13 +243,22 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
     int32_t  oemTempCentiC = 0;
     volatile uint32_t oemTempValid = 0;
-    volatile uint32_t fcActive = 0, fcVbusMv = 0, fcIbusMa = 0;
+    volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
+#else
+struct Opd2515Battery : BatteryPollFixture {
+#endif
+    volatile uint32_t chanUp = 0, chanChanged = 0;
+    volatile uint32_t scanReq = 0;
+    volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
     bool wasUp = false;
     bool published = false;
 
     // Poll state
     bool inFlight = false;
+    bool retryPending = false;
+    uint32_t retryCount = 0;
+    uint64_t reqStartMs = 0;
     uint32_t cursor = kPollCount;
     uint32_t cycleMask = 0u;          // which of kPollList this cycle reads
     bool plugCycle = false;           // only the plug (kPollPlug)
@@ -236,7 +266,7 @@ class Opd2515Battery : public IOPMPowerSource {
     bool cycleAgain = false;          // something happened during a cycle
     bool wasOnline = false, kept = false;
     int32_t wasStatus = -1;
-    uint64_t plugWatchUntil = 0ULL;   // uptimeMs
+    uint64_t plugWatchUntil = 0ULL;   // nowMs
     uint64_t plugNewsAt = 0ULL;       // the first notification since the last change was told to macOS
     uint32_t plugNews = 0u;           // and which one
     int32_t vals[kPollCount];
@@ -248,14 +278,40 @@ class Opd2515Battery : public IOPMPowerSource {
     uint32_t scanProp = 0;
 
     uint32_t rxTotal = 0, rxOk = 0, rxErr = 0, rxNotif = 0, timeouts = 0, cycles = 0;
+    uint32_t sendErr = 0, sendDrop = 0, lastSendOp = 0, lastSendProp = 0;
+    int32_t lastSendRc = 0;
+    uint32_t reqArm = 0, reqFire = 0, refreshFire = 0, rxMismatch = 0, recoverStall = 0;
+    uint32_t chanUpCnt = 0, chanDownCnt = 0;
+    uint64_t lastProgressMs = 0, lastFinishMs = 0;
 
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
+    void publishPollSnapshot() const {
+        glinkOwnerLock();
+        gPollSnapshot = {wasUp, cycles, cursor, inFlight, retryPending, scanning,
+                         rxOk, rxErr, timeouts, sendErr, sendDrop, lastSendRc, lastSendOp,
+                         lastSendProp, lastProgressMs, lastFinishMs, refreshFire, reqArm,
+                         reqFire, rxMismatch, recoverStall, chanDownCnt, chanUpCnt};
+        glinkOwnerUnlock();
+    }
+
+#endif
     static void onState(void *ctx, int up) {
         auto *self = static_cast<Opd2515Battery *>(ctx);
         __atomic_store_n(&self->chanUp, up ? 1u : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&self->chanChanged, 1u, __ATOMIC_RELEASE);
+        // Preserve a DOWN even if UP arrives before the workloop drains the inbox.
+        __atomic_fetch_or(&self->chanChanged, up ? 1u : 2u, __ATOMIC_RELEASE);
         if (self->inbox) self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    void processPollRequests() {
+        if (const uint32_t changes = __atomic_exchange_n(&chanChanged, 0u, __ATOMIC_ACQ_REL)) {
+            if (changes & 2u) setChannelUp(false);
+            setChannelUp(__atomic_load_n(&chanUp, __ATOMIC_ACQUIRE) != 0u);
+        }
+        if (__atomic_exchange_n(&scanReq, 0u, __ATOMIC_ACQ_REL)) startScan();
+    }
+
+#ifndef OPD2515_BATTERY_POLL_HOST_TEST
     static void onReceive(void *ctx, const uint8_t *data, uint32_t len) {
         auto *self = static_cast<Opd2515Battery *>(ctx);
         if (!self->ringLock) return;
@@ -265,35 +321,35 @@ class Opd2515Battery : public IOPMPowerSource {
             memcpy(s.data, data, len);
             s.len = len;
             self->ringCount++;
+        } else {
+            __atomic_fetch_add(&rxDrop, 1u, __ATOMIC_RELAXED);
         }
         IOSimpleLockUnlock(self->ringLock);
         if (self->inbox) self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
     static void onInbox(OSObject *owner, IOInterruptEventSource *, int) {
-        if (auto *self = OSDynamicCast(Opd2515Battery, owner)) self->processInbox();
+        if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
+            self->processInbox();
+            self->publishPollSnapshot();
+        }
     }
 
     static void onReqTimeout(OSObject *owner, IOTimerEventSource *) {
-        if (auto *self = OSDynamicCast(Opd2515Battery, owner)) self->handleTimeout();
+        if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
+            self->handleTimeout();
+            self->publishPollSnapshot();
+        }
     }
 
     static void onRefresh(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
-            const bool fast = !self->kept && __atomic_load_n(&self->fcActive, __ATOMIC_ACQUIRE) != 0u;
-            self->fastCycles = fast ? self->fastCycles + 1u : 0u;
-            const bool watch = !fast && !self->kept && uptimeMs() < self->plugWatchUntil;
-            self->beginCycle(watch ? kPollPlug : fast && self->fastCycles % kFastFullEvery != 0u ? kPollFast : kPollAll);
+            self->refreshFire++;
+            if (self->scanning) self->recoverOverdueRequest();
+            else self->beginCycle(self->refreshMask());
+            self->publishPollSnapshot();
             self->refreshTimer->setTimeoutMS(self->refreshPeriod());
         }
-    }
-
-    uint32_t refreshPeriod() const {
-        if (kept) return kKeptRefreshMs;
-        if (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE)) return kFastRefreshMs;
-        if (uptimeMs() < plugWatchUntil) return kKeptRefreshMs;
-        if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
-        return wasOnline ? kRefreshMs : kRestRefreshMs;
     }
 
     static void onSuspTimeout(OSObject *owner, IOTimerEventSource *) {
@@ -337,6 +393,8 @@ class Opd2515Battery : public IOPMPowerSource {
         }
     }
 
+#endif
+
     void sendPropGet(uint32_t op, uint32_t prop) {
         uint8_t pkt[24];
         put32(pkt + 0,  kBattmgrOwner);
@@ -345,10 +403,42 @@ class Opd2515Battery : public IOPMPowerSource {
         put32(pkt + 12, 0u); // battery 0
         put32(pkt + 16, prop);
         put32(pkt + 20, 0u);
-        if (opd2515_glink_send(chan, pkt, sizeof(pkt)) == 0) {
+        const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
+        reqStartMs = nowMs();
+        if (rc == 0) {
             inFlight = true;
+            retryPending = false;
+            retryCount = 0;
+            reqArm++;
             reqTimer->setTimeoutMS(kReqTimeoutMs);
+            return;
         }
+
+        // Nothing went on the wire. Preserve the last sample, especially
+        // SOC and USB-online used by the charge-limit pause latch.
+        sendErr++;
+        lastSendRc = rc;
+        lastSendOp = op;
+        lastSendProp = prop;
+        inFlight = false;
+        retryPending = true;
+        if (++retryCount < kMaxSendRetries) {
+            reqTimer->setTimeoutMS(50u << (retryCount < 4u ? retryCount - 1u : 3u));
+            return;
+        }
+        sendDrop++;
+        retryCount = 0;
+        if (scanning) {
+            scanProp++;
+        } else {
+            ++cursor;
+            skipUnread();
+            if (cursor == kPollCount) {
+                retryPending = false;
+                return; // leave the cached sample untouched until the next cycle
+            }
+        }
+        reqTimer->setTimeoutMS(200u); // advance asynchronously even on a full queue
     }
 
     void sendEnableNotif() {
@@ -363,10 +453,80 @@ class Opd2515Battery : public IOPMPowerSource {
         opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
+    // What a refresh reads: everything, only the plug while something about it has just changed, or only what fast charging needs.
+    uint32_t refreshMask() {
+        const bool fast = !kept && __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u;
+        fastCycles = fast ? fastCycles + 1u : 0u;
+        if (fast) return fastCycles % kFastFullEvery != 0u ? kPollFast : kPollAll;
+        return !kept && nowMs() < plugWatchUntil ? kPollPlug : kPollAll;
+    }
+
+    uint32_t refreshPeriod() const {
+        if (kept) return kKeptRefreshMs;
+        if (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE)) return kFastRefreshMs;
+        if (nowMs() < plugWatchUntil) return kKeptRefreshMs;
+        if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
+        return wasOnline ? kRefreshMs : kRestRefreshMs;
+    }
+
+    void resetPoll() {
+        reqTimer->cancelTimeout();
+        inFlight = retryPending = scanning = false;
+        plugCycle = cycleAgain = false;
+        cursor = kPollCount;
+        retryCount = 0;
+        reqStartMs = 0;
+    }
+
+    void setChannelUp(bool up) {
+        if (up == wasUp) return;
+        wasUp = up;
+        resetPoll();
+        if (up) {
+            chanUpCnt++;
+            sendEnableNotif();
+            beginCycle();
+            refreshTimer->setTimeoutMS(kRefreshMs);
+        } else {
+            chanDownCnt++;
+        }
+        notifyGlinkOwnersState(up ? 1 : 0);
+    }
+
+    void startScan() {
+        if (!wasUp) {
+            sm8845_usbcon_printf("[bat] PMIC_RTR_SOCCP_APPS not up yet; run `rproc soccp` first\r\n");
+            return;
+        }
+        resetPoll();
+        scanning = true;
+        scanOp = kOpBattGet;
+        scanProp = 0;
+        sm8845_usbcon_printf("\r\n[bat] === Read-Only PMIC-GLINK BATTMGR Property Scan ===\r\n");
+        pumpNext();
+    }
+
+    void recoverOverdueRequest() {
+        if (!inFlight && !retryPending) {
+            recoverStall++;
+            retryCount = 0;
+            pumpNext();
+        } else if (reqStartMs && nowMs() - reqStartMs >= 3u * kReqTimeoutMs) {
+            recoverStall++;
+            reqTimer->cancelTimeout();
+            handleTimeout();
+        }
+    }
+
+    // The next property of this cycle, over those it does not read.
+    void skipUnread() {
+        while (cursor < kPollCount && ((cycleMask >> cursor) & 1u) == 0u) cursor++;
+    }
+
     void beginCycle(uint32_t mask = kPollAll) {
         if (!wasUp || scanning) return;
         if (cursor < kPollCount) {
-            if (!inFlight) pumpNext();   // the last request could not be sent
+            recoverOverdueRequest();
             return;
         }
         cycleMask = mask;
@@ -388,7 +548,7 @@ class Opd2515Battery : public IOPMPowerSource {
     }
 
     void onPlugNews(uint32_t code) {
-        const uint64_t now = uptimeMs();
+        const uint64_t now = nowMs();
         sm8845_usbcon_printf("[bat] notification 0x%x at %u ms\r\n", code, static_cast<uint32_t>(now));
         if (plugNewsAt == 0ULL || now - plugNewsAt > 500u) {   // several belong to one plug, the last ones after an unplugging not to the next
             plugNewsAt = now;
@@ -396,7 +556,7 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         plugWatchUntil = now + kPlugWatchMs;
         if (cursor < kPollCount) cycleAgain = true;      // what this cycle has read may be from before
-        else beginCycle(kPollPlug);
+        beginCycle(kPollPlug);
         refreshTimer->setTimeoutMS(refreshPeriod());
     }
 
@@ -420,7 +580,7 @@ class Opd2515Battery : public IOPMPowerSource {
     }
 
     void pumpNext() {
-        if (!wasUp || inFlight) return;
+        if (!wasUp || inFlight || retryPending) return;
         if (scanning) {
             if (scanOp == kOpBattGet && scanProp <= 24u) {
                 sendPropGet(kOpBattGet, scanProp);
@@ -435,16 +595,23 @@ class Opd2515Battery : public IOPMPowerSource {
                 return;
             }
             scanning = false;
+            cursor = kPollCount;
             sm8845_usbcon_printf("[bat] === Property Scan Complete ===\r\n");
             beginCycle();
             return;
         }
-        while (cursor < kPollCount && ((cycleMask >> cursor) & 1u) == 0u) cursor++;
+        skipUnread();
         if (cursor < kPollCount) sendPropGet(kPollList[cursor].op, kPollList[cursor].prop);
         else endCycle();
     }
 
     void handleTimeout() {
+        reqFire++;
+        if (retryPending) {
+            retryPending = false;
+            pumpNext();
+            return;
+        }
         if (!inFlight) return;
         inFlight = false;
         timeouts++;
@@ -461,6 +628,9 @@ class Opd2515Battery : public IOPMPowerSource {
         }
     }
 
+#ifdef OPD2515_BATTERY_POLL_HOST_TEST
+};
+#else
     __attribute__((noinline))
     void pumpFastChgReqs() {
         if (!wasUp || !chan) return;
@@ -497,21 +667,7 @@ class Opd2515Battery : public IOPMPowerSource {
 
     void processInbox() {
         pumpFastChgReqs();
-        if (__atomic_exchange_n(&chanChanged, 0u, __ATOMIC_ACQ_REL)) {
-            const bool up = __atomic_load_n(&chanUp, __ATOMIC_ACQUIRE) != 0;
-            if (up && !wasUp) {
-                wasUp = true;
-                sendEnableNotif();
-                beginCycle();
-                refreshTimer->setTimeoutMS(kRefreshMs);
-                notifyGlinkOwnersState(1);
-            } else if (!up && wasUp) {
-                wasUp = false;
-                inFlight = false;
-                reqTimer->cancelTimeout();
-                notifyGlinkOwnersState(0);
-            }
-        }
+        processPollRequests();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
             if (wasUp && !scanning && !inFlight) beginCycle();
             if (wasUp) refreshTimer->setTimeoutMS(refreshPeriod());
@@ -622,7 +778,7 @@ class Opd2515Battery : public IOPMPowerSource {
                 }
             }
             if (cursor < kPollCount) cycleAgain = true;
-            else beginCycle();
+            beginCycle();
             return;
         }
         if (type != kTypeRequest || op == kOpNotifyReq) return;
@@ -673,7 +829,10 @@ class Opd2515Battery : public IOPMPowerSource {
                                  prop, res, len, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE));
             return;
         }
-        if (len < 24) return;
+        if (len < 24) {
+            if (op == kOpBattGet || op == kOpUsbGet) rxMismatch++;
+            return;
+        }
         const uint32_t prop = le32(msg + 12);
         const int32_t val   = static_cast<int32_t>(le32(msg + 16));
         const int32_t res   = static_cast<int32_t>(le32(msg + 20));
@@ -681,17 +840,22 @@ class Opd2515Battery : public IOPMPowerSource {
         if (scanning && inFlight && op == scanOp && prop == scanProp) {
             reqTimer->cancelTimeout();
             inFlight = false;
+            lastProgressMs = nowMs();
             sm8845_usbcon_printf("[bat]   scan op=0x%02x prop=%2u -> res=%d val=%d (0x%x)\r\n",
                                  op, prop, res, val, static_cast<uint32_t>(val));
             scanProp++;
             pumpNext();
             return;
         }
-        if (!inFlight || cursor >= kPollCount) return;
-        if (op != kPollList[cursor].op || prop != kPollList[cursor].prop) return;
+        if (!inFlight || cursor >= kPollCount ||
+            op != kPollList[cursor].op || prop != kPollList[cursor].prop) {
+            if (op == kOpBattGet || op == kOpUsbGet) rxMismatch++;
+            return;
+        }
 
         reqTimer->cancelTimeout();
         inFlight = false;
+        lastProgressMs = nowMs();
         if (res == 0) {
             rxOk++;
             vals[cursor] = val;
@@ -806,6 +970,7 @@ class Opd2515Battery : public IOPMPowerSource {
 
     void finishCycle() {
         cycles++;
+        lastFinishMs = nowMs();
         const auto has = [&](unsigned idx) -> bool { return ((validMask >> idx) & 1u) != 0; };
         int pct = 50;
         if (has(2)) {
@@ -884,14 +1049,14 @@ class Opd2515Battery : public IOPMPowerSource {
                 fn->release();
             }
             if (ext) {
-                const bool fc = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
+                const bool adapterFc = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
                 const uint32_t fcV = __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE);
                 const uint32_t fcI = __atomic_load_n(&fcIbusMa, __ATOMIC_ACQUIRE);
-                const int umv = (fc && fcV > 0u) ? static_cast<int>(fcV)
+                const int umv = (adapterFc && fcV > 0u) ? static_cast<int>(fcV)
                                                  : (has(11) ? (vals[11] / 1000) : 5000);
-                const int uma = (fc && fcI > 0u) ? static_cast<int>(fcI)
+                const int uma = (adapterFc && fcI > 0u) ? static_cast<int>(fcI)
                                                  : (has(12) ? (vals[12] / 1000) : 500);
-                if (fc) {
+                if (adapterFc) {
                     if (OSNumber *fn = OSNumber::withNumber(0xe000400au, 32)) {
                         adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, fn);
                         fn->release();
@@ -925,7 +1090,7 @@ class Opd2515Battery : public IOPMPowerSource {
         }
         updateStatus();
         if (wasOnline != before) {
-            const uint64_t now = uptimeMs();
+            const uint64_t now = nowMs();
             if (ext) opd2515_buttons_show_plug();
             sm8845_usbcon_printf("[bat] macOS told: %s%s, %u ms after notification 0x%x (online %d, vbus %d, status %d)\r\n",
                                  ext ? "plugged in" : "on battery", charging ? ", charging" : "",
@@ -979,10 +1144,23 @@ public:
         refreshTimer = IOTimerEventSource::timerEventSource(this, onRefresh);
         suspTimer = IOTimerEventSource::timerEventSource(this, onSuspTimeout);
         if (!inbox || !reqTimer || !refreshTimer || !suspTimer) return false;
-        wl->addEventSource(inbox);
-        wl->addEventSource(reqTimer);
-        wl->addEventSource(refreshTimer);
-        wl->addEventSource(suspTimer);
+        IOEventSource *sources[] = {inbox, reqTimer, refreshTimer, suspTimer};
+        for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+            const IOReturn rc = wl->addEventSource(sources[i]);
+            if (rc != kIOReturnSuccess) {
+                __atomic_fetch_add(&timerAddErr, 1u, __ATOMIC_RELAXED);
+                sm8845_usbcon_printf("[bat] addEventSource[%u] failed rc=0x%x\r\n", i, static_cast<unsigned>(rc));
+                while (i) wl->removeEventSource(sources[--i]);
+                OSSafeReleaseNULL(inbox);
+                OSSafeReleaseNULL(reqTimer);
+                OSSafeReleaseNULL(refreshTimer);
+                OSSafeReleaseNULL(suspTimer);
+                OSSafeReleaseNULL(wl);
+                IOSimpleLockFree(ringLock);
+                ringLock = nullptr;
+                return false;
+            }
+        }
 
         if (!IOPMPowerSource::init() || !attach(getPlatform()) || !start(getPlatform())) return false;
         // Stock sysfs only reports the generic "oplus battery" model and no vendor.
@@ -995,17 +1173,8 @@ public:
     }
 
     void triggerScan() {
-        if (!wasUp) {
-            sm8845_usbcon_printf("[bat] PMIC_RTR_SOCCP_APPS not up yet; run `rproc soccp` first\r\n");
-            return;
-        }
-        scanning = true;
-        scanOp = kOpBattGet;
-        scanProp = 0;
-        inFlight = false;
-        reqTimer->cancelTimeout();
-        sm8845_usbcon_printf("\r\n[bat] === Read-Only PMIC-GLINK BATTMGR Property Scan ===\r\n");
-        pumpNext();
+        __atomic_store_n(&scanReq, 1u, __ATOMIC_RELEASE);
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
     void getTelemetry(Opd2515BatteryTelemetry *out) {
@@ -1461,3 +1630,27 @@ extern "C" int opd2515_pmic_glink_send(const void *data, uint32_t len) {
 extern "C" int opd2515_pmic_glink_is_up(void) {
     return (gBattery && gBattery->isChannelUp()) ? 1 : 0;
 }
+
+extern "C" void opd2515_battery_format_diag(char *buf, uint32_t bufSize) {
+    if (!buf || !bufSize) return;
+    glinkOwnerLock();
+    const PollSnapshot s = gPollSnapshot;
+    glinkOwnerUnlock();
+    uint32_t depth, peak, full;
+    opd2515_rproc_pmic_tx_stats(&depth, &peak, &full);
+    const uint64_t now = nowMs();
+    // No matching reply / finished cycle yet is distinct from a fresh one.
+    const auto age = [now](uint64_t when) { return when ? static_cast<long long>(now - when) : -1LL; };
+    snprintf(buf, bufSize,
+             "up=%u cyc=%u cur=%u/%u infl=%u retry=%u scan=%u ok=%u err=%u to=%u "
+             "sendErr=%u sendDrop=%u lastRc=%d lastOp=0x%x lastProp=%u ageMs=%lld finAgeMs=%lld "
+             "rFire=%u reqFire=%u rxDrop=%u mis=%u recov=%u down=%u upC=%u tErr=%u "
+             "txQ=%u/24 txQMax=%u txFull=%u reqArm=%u",
+             s.up, s.cycles, s.cursor, kPollCount, s.inFlight, s.retryPending, s.scanning,
+             s.rxOk, s.rxErr, s.timeouts, s.sendErr, s.sendDrop, s.lastSendRc, s.lastSendOp,
+             s.lastSendProp, age(s.lastProgressMs), age(s.lastFinishMs), s.refreshFire, s.reqFire,
+             __atomic_load_n(&rxDrop, __ATOMIC_RELAXED), s.rxMismatch, s.recoverStall,
+             s.chanDownCnt, s.chanUpCnt, __atomic_load_n(&timerAddErr, __ATOMIC_RELAXED),
+             depth, peak, full, s.reqArm);
+}
+#endif // OPD2515_BATTERY_POLL_HOST_TEST

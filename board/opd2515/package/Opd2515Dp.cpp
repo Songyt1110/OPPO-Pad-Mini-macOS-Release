@@ -12,6 +12,7 @@
 //   - Uses shared mutex-protected bit-masked WAS4783 arbiter (mask 0x60) so USB 2.0 never drops.
 //   - Gunyah EL2 ISV=1 safe MMIO + Gate A <= 512 B single-function stack budget (all large structs static).
 #include "Opd2515Dp.h"
+#include "Opd2515IdleDisplayProto.h"
 #include "Opd2515DpProto.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Rproc.h"
@@ -400,6 +401,35 @@ uint32_t auxTry(bool native, bool read, bool noStop, uint32_t addr, uint8_t *buf
         IODelay(600);
     }
     return rc;
+}
+
+// EDID I2C-over-AUX adapters for the shared robust block reader (Opd2515DpProto.h).
+struct DpEdidReadCtx {
+    uint32_t hpdAborts;
+};
+
+bool dpEdidWriteOffset(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
+    (void)ctx;
+    return auxTry(false, false, noStop, 0x50u, &off, 1u, tries) == 0u;
+}
+
+bool dpEdidRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
+    (void)ctx;
+    return auxTry(false, true, noStop, 0x50u, dst, 16u, tries) == 0u;
+}
+
+bool dpEdidDelayMs(void *ctx, uint32_t ms) {
+    // s1RunProbeLocked() runs with gDp.lock held; release it during retry backoff so
+    // altmode/HPD/status work is not blocked, then reacquire and verify HPD is still high.
+    IOLockUnlock(gDp.lock);
+    IOSleep(ms);
+    IOLockLock(gDp.lock);
+    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
+    if (!hpdOk) {
+        DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
+        if (c) c->hpdAborts++;
+    }
+    return hpdOk;
 }
 
 __attribute__((noinline))
@@ -1309,22 +1339,24 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
                          gDp.dpcd.tps4Supported ? 1u : 0u, gDp.haveExtCaps ? 1u : 0u,
                          gDp.haveLinkSt ? gDp.dpcdLinkSt[0] : 0u);
 
-    uint8_t offByte = 0x00u;
-    bool edidOk = (auxTry(false, false, true, 0x50u, &offByte, 1u, 8u) == 0u);
-    for (uint32_t blk = 0u; edidOk && blk < 8u; ++blk) {
-        if (auxTry(false, true, blk < 7u, 0x50u, gDp.edidBuf + blk * 16u, 16u, 8u) != 0u) edidOk = false;
-    }
+    EdidBlockStats edidStats = {};
+    DpEdidReadCtx edidCtx = {};
+    const EdidBlockIo edidIo = {
+        &edidCtx,
+        dpEdidWriteOffset,
+        dpEdidRead16,
+        dpEdidDelayMs,
+    };
+    const bool edidOk = readEdidBlockRobust(edidIo, 0x00u, gDp.edidBuf, true, &edidStats);
     if (edidOk) {
         gDp.edidLen = 128u;
         if (gDp.edidBuf[126] >= 1u) {
-            offByte = 0x80u;
-            bool extOk = (auxTry(false, false, true, 0x50u, &offByte, 1u, 8u) == 0u);
-            for (uint32_t blk = 0u; extOk && blk < 8u; ++blk) {
-                if (auxTry(false, true, blk < 7u, 0x50u, gDp.edidBuf + 128u + blk * 16u, 16u, 8u) != 0u) extOk = false;
-            }
-            if (extOk) gDp.edidLen = 256u;
+            if (readEdidBlockRobust(edidIo, 0x80u, gDp.edidBuf + 128u, false, &edidStats)) gDp.edidLen = 256u;
         }
     }
+    sm8845_usbcon_printf("[dp] s1: EDID diag mot=%u seg=%u retry=%u hpd_abort=%u\r\n",
+                         edidStats.motAttempts, edidStats.segAttempts,
+                         edidStats.segRetries, edidCtx.hpdAborts);
     parseEdidInto(gDp.edidBuf, gDp.edidLen, &gDp.edid);
     if (gDp.edid.valid) {
         setStage("edid-ok");
@@ -1610,6 +1642,21 @@ extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t
     }
 }
 
+extern "C" int opd2515_dp_has_active_display(void) {
+    if (!gDp.inited) return 0;
+    // Do not wait for link training from a sysctl. Busy/unstable is a veto.
+    if (!gDp.lock || !IOLockTryLock(gDp.lock)) return 1;
+    const uint32_t pending = __atomic_load_n(&gDp.pendingCmd, __ATOMIC_ACQUIRE);
+    const bool active = opd_idle::activeDisplay({
+        gDp.panOrient, gDp.panPin, gDp.panHpd, gDp.lk.up != 0,
+        __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0,
+        __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) != 0 || opd2515_dpout_is_hw_on(),
+        __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0,
+        (pending & (kDpCmdReconcile | kDpCmdRetrain | kDpCmdSetMode)) != 0});
+    IOLockUnlock(gDp.lock);
+    return active;
+}
+
 extern "C" int opd2515_dp_is_active(void) {
     if (!gDp.inited) return 0;
     return (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) ||
@@ -1750,11 +1797,14 @@ extern "C" __attribute__((noinline)) void opd2515_dp_format_status(char *buf, ui
     const uint32_t xfers = gDp.auxXfers;
     IOLockUnlock(gDp.lock);
 
-    snprintf(buf, bufSize,
-             "en=%d s1=%u s2=%u dpu=%u aud=%u st=%s pan(rx=%u o=%u mux=%u pin=%u m=%u hpd=%u irq=%u) "
+    // Split the two varargs payloads to stay within the kernel stack budget.
+    const int n = snprintf(buf, bufSize,
+             "en=%d s1=%u s2=%u dpu=%u aud=%u st=%s pan(rx=%u o=%u mux=%u pin=%u m=%u hpd=%u irq=%u) ",
+             en, s1, s2, dpu, aud, stage, rx, orient, mux, pin, mode, hpd ? 1u : 0u, irq ? 1u : 0u);
+    if (n < 0 || static_cast<uint32_t>(n) >= bufSize) return;
+    snprintf(buf + n, bufSize - static_cast<uint32_t>(n),
              "st1=0x%02x xfer=%u err=0x%x link(%uMbpsx%u) dpcd(%u rev=0x%02x bw=0x%02x ln=%u) "
              "edid(%u '%s' modes=%u cur=%ux%u@%u)",
-             en, s1, s2, dpu, aud, stage, rx, orient, mux, pin, mode, hpd ? 1u : 0u, irq ? 1u : 0u,
              st1, xfers, err, trMbps, trLn, dOk ? 1u : 0u, dRev, dBw, dLn,
              eOk ? 1u : 0u, name, eModes, cw, ch, chz);
 }

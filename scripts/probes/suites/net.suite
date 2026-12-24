@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: Wi-Fi, AWDL/Continuity, and reliability checks in one boot
+@description Wi-Fi / AWDL / reliability suite (Scenario A)
+@post-decode wifi
+wifi_s1
+wifi_s2
+wifi_awdl
+wifi_reliability

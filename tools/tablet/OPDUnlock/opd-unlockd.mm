@@ -9,6 +9,9 @@
 #import <os/log.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
+#include <bsm/libbsm.h>
+#include "OPDIdleDisplayMonitor.h"
+#include "OPDIdleDisplayPreferences.h"
 #include <pwd.h>
 #include <signal.h>
 #include <sys/proc.h>
@@ -329,6 +332,7 @@ AudioSpinGuardRuntime gAudioSpinGuard;
 struct PeerInfo {
     pid_t pid = -1;
     uid_t uid = 65534;
+    uint32_t audit = 0;
     std::string path;
     bool isRoot = false;
     bool isSecurityAgentHelper = false;
@@ -352,6 +356,13 @@ PeerInfo inspectPeer(int fd) {
         cred.cr_version == XUCRED_VERSION) {
         p.uid = cred.cr_uid;
     }
+    audit_token_t token{};
+    socklen_t tokenLen = sizeof(token);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenLen) == 0 &&
+        tokenLen == sizeof(token) && audit_token_to_pid(token) == pid &&
+        audit_token_to_euid(token) == p.uid) {
+        p.audit = static_cast<uint32_t>(audit_token_to_asid(token));
+    }
     p.isRoot = (p.uid == 0);
     if (p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
         p.path.find("SecurityAgentHelper") != std::string::npos) {
@@ -366,6 +377,33 @@ PeerInfo inspectPeer(int fd) {
 }
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
+
+std::string idleDisplayFields() {
+    bool available = false;
+    const int mode = idleDisplayMode(available);
+    return ",\"idleDisplayMode\":" + std::to_string(mode) +
+           ",\"idleDisplayEnabled\":" + jsonBool(mode == 2) +
+           ",\"idleDisplayAvailable\":" + jsonBool(available);
+}
+
+// Never coerce strings, numeric booleans, floats or conflicting fields into
+// a privileged change. Check the top-level command as well as the payload.
+int requestedIdleMode(const std::string &req) {
+    NSData *data = [NSData dataWithBytes:req.data() length:req.size()];
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![dict isKindOfClass:NSDictionary.class] ||
+        ![dict[@"cmd"] isEqual:@"set_idle_display_enable"]) return -1;
+    NSNumber *enabled = dict[@"enabled"], *mode = dict[@"mode"];
+    if (enabled) {
+        if (mode || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) return -1;
+        return opd_idle::modeForEnabled(enabled.boolValue);
+    }
+    if (![mode isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)mode) != CFNumberGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)mode) ||
+        mode.longLongValue < 0 || mode.unsignedLongLongValue > 2) return -1;
+    return mode.intValue;
+}
 
 std::string buildStatusJson() {
     VaultEnvelope env;
@@ -402,6 +440,7 @@ std::string buildStatusJson() {
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
+    resp += idleDisplayFields();
     resp += "}";
     return resp;
 }
@@ -434,6 +473,19 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return errJson("bad_request", "missing cmd");
     }
 
+    if (cmd == "claim_idle_lock") {
+        return claimIdleLock(peer.uid, peer.pid, peer.audit, peer.path);
+    }
+    if (cmd == "set_idle_display_enable") {
+        @autoreleasepool {
+            if (!peer.isRoot && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
+                return errJson("unauthorized");
+            const int mode = requestedIdleMode(req);
+            if (mode < 0) return errJson("bad_request", "expected enabled: bool or mode: 0, 1, 2");
+            if (const char *error = setIdleDisplayMode(mode)) return errJson(error);
+            return "{\"ok\":true" + idleDisplayFields() + "}";
+        }
+    }
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
@@ -913,6 +965,7 @@ int main() {
 
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
+    startIdleDisplayMonitor();
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);
         if (cfd < 0) {

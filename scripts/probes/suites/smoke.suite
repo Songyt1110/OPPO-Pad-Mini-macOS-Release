@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: fast single-boot smoke regression across core read-only subsystems
+@description Fast core health smoke suite (HwMon, UFS, USB RO) in one boot
+@post-decode power
+hwmon_m1
+ufs_qd32
+usb_a1_ro

@@ -425,6 +425,13 @@ struct WifiCtrlState {
     uint16_t connCaps = 0x0431u;
     uint16_t connBeaconInt = 100u;
     bool     connWpa2 = false;
+    bool     connEnterprise = false;
+    uint8_t  enterprisePmk[32] = {};
+    uint32_t enterpriseMskLen = 0u;
+    bool     enterpriseMskPending = false; // ioctl thread stored MSK; worker applies it
+    bool     enterpriseMskReady = false;  // worker has initialized the EAP 4-way session
+    uint32_t enterpriseEarlyKeyDrops = 0u;
+    uint32_t enterpriseEapolTxReject = 0u; // userspace EAPOL injection rejected by the narrow TX gate
     uint8_t  connGroupCipher = opd2515_wpa2::kRsnCipherCcmp;
     uint8_t  connAkm = opd2515_wpa2::kRsnAkmPsk;
     bool     connPmf = false;
@@ -2952,7 +2959,36 @@ void dpReapTxCompLocked() {
 int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t *outSlot = nullptr) {
     if (!OpdWifiRecovery::dataReady(recovering(), gWifi.dpReady, ringFaulted())) return ENETDOWN;
     if (!frame || len < 14u || len > kDpBufStride) return EINVAL;
-    if (!forceEapol && gWifi.staState != OPD_STA_UP) return ENOBUFS;
+    const bool eapolFrame = opd2515_wpa2::isEapolFrame(frame, len);
+    // Userspace (eapolclient) may only inject the supplicant EAP exchange
+    // (EAP-Packet/Start/Logoff) during an enterprise 802.1X KEYS window, before
+    // link UP. EAPOL-Key frames are owned by this driver's software RSN engine
+    // and are sent with forceEapol=true. Reject every other pre-UP injection,
+    // including EAPOL-Key and EAPOL from a personal/disconnected session.
+    if (!forceEapol) {
+        if (eapolFrame) {
+            const bool supplicantEap = opd2515_wpa2::isEapSupplicantFrame(frame, len);
+            const bool allowed = opd2515_wpa2::enterpriseUserspaceEapolTxAllowed(
+                gWifi.connEnterprise, gWifi.staState == OPD_STA_KEYS, supplicantEap);
+            if (!allowed) {
+                const uint32_t rejectCount = ++gWifi.enterpriseEapolTxReject;
+                // Rate-limit the serial line: first 16 rejections, then one
+                // every 64, so a misbehaving process cannot flood the console.
+                // The exact counter above is still incremented for every drop.
+                const bool logThis = rejectCount <= 16u || (rejectCount % 64u) == 0u;
+                if (logThis) {
+                    sm8845_usbcon_printf("[wifi] reject userspace EAPOL TX type=%u ent=%u state=%u (reject=%u)\r\n",
+                                         opd2515_wpa2::eapolType(frame, len),
+                                         gWifi.connEnterprise ? 1u : 0u,
+                                         static_cast<uint32_t>(gWifi.staState),
+                                         rejectCount);
+                }
+                return EACCES;
+            }
+        } else if (gWifi.staState != OPD_STA_UP) {
+            return ENOBUFS;
+        }
+    }
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
@@ -3042,8 +3078,42 @@ bool wifiInstallWpa2Key(uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
     return ok;
 }
 
+void wifiApplyEnterpriseMskIfPending() {
+    if (!gWifi.lock) return;
+    IOLockLock(gWifi.lock);
+    if (!gWifi.enterpriseMskPending) {
+        IOLockUnlock(gWifi.lock);
+        return;
+    }
+
+    uint8_t pmk[32] = {};
+    uint8_t snonce[32] = {};
+    memcpy(pmk, gWifi.enterprisePmk, sizeof(pmk));
+    const uint8_t groupCipher = gWifi.connGroupCipher;
+    const uint8_t akm = gWifi.connAkm;
+    const bool pmf = gWifi.connPmf;
+    const bool h2e = gWifi.connH2e;
+    const uint16_t rsnCap = gWifi.connRsnCap;
+    uint64_t seed[3] = { mach_absolute_time(), wifiNowMs(),
+                          static_cast<uint64_t>(gWifi.mgmtDescSeq) ^ 0x454150u };
+    opd2515_sae::hmacSha256(gWifi.macAddr, 6u, reinterpret_cast<const uint8_t *>(seed), sizeof(seed),
+                            gWifi.connBssid, 6u, snonce);
+    wpa2InitSession(&gWifi.wpa2, gWifi.macAddr, gWifi.connBssid, pmk, snonce,
+                    groupCipher, akm, pmf, h2e);
+    gWifi.wpa2.rsnCapOverride = rsnCap;
+    gWifi.enterpriseMskPending = false;
+    gWifi.enterpriseMskReady = true;
+    gWifi.stateDeadlineMs = wifiNowMs() + 30000u;
+    IOLockUnlock(gWifi.lock);
+
+    memset(pmk, 0, sizeof(pmk));
+    memset(snonce, 0, sizeof(snonce));
+    sm8845_usbcon_printf("[wifi] ENTERPRISE MSK applied by worker akm=%u rsnCap=0x%04x\r\n", akm, rsnCap);
+}
+
 void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
     gWifi.eapolRxCount++;
+    wifiApplyEnterpriseMskIfPending();
     uint16_t keyInfo = (ethLen >= 21u) ? static_cast<uint16_t>((eth[19] << 8) | eth[20]) : 0u;
     uint8_t  eVer    = (ethLen >= 15u) ? eth[14] : 0u;
     uint8_t  eDesc   = (ethLen >= 19u) ? eth[18] : 0u;
@@ -3055,6 +3125,20 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
     if (!gWifi.connWpa2) {
         sm8845_usbcon_printf("[wifi] EAPOL RX ignored (connWpa2=0 len=%u)\r\n", ethLen);
         return;
+    }
+    if (gWifi.connEnterprise) {
+        bool mskReady = false;
+        if (gWifi.lock) IOLockLock(gWifi.lock);
+        mskReady = gWifi.enterpriseMskReady;
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        if (!mskReady) {
+            // AP can send M1 before eapolclient delivers MSK. Do not run the
+            // zero-PMK engine; the AP retransmits M1 after MSK is armed.
+            gWifi.enterpriseEarlyKeyDrops++;
+            sm8845_usbcon_printf("[wifi] ENTERPRISE EAPOL-Key before MSK; drop early key #%u (drops=%u)\r\n",
+                                 gWifi.eapolRxCount, gWifi.enterpriseEarlyKeyDrops);
+            return;
+        }
     }
 
     EapolAction act = wpa2ProcessEapol(
@@ -3227,6 +3311,14 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         uint32_t ethLen = tlv.msduLen;
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
             // Drop AP-echoed self-broadcast/multicast frames (standard IEEE 802.11 STA filter)
+        } else if (opd2515_wpa2::isEapSupplicantFrame(eth, ethLen) && gWifi.connEnterprise) {
+            // EAP-Packet/Start/Logoff belong to macOS eapolclient over NDRV.
+            // EAPOL-Key is handled below by the driver's host-tested RSN engine.
+            gWifi.stateDeadlineMs = wifiNowMs() + 180000ULL;
+            if (gWifi.cb.onRxEth) {
+                gWifi.cb.onRxEth(eth, ethLen);
+                delivered++;
+            }
         } else if (eth[12] == 0x88u && eth[13] == 0x8eu) {
             wifiHandleEapolRx(eth, ethLen);
         } else if (gWifi.staState == OPD_STA_UP && gWifi.cb.onRxEth) {
@@ -4922,7 +5014,12 @@ void wifiDoDisconnect() {
     gWifi.connSsidLen = 0u;
     gWifi.connFreqMhz = 0u;
     gWifi.connAid = 0u;
+    gWifi.connEnterprise = false;
     gWifi.connAkm = opd2515_wpa2::kRsnAkmPsk;
+    gWifi.enterpriseMskPending = false;
+    gWifi.enterpriseMskReady = false;
+    gWifi.enterpriseMskLen = 0u;
+    memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
     gWifi.connPmf = false;
     gWifi.connH2e = false;
     gWifi.connHasAkmPsk = false;
@@ -5013,6 +5110,59 @@ bool wifiInitWpaKeySession(const PendingConnectReq &req, const uint8_t *saePmk) 
     return true;
 }
 
+// macOS eapolclient performs PEAP/EAP and supplies the 64-byte MSK through
+// Apple80211 SET(CIPHER_KEY). RSN PMK is MSK[0..31]; arm the same software
+// 4-way engine used by PSK so M1..M4 and WMI key installation are reused.
+extern "C" int opd2515_wifi_set_enterprise_msk(const uint8_t *descriptor, uint32_t descriptorLen) {
+    if (!descriptor || descriptorLen < 0x34u) return EINVAL;
+    uint32_t keyLength = 0u;
+    memcpy(&keyLength, descriptor + 4u, sizeof(keyLength));
+    if (keyLength < 32u || keyLength > 64u || descriptorLen < 0x10u + keyLength) return EINVAL;
+
+    uint8_t pmk[32] = {};
+    memcpy(pmk, descriptor + 0x10u, sizeof(pmk));
+
+    wifiEnsureLocks();
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    // This ABI is only meaningful while the enterprise L2 association is waiting
+    // for the RSN 4-way handshake.  Do not let a generic CIPHER_KEY setter touch
+    // a personal WPA2/WPA3 session or a disconnected/up session.
+    if (!gWifi.connEnterprise || gWifi.staState != OPD_STA_KEYS) {
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        memset(pmk, 0, sizeof(pmk));
+        sm8845_usbcon_printf("[wifi] ENTERPRISE MSK rejected enterprise=%u state=%u\r\n",
+                             gWifi.connEnterprise ? 1u : 0u, static_cast<uint32_t>(gWifi.staState));
+        return EPERM;
+    }
+    // One MSK arms one RSN session. Reject a second CIPHER_KEY write (retry or
+    // a rogue client) instead of re-arming/overwriting the PMK mid-handshake.
+    if (gWifi.enterpriseMskPending || gWifi.enterpriseMskReady) {
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        memset(pmk, 0, sizeof(pmk));
+        sm8845_usbcon_printf("[wifi] ENTERPRISE MSK duplicate write rejected (pending=%u ready=%u)\r\n",
+                             gWifi.enterpriseMskPending ? 1u : 0u,
+                             gWifi.enterpriseMskReady ? 1u : 0u);
+        return EBUSY;
+    }
+    memcpy(gWifi.enterprisePmk, pmk, sizeof(gWifi.enterprisePmk));
+    gWifi.enterpriseMskLen = keyLength;
+    gWifi.enterpriseMskPending = true;
+    gWifi.enterpriseMskReady = false;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    memset(pmk, 0, sizeof(pmk));
+    sm8845_usbcon_printf("[wifi] ENTERPRISE MSK queued len=%u akm=%u\r\n", keyLength, gWifi.connAkm);
+    return 0;
+}
+
+extern "C" bool opd2515_wifi_enterprise_msk_window_open(void) {
+    bool open = false;
+    wifiEnsureLocks();
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    open = gWifi.connEnterprise && gWifi.staState == OPD_STA_KEYS;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    return open;
+}
+
 __attribute__((noinline))
 void wifiDoConnect(const PendingConnectReq &req) {
     gWifi.staBaForJoin = __atomic_load_n(&gWifi.allowStaBa, __ATOMIC_ACQUIRE);
@@ -5054,9 +5204,15 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
             gWifi.connBeaconInt = ap.beaconInt ? ap.beaconInt : 100u;
             auto sec = opd2515_wpa2::parseApSecurity(ap.ie, ap.ieLen);
+            const bool enterpriseEap = sec.hasAkmEap && req.passLen == 0u;
+            gWifi.connEnterprise = enterpriseEap;
+            gWifi.enterpriseMskPending = false;
+            gWifi.enterpriseMskReady = false;
+            gWifi.enterpriseMskLen = 0u;
+            memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
             gWifi.connWpa2    = (req.passLen > 0u) || ((ap.secFlags & 12u) != 0u) || sec.hasRsn;
             gWifi.connGroupCipher = sec.groupCipher;
-            gWifi.connHasAkmPsk   = sec.hasAkmPsk || !sec.hasAkmSae;
+            gWifi.connHasAkmPsk   = sec.hasAkmPsk || (!sec.hasAkmSae && !enterpriseEap);
             gWifi.connHasAppleIe  = sec.hasAppleIe;
             gWifi.connApMfpr      = sec.mfpr;
             const bool is5gBand = (gWifi.connFreqMhz >= 4900u);
@@ -5067,8 +5223,15 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connHeOps    = sec.hasHeOp ? sec.heOps : 0u;
             gWifi.connHe160   = gWifi.connHe && is5gBand && sec.hasHe160 &&
                                 (he160CenterFreqMhz(gWifi.connFreqMhz) != 0u);
-            // Select AKM & PMF: prefer WPA3-SAE when AP supports SAE and passphrase (not raw 32B PMK) is provided
-            if (gWifi.connWpa2 && gWifi.saeEnabled && sec.hasAkmSae && !req.isRawPmk && req.passLen > 0u) {
+            // Select AKM & PMF. Enterprise EAP leaves authentication to macOS
+            // eapolclient; the MSK is injected later through CIPHER_KEY.
+            if (enterpriseEap) {
+                gWifi.connAkm = opd2515_wpa2::kRsnAkmEap;
+                gWifi.connPmf = sec.mfpc && sec.mfpr;
+                gWifi.connH2e = false;
+                sm8845_usbcon_printf("[wifi] ENTERPRISE 802.1X AKM=EAP mfpc=%u mfpr=%u\r\n",
+                                     sec.mfpc ? 1u : 0u, sec.mfpr ? 1u : 0u);
+            } else if (gWifi.connWpa2 && gWifi.saeEnabled && sec.hasAkmSae && !req.isRawPmk && req.passLen > 0u) {
                 gWifi.connAkm = opd2515_wpa2::kRsnAkmSae;
                 gWifi.connPmf = true;
                 gWifi.connH2e = sec.hasH2e;
@@ -5081,8 +5244,16 @@ void wifiDoConnect(const PendingConnectReq &req) {
                 gWifi.connPmf = gWifi.connWpa2 && sec.mfpc && sec.mfpr;
                 gWifi.connH2e = false;
             }
-            // Match AppleBCMWLANJoinAdapter::adjustMfp + QCA stock trace 01 (0x008c on MFPC=1/MFPR=0 transition AP)
-            gWifi.connRsnCap = gWifi.connPmf ? (gWifi.connApMfpr ? 0x00ccu : 0x008cu) : 0xffffu;
+            // Match AppleBCMWLANJoinAdapter::adjustMfp + QCA stock trace 01.
+            // The parser/QCA trace labels the 0x0080 RSN-cap bit as MFPC and
+            // 0x0040 as MFPR in this tree.  Advertise PMF only when the full
+            // PMF path is enabled; otherwise clear the capability bit so the
+            // AssocReq cannot claim BIP/PMF support without the WMI peer flags.
+            if (enterpriseEap) {
+                gWifi.connRsnCap = opd2515_wpa2::enterpriseRsnCapForPmf(gWifi.connPmf, sec.mfpr);
+            } else {
+                gWifi.connRsnCap = gWifi.connPmf ? (gWifi.connApMfpr ? 0x00ccu : 0x008cu) : 0xffffu;
+            }
             gWifi.connBwMhz = gWifi.connHe160 ? 160u : (gWifi.connVht80 ? 80u : 20u);
         }
         if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -5129,8 +5300,9 @@ void wifiDoConnect(const PendingConnectReq &req) {
                          gWifi.connHasAppleIe ? 1u : 0u,
                          static_cast<uint32_t>(gWifi.connRsnCap));
 
-    // Pre-check passphrase & derive WPA2-PSK PMK up front (WPA3-SAE derives PMK during Auth below)
-    if (gWifi.connWpa2) {
+    // Pre-check passphrase & derive WPA2-PSK PMK up front (WPA3-SAE derives PMK during Auth below).
+    // Enterprise EAP has no PSK: eapolclient performs EAP and later injects the MSK/PMK.
+    if (gWifi.connWpa2 && !gWifi.connEnterprise) {
         if (req.passLen == 0u) {
             sm8845_usbcon_printf("[wifi] JOIN: AP requires WPA2/WPA3 passphrase!\r\n");
             opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_NO_PASS, 0u, gWifi.connFreqMhz, gWifi.connAkm,
@@ -5340,7 +5512,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
             (void)wmiSendCmd(kWmiCmdPdevSetParam, gWifi.wmiTlvBuf, plen);
         }
         const uint32_t peerAkm = (gWifi.connAkm == opd2515_wpa2::kRsnAkmSae) ? kWmiAuthWpa3Sae :
-                                 ((gWifi.connAkm == opd2515_wpa2::kRsnAkmPskSha256) ? kWmiAuthWpa2PskSha256 : kWmiAuthWpa2Psk);
+                                 ((gWifi.connAkm == opd2515_wpa2::kRsnAkmPskSha256) ? kWmiAuthWpa2PskSha256 :
+                                  (gWifi.connAkm == opd2515_wpa2::kRsnAkmEap) ? kWmiAuthWpa2Eap : kWmiAuthWpa2Psk);
         gWifi.gotPeerAssocConf = false;
         gWifi.peerAssocStatus = 0xffu;
         uint32_t palen = buildWmiPeerAssocCmd(
@@ -5393,6 +5566,13 @@ void wifiDoConnect(const PendingConnectReq &req) {
         __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("[wifi] JOIN OPEN COMPLETE! Link UP (AID=%u)\r\n", gWifi.connAid);
         if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_OK);
+    } else if (gWifi.connEnterprise) {
+        // L2 association is accepted. airportd/eapolclient now runs EAP/PEAP;
+        // the MSK will arm the software RSN 4-way engine. Do not post link-up yet.
+        gWifi.staState = OPD_STA_KEYS;
+        gWifi.stateDeadlineMs = wifiNowMs() + 180000ULL;
+        sm8845_usbcon_printf("[wifi] ENTERPRISE Assoc OK (AID=%u), waiting for EAP + MSK...\r\n", gWifi.connAid);
+        if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_ASSOC_ACCEPTED);
     } else {
         gWifi.staState = OPD_STA_KEYS;
         gWifi.stateDeadlineMs = wifiNowMs() + 8000ULL;
@@ -6101,6 +6281,15 @@ extern "C" void opd2515_wifi_reset_state(void) {
     gWifi.connSsidLen = 0u;
     gWifi.connFreqMhz = 0u;
     gWifi.connAid = 0u;
+    gWifi.connEnterprise = false;
+    gWifi.connAkm = opd2515_wpa2::kRsnAkmPsk;
+    gWifi.connPmf = false;
+    gWifi.enterpriseMskPending = false;
+    gWifi.enterpriseMskReady = false;
+    gWifi.enterpriseMskLen = 0u;
+    gWifi.enterpriseEarlyKeyDrops = 0u;
+    gWifi.enterpriseEapolTxReject = 0u;
+    memset(gWifi.enterprisePmk, 0, sizeof(gWifi.enterprisePmk));
     gWifi.connBwMhz = 20u;
     gWifi.connHe = false;
     gWifi.connHe160 = false;
@@ -6631,7 +6820,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
@@ -6645,7 +6834,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.txRelHist[0],
                              static_cast<uint32_t>(gWifi.dpTxComp) - gWifi.txRelHist[0],
                              (unsigned long long)gWifi.dpRxOk, gWifi.eapolRxCount, gWifi.eapolTxCount,
-                             gWifi.rxSaQueryCount);
+                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject);
         wifiDumpEventStats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));

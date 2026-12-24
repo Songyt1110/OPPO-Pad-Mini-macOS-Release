@@ -277,8 +277,18 @@ def parse_probe_script(lines: Iterable[str]) -> ProbeScript:
         if line == "@on-fail":
             section = "on_fail"
             continue
+        if line.startswith("@on-fail "):
+            step = line[len("@on-fail ") :].strip()
+            if step:
+                script.on_fail_steps.append(step)
+            continue
         if line == "@always":
             section = "always"
+            continue
+        if line.startswith("@always "):
+            step = line[len("@always ") :].strip()
+            if step:
+                script.always_steps.append(step)
             continue
         if line == "@main":
             section = "main"
@@ -672,6 +682,7 @@ def main() -> None:
     ap.add_argument("--fail-regex", action="append", default=[], help="Regex triggering immediate failure + @on-fail diagnostic steps (repeatable)")
     ap.add_argument("--on-fail-step", action="append", default=[], help="Fallback diagnostic step executed only when probe fails (repeatable)")
     ap.add_argument("--on-fail-script", type=Path, default=None, help="File containing fallback diagnostic steps executed on failure")
+    ap.add_argument("--always-step", action="append", default=[], help="Cleanup step executed unconditionally after probe finishes (repeatable)")
     ap.add_argument("--tail", type=float, default=1.0, help="Extra seconds to drain after --step/--script completes (default 1.0)")
     ap.add_argument("--summary-regex", default=None, help="Print matching log lines as a compact summary on stderr (overrides @summary-regex)")
     ap.add_argument("--summary-out", type=Path, default=None, help="Write probe status, failure reason, and matched summary lines to this path")
@@ -695,7 +706,7 @@ def main() -> None:
             s = raw.strip()
             if s and not s.startswith("#"):
                 on_fail_steps.append(s)
-    always_steps = list(parsed.always_steps)
+    always_steps = list(parsed.always_steps) + list(args.always_step)
     effective_summary_regex = args.summary_regex if args.summary_regex is not None else parsed.summary_regex
 
     lease_ctx = None

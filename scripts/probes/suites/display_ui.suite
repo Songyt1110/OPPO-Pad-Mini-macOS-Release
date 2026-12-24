@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Composite probe suite: Display, 120Hz, autorotation, and multi-touch interaction
+@description Display, 120Hz, rotation, and touch interaction suite (Scenario C)
+@post-decode touch
+autorotate_s2
+touch_multi_s2
+perf_120hz

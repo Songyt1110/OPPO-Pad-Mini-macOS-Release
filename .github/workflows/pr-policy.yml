@@ -71,6 +71,7 @@ jobs:
               body: pr.body || '',
               draft: Boolean(pr.draft),
               labels: (pr.labels || []).map((l) => l.name),
+              assignees: (pr.assignees || []).map((a) => a.login),
             }), 'utf8');
             fs.writeFileSync('/tmp/pr_files.json', JSON.stringify(
               files.map((f) => ({ filename: f.filename, status: f.status }))
@@ -211,6 +212,51 @@ jobs:
                 comment_id: existing.id,
                 body: commentBody,
               });
+            }
+
+            // 4. Auto-assign domain owners (sleep/wake/CPU-GPU scheduling/GPU driver -> Songyt1110; Apple ecosystem -> GuangYiDing)
+            try {
+              const eventAction = context.payload.action || 'opened';
+              execFileSync(
+                'python3',
+                [
+                  'scripts/auto_assign.py',
+                  '--kind', 'pr',
+                  '--meta', '/tmp/pr_meta.json',
+                  '--files', '/tmp/pr_files.json',
+                  '--event-action', eventAction,
+                  '--json-out', '/tmp/pr_assign.json',
+                ],
+                { stdio: 'inherit' }
+              );
+              const assignResult = JSON.parse(fs.readFileSync('/tmp/pr_assign.json', 'utf8'));
+              if (assignResult.should_assign && assignResult.assignees_to_add.length > 0) {
+                try {
+                  const { data: updated } = await github.rest.issues.addAssignees({
+                    owner,
+                    repo,
+                    issue_number: prNum,
+                    assignees: assignResult.assignees_to_add,
+                  });
+                  const assignedNow = new Set((updated.assignees || []).map((a) => a.login.toLowerCase()));
+                  for (const target of assignResult.assignees_to_add) {
+                    if (!assignedNow.has(target.toLowerCase())) {
+                      core.warning(`Auto-assign skipped for @${target} (ensure collaborator invitation is accepted).`);
+                    }
+                  }
+                } catch (err) {
+                  core.warning(`Auto-assign API call failed (non-fatal): ${err.message}`);
+                }
+              }
+              if (summaryPath && assignResult.matched_rules.length > 0) {
+                const lines = ['\n### Auto-Assign Routing', ...assignResult.matched_rules.map(
+                  (r) => `- \`@${r.assignee}\` (${r.domain}): ${r.reasons.join(', ')}`
+                ), ''];
+                fs.appendFileSync(summaryPath, lines.join('\n'), 'utf8');
+              }
+              core.info(`PR #${prNum} auto-assign result: ${JSON.stringify(assignResult)}`);
+            } catch (err) {
+              core.warning(`Auto-assign evaluation failed (non-fatal): ${err.message}`);
             }
 
             core.info(`PR #${prNum} policy evaluation finished: ok=${result.ok} errors=${result.errors.length} warnings=${result.warnings.length} rc=${rc}`);

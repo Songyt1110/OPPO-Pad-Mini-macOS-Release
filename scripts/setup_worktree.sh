@@ -50,7 +50,7 @@ resolve_main_root() {
     echo "$ROOT"
     return 0
   fi
-  if [[ "$common_dir" != /* ]]; then
+  if [[ "$common_dir" != /* && "$common_dir" != [A-Za-z]:/* ]]; then
     common_dir="$ROOT/$common_dir"
   fi
   if [[ -d "$common_dir" ]]; then
@@ -80,7 +80,10 @@ if [[ "$PRINT_DEFAULT_IMG" -eq 1 ]]; then
   if [[ -z "$slug" ]]; then
     slug="worktree"
   fi
-  echo "out/opd2515-wt-${slug}.img"
+  # Worktrees share out/. Formatting or truncating the branch label can
+  # collapse distinct labels, and detached worktrees may share a basename.
+  worktree_id="$(printf '%s' "$ROOT" | git -C "$ROOT" hash-object --stdin)"
+  echo "out/opd2515-wt-${slug}-${worktree_id:0:12}.img"
   exit 0
 fi
 

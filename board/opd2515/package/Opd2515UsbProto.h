@@ -140,7 +140,7 @@ constexpr size_t kRptrTuneCount = 6u;
 // 2. Little-endian helpers
 // ---------------------------------------------------------------------------
 static inline uint16_t getLe16(const uint8_t *p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
 static inline uint32_t getLe32(const uint8_t *p) {
@@ -366,6 +366,9 @@ struct UcsiSm {
     uint32_t  changes;
     uint32_t  errors;
     uint32_t  generation;
+    uint64_t  control;
+    bool      retryWrite;
+    bool      txBackoff;
     bool      polling;
     bool      changePending;
     bool      changeRead;
@@ -374,7 +377,37 @@ struct UcsiSm {
     UcsiConnectorStatus conn;
 };
 
+constexpr uint32_t kCciFailed = kCciError | kCciNotSupported | kCciCancelComp;
+
+constexpr uint32_t connectorStatusBytes(uint16_t version) {
+    // SM8845P SOCCP UCSI 0x0210 GET_CONNECTOR_STATUS: CCI=0x80001200, DataLength=0x12 (18 B).
+    // Accept both the observed 18 B and full 19 B UCSI 2.1 replies. Reject anything shorter than 18 B.
+    return version == 0x0210u ? 18u :
+           version == 0x0200u || version == 0x0120u ? 11u : 9u;
+}
+
+// A valid completion can also announce a pending connector change.
+static inline bool completeConnectorSample(uint16_t version, const UcsiReadReply &r) {
+    return r.valid && r.version == version && r.bufBytes == ucsiBufBytesForVersion(version) &&
+           (r.cci & (kCciCmdComp | kCciBusy | kCciFailed | kCciAckComp | kCciResetComp)) == kCciCmdComp &&
+           cciDataLength(r.cci) >= connectorStatusBytes(version);
+}
+
 constexpr uint32_t kUcsiMaxPolls = 250u; // 250 * 20 ms = 5 s
+// Expire on tick 23: 20 + 40 + 80 + 160 + 19 * 250 = 5050 ms.
+constexpr uint32_t kUcsiStatusMaxPolls = 22u;
+constexpr uint32_t kUcsiBackoffMs = 250u;
+
+static inline uint32_t ucsiPollDelayMs(const UcsiSm &u) {
+    if (u.txBackoff) return kUcsiBackoffMs;
+    if (u.state != kUcsiAskStatus) return 20u;
+    return u.polls < 4u ? 20u << u.polls : kUcsiBackoffMs;
+}
+
+static inline bool ucsiNeedsTick(const UcsiSm &u) {
+    // Cover silence before the first ACK as well as a lost retry.
+    return u.polling || u.state == kUcsiAskStatus;
+}
 
 static inline uint32_t ucsiStart(UcsiSm *u, uint8_t *out) {
     zeroBytes(reinterpret_cast<uint8_t *>(u), sizeof(*u));
@@ -385,9 +418,31 @@ static inline uint32_t ucsiStart(UcsiSm *u, uint8_t *out) {
 
 static inline uint32_t ucsiIssue(UcsiSm *u, UcsiState next, uint8_t *out, uint64_t ctrl) {
     u->state   = next;
+    u->control = ctrl;
+    u->txBackoff = false;
     u->polls   = 0u;
     u->polling = false;
     return buildUcsiWriteReq(out, u->bufBytes, ctrl);
+}
+
+static inline void ucsiSendRejected(UcsiSm &u, uint32_t outLen) {
+    u.polling = true;
+    u.txBackoff = true;
+    u.retryWrite = outLen == kUcsiV1MsgBytes || outLen == kUcsiV2MsgBytes;
+}
+
+static inline void ucsiInvalidatePartner(UcsiSm *u) {
+    if (u->statusValid) ++u->generation;
+    u->statusValid = false;
+    u->connectChangeLatched = false;
+    u->conn = {};
+}
+
+// Reread the outstanding command without resetting its original retry budget.
+static inline uint32_t ucsiBadReply(UcsiSm *u) {
+    ++u->errors;
+    if (u->state == kUcsiAskStatus) u->polling = true;
+    return 0u;
 }
 
 static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *out) {
@@ -450,11 +505,13 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
         }
         break;
     case kUcsiAskStatus:
-        if (r.cci & kCciError) {
+        if (r.cci & kCciFailed) {
+            ucsiInvalidatePartner(u);
             u->errors++;
             return ucsiIssue(u, kUcsiAckStatus, out, kUcsiCmdAckCommand);
         }
         if (r.cci & kCciCmdComp) {
+            if (!completeConnectorSample(u->version, r)) return ucsiBadReply(u);
             const UcsiConnectorStatus cs = decodeConnectorStatus(r.msgIn[0], r.msgIn[1]);
             if (!u->statusValid || cs.connected != u->conn.connected ||
                 (cs.connectChange && !u->connectChangeLatched)) {
@@ -512,7 +569,9 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
 }
 
 static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, uint8_t *out) {
-    if (!u || !msg || len < kPmicGlinkHdrBytes) return 0u;
+    if (!u || !msg) return 0u;
+    if (u->retryWrite) return 0u; // a rejected command cannot own a completion
+    if (len < kPmicGlinkHdrBytes) return u->state == kUcsiAskStatus ? ucsiBadReply(u) : 0u;
     if (getLe32(msg + 0) != kOwnerUcsi || u->state == kUcsiIdle || u->state == kUcsiFailed) {
         return 0u;
     }
@@ -524,7 +583,7 @@ static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, 
     }
     if (op == kUcsiOpWrite) {
         uint32_t rc = 0u;
-        if (!parseUcsiWriteAck(msg, len, &rc)) return 0u;
+        if (!parseUcsiWriteAck(msg, len, &rc)) return ucsiBadReply(u);
         if (rc != 0u) {
             u->errors++;
             u->polling = true;
@@ -534,23 +593,32 @@ static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, 
     }
     if (op == kUcsiOpRead) {
         UcsiReadReply rep = {};
-        if (!parseUcsiReadReply(msg, len, &rep) || !rep.valid) {
-            u->errors++;
-            return 0u;
-        }
+        if (!parseUcsiReadReply(msg, len, &rep) || !rep.valid ||
+            (u->state == kUcsiAskStatus &&
+             ((len != kUcsiV1MsgBytes && len != kUcsiV2MsgBytes) ||
+              (u->version && (rep.version != u->version || rep.bufBytes != u->bufBytes)))))
+            return ucsiBadReply(u);
         return ucsiAdvance(u, rep, out);
     }
-    return 0u;
+    return u->state == kUcsiAskStatus ? ucsiBadReply(u) : 0u;
 }
 
 static inline uint32_t ucsiTick(UcsiSm *u, uint8_t *out) {
-    if (!u || !u->polling) return 0u;
-    if (++u->polls > kUcsiMaxPolls) {
+    if (!u || !ucsiNeedsTick(*u)) return 0u;
+    u->txBackoff = false;
+    if (++u->polls > (u->state == kUcsiAskStatus ? kUcsiStatusMaxPolls : kUcsiMaxPolls)) {
+        ucsiInvalidatePartner(u);
         u->state   = kUcsiFailed;
         u->polling = false;
         return 0u;
     }
-    u->polling = false;
+    // A retry can be lost, including a failed GLINK send. Keep its timer
+    // armed until ucsiIssue advances past AskStatus or this budget expires.
+    u->polling = u->state == kUcsiAskStatus;
+    if (u->retryWrite) {
+        u->retryWrite = false;
+        return buildUcsiWriteReq(out, u->bufBytes, u->control);
+    }
     return buildUcsiReadReq(out);
 }
 
