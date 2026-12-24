@@ -36,16 +36,19 @@ static uint64_t now() { return gUs / 1000ULL; }
 static void tick();                       // every millisecond, whatever the thread is doing
 static void pass(uint64_t us) {
     const uint64_t to = gUs + us;
-    while (gUs / 1000ULL != to / 1000ULL) {
+    while (gUs / 1000ULL < to / 1000ULL) {     // a tick may take time itself: the console asks the firmware and waits
         gUs = (gUs / 1000ULL + 1ULL) * 1000ULL;
         tick();
     }
-    gUs = to;
+    if (gUs < to) gUs = to;
 }
 
 // ---- The world ----
 enum Chip : unsigned { kMaster = 0u, kSlave, kSwitch, kChips };
 enum Adapter : uint8_t { kPlain, kVooc, kPdFixed, kPdPps };   // plain: a wall charger that answers to nothing
+
+// Where the charging thread may stand still: in any wait, while it waits for the firmware, setting up the slave pump, right before a pump goes on.
+enum Where : uint8_t { kAnywhere, kAsking, kSlaveSetup, kBeforePump };
 
 struct World {
     // The plug and the charger behind it
@@ -85,6 +88,7 @@ struct World {
     uint8_t  r[kChips][256] = {};
     uint64_t fedAt[2] = {};
     uint32_t enables = 0u, watchdogs = 0u;
+    uint32_t enableMs = 0u;                 // so long did the pumps run
     uint32_t pinReg = 0u;
     bool     pinFired = false;
 
@@ -92,9 +96,21 @@ struct World {
     uint32_t step = 0u, frames = 0u;
     uint64_t frameAt = 0u;
 
+    // The charging thread stands still, once, at the first opportunity from this time on
+    uint64_t hangAt = 0u, hungAt = 0u;
+    uint32_t hangMs = 0u;
+    Where    hangWhere = kAnywhere;
+
     std::vector<std::pair<uint64_t, std::function<void()>>> plans;
 };
 static World W;
+static bool gConsoleAsks = false;           // what runs now is not the charging thread
+static void mayHang(Where where) {
+    if (W.hangAt == 0u || now() < W.hangAt || gConsoleAsks || where != W.hangWhere) return;
+    W.hangAt = 0u;
+    W.hungAt = now();
+    pass(W.hangMs * 1000ULL);
+}
 static void at(uint64_t ms, std::function<void()> f) { W.plans.push_back({ now() + ms, std::move(f) }); }
 
 // The battery driver's loop: Opd2515Battery.cpp, as much of it as the thread notices.
@@ -162,8 +178,12 @@ static void IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
 static void IOSimpleLockLock(IOSimpleLock *l) { assert(!l->held); l->held = true; }
 static void IOSimpleLockUnlock(IOSimpleLock *l) { assert(l->held); l->held = false; }
-static void IOSleep(uint32_t ms) { pass(ms * 1000ULL); }
-static void IODelay(uint32_t us) { pass(us); }
+static void IOSleep(uint32_t ms) {
+    mayHang(kAnywhere);
+    if (gLocks[1].held) mayHang(kAsking);                              // gFc.soccpLock
+    pass(ms * 1000ULL);
+}
+static void IODelay(uint32_t us) { mayHang(kAnywhere); pass(us); }
 static uint64_t mach_absolute_time() { return gUs * 1000ULL; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 
@@ -172,7 +192,7 @@ typedef thread_storage *thread_t;
 typedef int wait_result_t;
 typedef void *event_t;
 typedef int kern_return_t;
-static thread_storage gThread;
+static thread_storage gThread, gConsoleThread;
 static unsigned gThreadsStarted = 0u;
 constexpr int KERN_SUCCESS = 0, THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1;
 #define THREAD_NULL nullptr
@@ -181,13 +201,14 @@ constexpr int KERN_SUCCESS = 0, THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TI
 static kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *out) { gThreadsStarted++; *out = &gThread; return KERN_SUCCESS; }
 static void thread_deallocate(thread_t) {}
 static void thread_terminate(thread_t) {}
-static thread_t current_thread() { return &gThread; }
+static thread_t current_thread() { return gConsoleAsks ? &gConsoleThread : &gThread; }
 static bool gWoken = false;
 static uint32_t gWaitMs = 0u;
 static void thread_wakeup(event_t) { gWoken = true; }
 static int assert_wait_timeout(event_t, int, uint32_t ms, uint64_t) { gWoken = false; gWaitMs = ms; return 0; }
 static int clear_wait(thread_t, int) { return 0; }
 static wait_result_t thread_block(void *) {
+    mayHang(kAnywhere);
     for (uint32_t i = 0u; i < gWaitMs && !gWoken; ++i) pass(1000u);
     return gWoken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
 }
@@ -286,8 +307,10 @@ struct BbI2cBus {
     }
     int writeReg8(uint8_t, uint8_t reg, uint8_t val) const {
         pass(100u);
+        if (chip == kSlave && pumpOn(kMaster) && !pumpOn(kSlave)) mayHang(kSlaveSetup);
         uint8_t *r = W.r[chip];
         if (chip != kSwitch && reg == kScRegChgCtrl) {
+            if ((val & 0x80u) != 0u) mayHang(kBeforePump);
             if ((val & 0x40u) != 0u) val = 0u;                                       // reset
             if ((val & 0x80u) != 0u && !pumpOn(chip)) { W.enables++; W.fedAt[chip] = now(); }
         }
@@ -409,6 +432,13 @@ static void guardCharger() {                                    // Opd2515Batter
     l.wall = D.fcWatch != 0u;
     l.screenOn = true;
     l.session = D.inputHeld != 0u;
+    if (opd2515_fastchg_hung(l.session ? 1 : 0) != 0) {        // takeBack
+        D.inputHeld = D.pumps = D.fcActive = 0u;
+        supplyGone(D.supply);
+        D.guard.back = {};
+        D.guard.back.due = true;
+        l.session = false;
+    }
     if (!l.plug && D.guard.plug) D.fcWatch = 0u;
     l.newTemp = l.newCurr = D.readAt != D.sawAt;
     D.sawAt = D.readAt;
@@ -436,7 +466,7 @@ static void driverRound() {
     D.ibatMa = pumpedMa() != 0u ? static_cast<int32_t>(2u * pumpedMa()) : (W.vbus && W.fw[kPropIclOrSusp] != 0) ? 1500 : -500;
     if (!W.vbus && D.online) opd2515_guard::supplyGone(D.supply);
     D.online = W.vbus;
-    const bool fast = (D.fcActive | D.fcWatch) != 0u;
+    const bool fast = (D.fcActive | D.fcWatch | D.inputHeld) != 0u;
     if (D.kept || D.waitVbus || D.anew || !fast || D.online != D.wasOnline || now() - D.wholeAt >= 5000u) {
         D.anew = false;
         D.wholeAt = D.vbusAt = now();
@@ -511,6 +541,7 @@ static void charger() {
 }
 
 static void pumps() {
+    if (pumpOn(kMaster) || pumpOn(kSlave)) W.enableMs++;
     for (unsigned c = kMaster; c <= kSlave; ++c) {
         if (!pumpOn(c) || (W.r[c][kScRegCtrl2Wdt] & 7u) != 3u || now() - W.fedAt[c] <= 1000u) continue;
         W.r[c][kScRegChgCtrl] &= 0x7fu;                                     // their own watchdog, 1 s
@@ -576,11 +607,13 @@ static void begin(Adapter kind) {
     opd2515_fastchg_init();
 }
 // The thread runs so long. The end is the ordinary one: fast charging is switched off.
+static uint32_t gSilence = 0u;                                          // the longest one of a healthy thread with the input off
 static void run(uint64_t seconds) {
     setArmedLevel(61u);
     at(seconds * 1000u, [] { setArmedLevel(0u); });
     svoocWorkerEntry(nullptr, 0);
     pass(3000000u);                                                        // the battery driver does its part
+    if (W.hungAt == 0u && gFc.quiet.most > gSilence) gSilence = gFc.quiet.most;
     if (gSay) printf("  -- %u sessions, 9 V asked for %u times, VBUS away %u times\n", W.sessions, W.asked9, W.falls);
 }
 static bool logHas(const char *what) {
@@ -777,6 +810,106 @@ static void testAfterADeadKernel() {
     }
 }
 
+// The charging thread stands still in the middle of a session. The battery driver finds out and takes the charger back, in the order in which a
+// session ends; the thread, should it come back, begins nothing any more.
+struct Hang { const char *what; Adapter kind; uint32_t at, ms; Where where; bool asks; };
+static void hangs(const Hang &h) {
+    begin(h.kind);
+    W.hangAt = now() + h.at;
+    W.hangMs = h.ms;
+    W.hangWhere = h.where;
+    uint32_t enables = 0u, sessions = 0u, enableMs = 0u, pumpsAfter = 1u;
+    size_t from = 0u;
+    at(h.at + 5000u, [&] {                                             // the pumps have looked after themselves by now
+        enables = W.enables; sessions = W.sessions; from = W.said.size(); enableMs = W.enableMs;
+        pumpsAfter = pumpOn(kMaster) || pumpOn(kSlave) ? 1u : 0u;
+        same(h.what, D.inputHeld, 1u);
+        assert(W.hungAt != 0u && W.fw[kPropIclOrSusp] == 0 && W.fw[kPropCpWorkStart] == 1);
+        assert(h.where != kAsking || gFc.soccpLock->held);
+    });
+    uint32_t again = 0u;
+    if (h.asks) for (uint32_t s = 1u; s < 40u; s += 3u) {              // somebody reads the diagnosis all the time
+        at(h.at + 1000u * s, [&] {
+            gConsoleAsks = true;
+            sysctl_req req = { 1u, 0u };
+            if (gFc.soccpLock->held && gFc.revoked == 0u) { gConsoleAsks = false; return; }   // it waits behind the thread
+            const uint64_t t = now();
+            if (gFc.revoked != 0u) assert(opd2515_fastchg_handle_s6_cmd("chg soccp 7") == 1 && now() - t < 300u);
+            assert(sysctlFastChgDiag(nullptr, nullptr, 0, &req) == 0 && now() - t < 6000u);
+            again += strstr(gOut, "revoked=1") != nullptr ? 1u : 0u;
+            gConsoleAsks = false;
+        });
+    }
+    const unsigned started = gThreadsStarted;
+    run((h.at + h.ms) / 1000u + 60u);
+    same(h.what, now() < W.hungAt + h.ms + 10000u ? 1u : 0u, 1u);      // the thread has ended by itself
+    setArmedLevel(0u);
+    setArmedLevel(61u);
+    pass(60000000u);
+    same(h.what, pumpsAfter, 0u);
+    size_t pumps = 0u, down = 0u, input = 0u;
+    for (size_t i = from; i < W.said.size(); ++i) {
+        const World::Said &s = W.said[i];
+        if (s.prop == kPropCpWorkStart && s.val == 0 && pumps == 0u) pumps = i + 1u;
+        if (s.prop == kPropFixedPdMv && s.val == 5000 && down == 0u) down = i + 1u;
+        if (s.prop == kPropIclOrSusp && s.val != 0 && input == 0u) input = i + 1u;
+        assert(s.prop != kPropCpWorkStart || s.val == 0);
+        assert(s.prop != kPropFixedPdMv || s.val == 5000);
+        assert(s.prop != kPropPpsVoltMv);
+        assert(s.prop != kPropIclOrSusp || s.val != 0);                // and it is not taken away again
+    }
+    assert(pumps != 0u && pumps < down && down < input);
+    const uint64_t noticed = W.said[pumps - 1u].at - W.hungAt, back = W.said[input - 1u].at - W.said[pumps - 1u].at;
+    if (noticed < 10000u || noticed > 12500u || back > 2300u || (W.said[input - 1u].mv > 6000u && back < 2000u)) {
+        gWrong++;
+        printf("%s: noticed after %u ms, input back after %u ms at %u mV\n", h.what, static_cast<unsigned>(noticed), static_cast<unsigned>(back), W.said[input - 1u].mv);
+    }
+    // The thread has come back.
+    assert(logHas("THE CHARGING THREAD HANGS") && logHas("worker exited") && logHas("nothing until a restart"));
+    same(h.what, W.sessions, sessions);
+    same(h.what, gThreadsStarted, started + 1u);
+    assert(!pumpOn(kMaster) && !pumpOn(kSlave) && (W.r[kSwitch][kWasRegSwSelect] & 0x80u) == 0u);
+    assert(W.fw[kPropIclOrSusp] == -1 && W.fw[kPropCpWorkStart] == 0 && D.inputHeld == 0u);
+    if (h.where == kAnywhere || h.where == kAsking) assert(logHas("teardown: user-off"));                     // at the first look
+    if (h.where == kBeforePump) assert(W.enables == enables + 1u && W.enableMs <= enableMs + 2u && logHas("off again"));   // it was about to do just that
+    else assert(W.enables == enables && W.enableMs == enableMs);
+    if (h.asks) assert(again >= 5u);
+}
+static void testHangs() {
+    const Hang all[] = {
+        { "hangs in SuperVOOC", kVooc, 20000u, 60000u, kAnywhere, false },
+        { "hangs in SuperVOOC, read meanwhile", kVooc, 20000u, 60000u, kAnywhere, true },
+        { "hangs in PPS", kPdPps, 20000u, 60000u, kAnywhere, false },
+        { "hangs in PPS, asking the firmware", kPdPps, 20000u, 60000u, kAsking, true },
+        { "hangs before the master pump, SuperVOOC", kVooc, 1u, 30000u, kBeforePump, false },
+        { "hangs before the master pump, PPS", kPdPps, 1u, 30000u, kBeforePump, false },
+        { "hangs before the slave pump, SuperVOOC", kVooc, 1u, 30000u, kSlaveSetup, false },
+        { "hangs before the slave pump, PPS", kPdPps, 1u, 30000u, kSlaveSetup, false },
+    };
+    for (const Hang &h : all) hangs(h);
+    // Nine seconds, and a silence that nobody waits for: the thread goes on.
+    begin(kVooc);
+    W.hangAt = now() + 20000u;
+    W.hangMs = 9000u;
+    run(60);
+    same("after nine seconds", gFc.revoked, 0u);
+    same("sessions after nine seconds", W.sessions, 2u);
+    begin(kPlain);
+    W.hangAt = now() + 100000u;
+    W.hangMs = 60000u;
+    run(200);
+    same("nothing is held", gFc.revoked, 0u);
+    // Taken away, and the thread is somewhere in between: no voltage, not the input again, and a sleep does not wait for it.
+    begin(kPdPps);
+    gFc.worker = current_thread();
+    gFc.revoked = gFc.workerRunning = 1u;
+    const size_t said = W.said.size();
+    const uint64_t t = now();
+    assert(!directAsk(nullptr, 8000u, 3000u) && opd2515_fastchg_sleep(1) == 0 && now() == t);
+    holdBuck();
+    assert(W.said.size() == said && D.inputHeld == 0u && !gFc.buckSuspended);
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -835,6 +968,8 @@ int main(int argc, char **) {
     testOffIsOff();
     testRouteAtStart();
     testAfterADeadKernel();
+    assert(gSilence < 1000u);
+    testHangs();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

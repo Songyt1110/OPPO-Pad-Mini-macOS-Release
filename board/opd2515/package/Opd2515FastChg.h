@@ -64,6 +64,9 @@ int  opd2515_battery_input_is_off(void);       // confirmed
 void opd2515_battery_set_icl(int32_t ua, uint32_t when);   // agreed with a PD charger, -1 = none
 int  opd2515_battery_before_sleep(void);       // a last look and everything confirmed; 1 = there is a charger
 void opd2515_battery_after_sleep(void);
+// The battery driver asks at every look whether the charging thread hangs (held: it has the charger's input off). Not 0: for ten seconds there
+// was no sign of life. The thread starts nothing any more, should it come back, and the battery driver takes the charger back.
+int  opd2515_fastchg_hung(int held);
 int  opd2515_battery_guard_line(char *out, uint32_t size);
 void opd2515_battery_get_plug(Opd2515PlugState *out);   // the USB socket's temperature: Opd2515PlugTemp.h
 int  opd2515_fastchg_sleep(int on);            // 1: ends a session and waits for its end (0 = ended), none begins until 0

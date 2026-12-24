@@ -270,7 +270,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t scanReq = 0;
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
-    volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off
+    volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, the socket is hot, or a session runs
     bool waitVbus = false;            // the charger was told to go back to 5 V (giveInputBack)
     volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
     opd2515_guard::Supply supply = { 0u, -1 };
@@ -454,6 +454,10 @@ struct Opd2515Battery : BatteryPollFixture {
         l.wall = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) != 0u;
         l.screenOn = opd2515_buttons_is_screen_off() == 0;
         l.session = __atomic_load_n(&inputHeld, __ATOMIC_ACQUIRE) != 0u;
+        if (opd2515_fastchg_hung(l.session ? 1 : 0) != 0) {
+            takeBack();
+            l.session = false;
+        }
         l.userOff = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
         l.plugOff = plug.off;
         l.atLimit = chgLimit.paused;
@@ -472,7 +476,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const uint32_t ev = guardStep(guard, l);
         giveInputBack(l);
         int32_t hotC = 0;
-        const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
+        const uint32_t near = (hotKnown(l.s, &hotC) && hotC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) || l.session ? 1u : 0u;   // in a session the thread is watched
         if (near > hotWatch && refreshTimer) refreshTimer->setTimeoutMS(kFastRefreshMs);
         hotWatch = near;
         if (ev & kEvPowerOff) opd2515_thermal_battery_off(hotC);
@@ -489,7 +493,21 @@ struct Opd2515Battery : BatteryPollFixture {
         sendSettings(l.session, l.now);
     }
 
-    // At the first plug since the channel has come up.
+    // The charging thread hangs with the charger's input off. Its pumps have stopped by themselves, a second after nobody looked at them any
+    // more (their own watchdog). What it has left behind is put in order as after a kernel that died: giveInputBack.
+    __attribute__((noinline))
+    void takeBack() {
+        __atomic_store_n(&inputHeld, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&pumpsOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fcActive, 0u, __ATOMIC_RELEASE);
+        opd2515_guard::supplyGone(supply);
+        guard.back = {};
+        guard.back.due = true;
+        sm8845_usbcon_printf("\r\n[bat] THE CHARGING THREAD HANGS: the charger's input is taken back, no fast charging until a restart\r\n");
+        IOLog("opd2515 battery: the charging thread hangs, no fast charging until a restart\n");
+    }
+
+    // At the first plug since the channel has come up, or after takeBack.
     __attribute__((noinline))
     void giveInputBack(const opd2515_guard::Look &l) {
         using namespace opd2515_guard;
@@ -499,7 +517,7 @@ struct Opd2515Battery : BatteryPollFixture {
         const GiveStep step = giveBack(guard, l, [this](uint32_t prop, int32_t val) { sendSetting(prop, val); });
         waitVbus = step == kGiveSay || step == kGiveWait;
         if (step == kGiveSay && refreshTimer) refreshTimer->setTimeoutMS(kKeptRefreshMs);
-        if (step == kGiveNow) sm8845_usbcon_printf("\r\n[bat] first plug: the pumps are over, back to 5 V; VBUS %d mV after %u ms\r\n", l.vbusMv, static_cast<uint32_t>(l.now - toldAt));
+        if (step == kGiveNow) sm8845_usbcon_printf("\r\n[bat] the charger gets its input back: VBUS %d mV after %u ms\r\n", l.vbusMv, static_cast<uint32_t>(l.now - toldAt));
     }
 
     __attribute__((noinline))

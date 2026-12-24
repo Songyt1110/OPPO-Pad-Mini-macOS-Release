@@ -308,6 +308,35 @@ static inline bool guardSettled(const Guard &g) {
     return true;
 }
 
+// ---- Does the other one still live? ----
+// The charging thread takes the charger's input away, this driver's loop gives it back: when one of them hangs meanwhile, the other has to
+// notice. Ten seconds without a sign of life. They are counted in the looks of whoever watches, a look counts two seconds at most: a clock
+// that has jumped over a sleep is no silence.
+constexpr uint32_t kQuietMs = 10000u, kQuietLookMs = 2000u;
+struct Quiet {
+    uint64_t lookAt;
+    uint32_t beat, ms;
+    uint32_t most;         // the longest silence so far
+    bool     on;
+};
+// watch: only now it matters. True after ten seconds, and again after every further ten.
+static inline bool quietTooLong(Quiet &q, bool watch, uint32_t beat, uint64_t now) {
+    const uint64_t gap = now - q.lookAt;
+    const bool begins = watch && !q.on;
+    q.lookAt = now;
+    q.on = watch;
+    if (!watch || begins || beat != q.beat) {
+        q.beat = beat;
+        q.ms = 0u;
+        return false;
+    }
+    q.ms += gap < kQuietLookMs ? static_cast<uint32_t>(gap) : kQuietLookMs;
+    if (q.ms > q.most) q.most = q.ms;
+    if (q.ms < kQuietMs) return false;
+    q.ms = 0u;
+    return true;
+}
+
 // ---- Sleep ----
 constexpr uint32_t kChargingSleepS = 300u;   // nobody watches the battery meanwhile, the firmware keeps to the limits set last
 // After how many seconds the sleep ends. planned: set for this sleep already, 0 = no; longest: the user's longest, 0 = none.

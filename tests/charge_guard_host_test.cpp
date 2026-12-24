@@ -402,6 +402,40 @@ void testBlind() {
     }
 }
 
+// Ten seconds without a sign of life, and no clock that jumps may look like that.
+void testQuiet() {
+    const uint32_t kEvery[] = { 100u, 500u, 1900u };
+    for (const uint32_t every : kEvery) {
+        Quiet q = {};
+        uint64_t t = 1000000u;
+        uint32_t beat = 7u;
+        for (unsigned i = 0u; i < 100u; ++i) assert(!quietTooLong(q, false, beat, t += every));   // nobody waits for it
+        assert(q.most == 0u);
+        for (unsigned i = 0u; i < 100u; ++i) assert(!quietTooLong(q, true, ++beat, t += every));
+        const uint64_t last = t;
+        unsigned found = 0u;
+        for (unsigned i = 0u; i < 1000u && found == 0u; ++i) {
+            if (!quietTooLong(q, true, beat, t += every)) continue;
+            found++;
+            assert(t - last >= 10000u && t - last < 10000u + every && q.most == t - last);
+        }
+        assert(found == 1u);
+        const uint64_t again = t;                                      // still nothing: once more every ten seconds
+        while (!quietTooLong(q, true, beat, t += every)) {}
+        assert(t - again >= 10000u && t - again < 10000u + every);
+        assert(!quietTooLong(q, true, ++beat, t += every) && q.ms == 0u);
+        // It is watched anew: what was before does not count.
+        for (unsigned i = 0u; i < 4u; ++i) (void)quietTooLong(q, true, beat, t += 2000u);
+        assert(!quietTooLong(q, false, beat, t += every));
+        for (unsigned i = 0u; i < 5u; ++i) assert(!quietTooLong(q, true, beat, t += 2000u));
+        // Asleep for hours in the middle of it: that is one look.
+        Quiet s = {};
+        (void)quietTooLong(s, true, 1u, t);
+        for (unsigned i = 0u; i < 4u; ++i) assert(!quietTooLong(s, true, 1u, t += 10000000u));
+        assert(s.most == 8000u);
+    }
+}
+
 // What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
 void testPlugChange() {
     // The thread looks every 500 ms, after a session after 3 s, at a hot battery after 15 s; asleep on, asleep off, in all phases.
@@ -607,6 +641,7 @@ int main() {
     testAfterACrash();
     testGiveBack();
     testBlind();
+    testQuiet();
     testNoTemperature();
     testPowerOff();
     testSleep();
