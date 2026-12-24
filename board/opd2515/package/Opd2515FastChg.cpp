@@ -1491,15 +1491,23 @@ void ufcsLeave(UfcsLink &l) {
         (void)ufcsCtrl1(l, kCtrl1HardReset, kCtrl1HardReset);
         IOSleep(100);
     }
-    uint32_t mv = 0u;
-    for (int i = 0; i < 20; ++i) {           // the ordinary charger must not get 9 V back
+    const uint64_t since = nowMs();
+    bool again = false;
+    Back back = kBackThere;
+    while (gFc.buckSuspended) {
+        gFc.masterAdc.vbusMv = kBackUnread;  // only what is measured now
         (void)readCpStatusAndAdc(l.bus, gFc.masterAdc, true);
-        mv = gFc.masterAdc.vbusMv;
-        if (mv < 5600u) break;
+        back = backStep(gFc.masterAdc.vbusMv, static_cast<uint32_t>(nowMs() - since), again);
+        if (back == kBackThere || back == kBackGiveUp) break;
+        if (back == kBackReset) {
+            (void)ufcsCtrl1(l, kCtrl1HardReset, kCtrl1HardReset);
+            again = true;
+        }
         IOSleep(50);
     }
     (void)l.bus.writeReg8(kI2cAddrSc8547, kRegCtrl1, 0x00u);
-    traceAppendLine("UFCS end: vbus=%umV, flags of all=0x%x", mv, l.errors);
+    traceAppendLine("UFCS end: vbus=%dmV after %u ms%s%s, flags of all=0x%x", static_cast<int>(gFc.masterAdc.vbusMv), static_cast<uint32_t>(nowMs() - since),
+                    again ? ", reset" : "", back == kBackGiveUp ? ", NOT 5 V" : "", l.errors);
 }
 
 // ---- USB-PD PPS Direct Charge (Dual SC8547D 2:1 CP) & Fixed PD Buck Control ----
@@ -1897,8 +1905,12 @@ bool runUfcsSession(uint8_t initLevel) {
         Mode modes[kMaxModes];
         const uint32_t n = ufcsAsk(l, kGetOutputCaps, kOutputCaps, m) ? parseCaps(m, modes, kMaxModes) : 0u;
         const Mode *best = pickMode(modes, n, 6600u, 9400u);
+        int guarded = 0;
         if (best != nullptr && ufcsSend(l, buildWatchdog(gFc.ufcsBuf, l.number, 3000u))) {
-            if (!ufcsReceive(l, m, kAnswerMs) || m.type != kTypeCtrl || m.command != kAccept) traceAppendLine("UFCS: no watchdog");
+            for (int i = 0; i < 3 && guarded == 0 && ufcsReceive(l, m, kAnswerMs); ++i) guarded = watchdogAnswer(m);
+        }
+        if (best != nullptr && guarded <= 0) traceAppendLine("UFCS: %s to the watchdog, not used", guarded < 0 ? "no" : "no answer");
+        if (guarded > 0) {
             l.mode = *best;
             sel.hasPps = true;
             sel.ppsIdx = best->index;

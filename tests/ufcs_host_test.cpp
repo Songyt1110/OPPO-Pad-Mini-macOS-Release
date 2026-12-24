@@ -134,7 +134,26 @@ static void testModeAndCable() {
     assert(ok.first == 100 && ok.mohm == 200 && !ok.worse() && ok.limitMa(false) == 5000);
 }
 
+// No charging without the adapter's watchdog, no ordinary charging before 5 V is back.
+static void testWatchdogAndBack() {
+    Msg m = {};
+    m.type = kTypeCtrl;
+    m.command = kAccept;
+    assert(watchdogAnswer(m) == 1);
+    m.command = kPing;
+    assert(watchdogAnswer(m) == 0);
+    const uint8_t no[] = {0x42, 0x09, 0x09, 0x04, 0x05, 0x01, 0x02, 0x04};
+    assert(parse(no, sizeof(no), m) && watchdogAnswer(m) == -1);
+
+    assert(backStep(5050, 0, false) == kBackThere && backStep(0, 0, false) == kBackThere && backStep(5599, 9999, true) == kBackThere);
+    // 9 V, and a pump that says nothing, are not 5 V
+    assert(backStep(9000, 999, false) == kBackWait && backStep(kBackUnread, 999, false) == kBackWait);
+    assert(backStep(9000, 1000, false) == kBackReset && backStep(9000, 1050, true) == kBackWait && backStep(kBackUnread, 1000, false) == kBackReset);
+    assert(backStep(9000, 2999, true) == kBackWait && backStep(9000, 3000, true) == kBackGiveUp);
+}
+
 int main() {
+    testWatchdogAndBack();
     assert(flagWord(0x40, 0x01, 0x80) == (kFlagHandshakeOk | kFlagHardReset | kFlagConflict));
     testBuild();
     testParse();

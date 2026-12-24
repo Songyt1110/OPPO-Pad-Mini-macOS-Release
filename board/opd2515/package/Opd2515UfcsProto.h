@@ -232,6 +232,28 @@ struct Impedance {
     uint32_t limitMa(bool plugFine) const { return worse() || (allowed <= kImpedanceOwnMa && !plugFine) ? 0u : allowed; }
 };
 
+// ---- The adapter's watchdog ----
+// If this driver dies the adapter goes back to 5 V by itself. An adapter that does not promise that is not used (oplus_chg_ufcs.c:3145-3149).
+// 1 = promised, -1 = refused, 0 = another message.
+inline int watchdogAnswer(const Msg &m) {
+    Refusal r;
+    if (m.type == kTypeCtrl && m.command == kAccept) return 1;
+    return parseRefusal(m, r) ? -1 : 0;
+}
+
+// ---- After the end ----
+// The ordinary charger's input is off while the pumps work. It must not get 9 V when it comes back: wait for 5 V, ask again with a hard reset,
+// and only after three seconds without success do what the stock driver does after 300 ms, go on (oplus_chg_ufcs.c:2565; its input has its own
+// limit against too much voltage).
+constexpr uint32_t kBackMv = 5600u, kBackResetMs = 1000u, kBackMs = 3000u;
+enum Back : uint8_t { kBackWait = 0, kBackReset, kBackThere, kBackGiveUp };
+constexpr uint32_t kBackUnread = ~0u;       // no measurement in this round
+inline Back backStep(uint32_t mv, uint32_t waitedMs, bool resetSent) {
+    if (mv < kBackMv) return kBackThere;
+    if (waitedMs >= kBackMs) return kBackGiveUp;
+    return !resetSent && waitedMs >= kBackResetMs ? kBackReset : kBackWait;
+}
+
 }  // namespace opd2515_ufcs
 
 #endif
