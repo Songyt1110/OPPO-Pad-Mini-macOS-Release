@@ -141,7 +141,7 @@ static void operations() {
     }
     assert(call(env, kUser, kMine, operation("osgn", {{"rk", kBlob}, {"d", octets(Bytes(129))}})).rc == kBadArgument);
     assert(call(env, kUser, kMine, operation("osgn", {{"rk", kBlob}})).rc == kBadArgument);
-    assert(call(env, kUser, kMine, operation("oatt", {{"rk", kBlob}})).rc == kUnsupported);
+    assert(call(env, kUser, kMine, operation("oatt", {{"rk", kBlob}})).rc == kNoSuchMode);
     env.fail = true;
     assert(call(env, kUser, kMine, create(4)).rc == kFailed);
     assert(call(env, kUser, kMine, operation("osgn", {{"rk", kBlob}, {"d", octets(digest)}})).rc == kFailed);
@@ -166,11 +166,11 @@ static void owners() {
 
 static void refusals() {
     Env env;
-    for (int64_t type : {0, 1, 2, 3, 6, 11, 12, 15, -1}) assert(call(env, kUser, kMine, create(type)).rc == kUnsupported);
+    for (int64_t type : {0, 1, 2, 3, 6, 11, 12, 15, -1}) assert(call(env, kUser, kMine, create(type)).rc == kNoSuchMode);
     assert(call(env, kUser, kMine, create(4, 0)).rc == kBadArgument && call(env, kUser, kMine, create(4, 32)).rc == kBadArgument);
     assert(call(env, kUser, kMine, create(4, 20)).rc == kNotPermitted);
     assert(call(env, kUser, kMine, operation("oskc", {{"rk", kBlob}, {"bc", number(20)}})).rc == kNotPermitted);
-    assert(call(env, kUser, kMine, operation("oc", {{"kt", number(4)}, {"bc", number(7)}, {"rko", number(0x40)}})).rc == kUnsupported);
+    assert(call(env, kUser, kMine, operation("oc", {{"kt", number(4)}, {"bc", number(7)}, {"rko", number(0x40)}})).rc == kNoSuchMode);
     assert(call(env, kUser, kMine, operation("oc", {{"kt", number(4)}})).rc == kBadArgument);
     assert(call(env, kUser, kMine, operation("oc", {{"kt", number(4)}, {"kt", number(4)}, {"bc", number(7)}})).rc == kBadArgument);
     assert(call(env, kUser, kMine, operation("oc", {{"kt", number(4)}, {"bc", number(7)}, {"ed", octets(Bytes(4093))}})).rc == kBadArgument);

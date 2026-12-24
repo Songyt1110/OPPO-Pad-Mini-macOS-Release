@@ -238,7 +238,7 @@ OPD_AKS_CALL static int32_t refOpen(E &env, RefWork<E> &w, RefCounts &n, uint32_
     }
     if (d.bad || (seen & 63) != 63 || version != 1) { ++n.badBlob; return kFailed; }
     const Algorithm a = algorithmOf(k.keyType);
-    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kUnsupported; }
+    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kNoSuchMode; }
     if (refClass(k.keyClass) != kOk) { ++n.badClass; return kFailed; }
     const KeySizes z = sizesOf(a);
     const size_t pair = z.pub + z.priv;
@@ -279,7 +279,7 @@ OPD_AKS_CALL static int32_t refCreate(E &env, RefWork<E> &w, RefCounts &n, uint3
     }
     k.ed = ed.whole;
     const Algorithm a = algorithmOf(k.keyType);
-    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kUnsupported; }
+    if (a == Algorithm::kNone || (k.hasOptions && k.options & kAnonymousAttestation)) { ++n.badKeyType; return kNoSuchMode; }
     const int32_t rc = refClass(k.keyClass);
     if (rc != kOk) { ++n.badClass; return rc; }
     if (!env.makeKey(a, w.pair)) { ++n.cryptoFailed; return kFailed; }
@@ -303,7 +303,7 @@ OPD_AKS_CALL static int32_t refCall(E &env, RefWork<E> &w, RefCounts &n, uint64_
     const bool sign = derTextIs(op.body, "osgn"), agree = derTextIs(op.body, "ock"), open = derTextIs(op.body, "okd");
     const bool encapsulate = derTextIs(op.body, "oke"), setClass = derTextIs(op.body, "oskc");
     const bool check = derTextIs(op.body, "odel") || derTextIs(op.body, "ovk");
-    if (!sign && !agree && !open && !encapsulate && !setClass && !check) { ++n.unknownOp; return kUnsupported; }
+    if (!sign && !agree && !open && !encapsulate && !setClass && !check) { ++n.unknownOp; return kNoSuchMode; }
     if (!derLookup(request, "rk", found, rk) || !found || rk.tag != 0x31) { ++n.badDer; return kBadArgument; }
     rc = refOpen<E>(env, w, n, scope, rk.whole);
     if (rc != kOk) return rc;
