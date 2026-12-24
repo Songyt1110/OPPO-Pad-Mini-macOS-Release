@@ -3064,9 +3064,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 ram_block_orig = (ROOT / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
 ram_block_patches = [
     ('#include "SparseDisk.h"',
-     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"'),
+     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"\n#include "Opd2515DiskWorkers.h"'),
     ('  SeedDisk big = {};',
-     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;'),
+     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;\n  Opd2515DiskWorkers workers;\n  void runJob(const Opd2515DiskJob &job);'),
+    ('          stageFree = (1u << stageCount) - 1;',
+     '          stageFree = (1u << stageCount) - 1;\n'
+     '          workers.start(this, [](void *disk, const Opd2515DiskJob &job) { static_cast<NativeRamBlock *>(disk)->runJob(job); });'),
     ('              if (!self->sparse.pages[i]) {\n'
      '                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));',
      '              if (!self->sparse.pages[i]) {\n'
@@ -3116,6 +3119,24 @@ ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
+# A request in direct mode: what doAsyncReadWrite did on the caller's thread moves into runJob, which one of the disk's own threads
+# (large requests) or still the caller (small ones) runs; see Opd2515DiskWorkers.h.
+job_from = '    uint64_t done = 0, waited = gated - entered;\n'
+job_to = '    completion->action(completion->target, completion->parameter, result, done);\n'
+require(ram_block_patched.count(job_from) == 1 and ram_block_patched.count(job_to) == 1, 'NativeRamBlock direct request anchors changed')
+job_at, job_end = ram_block_patched.index(job_from), ram_block_patched.index(job_to) + len(job_to)
+job_body = ram_block_patched[job_at:job_end]
+for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('completion->', 'job.done.')):
+    require(old in job_body, f'NativeRamBlock direct request: {old} missing')
+    job_body = job_body.replace(old, new)
+ram_block_patched = (ram_block_patched[:job_at] +
+                     '    const Opd2515DiskJob job = {buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
+                     '    if (!workers.give(job)) runJob(job);\n' + ram_block_patched[job_end:])
+method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
+require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
+ram_block_patched = ram_block_patched.replace(method_at, 'void NativeRamBlock::runJob(const Opd2515DiskJob &job)\n{\n'
+                     '    IOMemoryDescriptor *const buffer = job.buffer;\n'
+                     '    const uint64_t bytes = job.bytes, entered = job.entered;\n' + job_body + '}\n\n' + method_at)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
