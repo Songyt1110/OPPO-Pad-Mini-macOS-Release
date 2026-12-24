@@ -98,10 +98,11 @@ static void testModeAndCable() {
     assert(parse(no, sizeof(no), m) && parseRefusal(m, r));
     assert(r.number == 5 && r.type == kTypeData && r.command == kRequest && r.reason == 4);
 
-    // the device tree's table
+    // the device tree's table; from 480 mOhm on no more than ordinary charging takes (1.77 A), from 700 nothing
     assert(impedanceLimitMa(0) == 6100 && impedanceLimitMa(189) == 6100);
     assert(impedanceLimitMa(190) == 5000 && impedanceLimitMa(249) == 5000 && impedanceLimitMa(250) == 4000);
-    assert(impedanceLimitMa(340) == 3000 && impedanceLimitMa(380) == 2000 && impedanceLimitMa(479) == 2000 && impedanceLimitMa(480) == 0);
+    assert(impedanceLimitMa(340) == 3000 && impedanceLimitMa(380) == 2000 && impedanceLimitMa(479) == 2000);
+    assert(impedanceLimitMa(480) <= 1770 && impedanceLimitMa(480) >= 1000 && impedanceLimitMa(699) == impedanceLimitMa(480) && impedanceLimitMa(700) == 0);
     // 9.00 V there, 8.40 V here, 3 A: 200 mOhm, known after ten rounds; too little current says nothing
     Impedance im;
     for (int i = 0; i < 9; ++i) assert(!im.add(9000, 8400, 3000));
@@ -109,6 +110,18 @@ static void testModeAndCable() {
     assert(im.add(9000, 8400, 3000) && im.mohm == 200);
     for (int i = 0; i < 9; ++i) assert(!im.add(8400, 8420, 2000));
     assert(im.add(8400, 8420, 2000) && im.mohm == 0);
+    // measured on 2026-12-24 with a cable the adapter called bad: 9.44 V there, 8.505 V here, 1.917 A = 487 mOhm
+    Impedance bad;
+    for (int i = 0; i < 9; ++i) assert(!bad.add(9440, 8505, 1917));
+    assert(bad.add(9440, 8505, 1917) && bad.mohm == 487 && !bad.worse() && bad.limitMa() == 1700);
+    // the same cable with a plug that heats up: 1.2 V over 1.6 A = 750 mOhm
+    for (int i = 0; i < 9; ++i) assert(!bad.add(9640, 8440, 1600));
+    assert(bad.add(9640, 8440, 1600) && bad.mohm == 750 && bad.worse() && bad.limitMa() == 0);
+    // a good way that goes from 100 to 200 is still a good way
+    Impedance ok;
+    for (int i = 0; i < 10; ++i) (void)ok.add(8700, 8500, 2000);
+    for (int i = 0; i < 10; ++i) (void)ok.add(8900, 8500, 2000);
+    assert(ok.first == 100 && ok.mohm == 200 && !ok.worse() && ok.limitMa() == 5000);
 }
 
 int main() {

@@ -195,8 +195,10 @@ inline const Mode *pickMode(const Mode *modes, uint32_t n, uint32_t lowMv, uint3
 // ---- The way from the adapter to the pump ----
 // What the adapter measures at its end less what the pump measures here, divided by the current: cable and plugs. The current allowed
 // for it is the stock device tree's (ufcs_input_impedance, current_drop_table): it keeps a bad cable cool now that nobody else looks.
+// One step differs. From 480 mOhm on the stock system leaves for ordinary charging at 5 V, which draws 1.77 A through the same cable.
+// Heat in the cable comes from the current alone, so we stay and take no more than that, for nearly twice the power at the battery.
 struct ImpedanceStep { uint16_t mohm, ma; };
-constexpr ImpedanceStep kImpedance[] = {{125u, 10000u}, {130u, 8000u}, {190u, 5000u}, {250u, 4000u}, {340u, 3000u}, {380u, 2000u}, {480u, 0u}};
+constexpr ImpedanceStep kImpedance[] = {{125u, 10000u}, {130u, 8000u}, {190u, 5000u}, {250u, 4000u}, {340u, 3000u}, {380u, 2000u}, {480u, 1700u}, {700u, 0u}};
 constexpr uint32_t kImpedanceFreeMa = 6100u, kImpedanceAvg = 10u, kImpedanceFromMa = 1000u;
 
 inline uint32_t impedanceLimitMa(uint32_t mohm) {
@@ -207,8 +209,9 @@ inline uint32_t impedanceLimitMa(uint32_t mohm) {
     return ma < kImpedanceFreeMa ? ma : kImpedanceFreeMa;
 }
 
+// A plug that gets hot gets worse: half as much again as at the start ends the session, whatever the table says.
 struct Impedance {
-    uint32_t sum = 0u, n = 0u, mohm = 0u;
+    uint32_t sum = 0u, n = 0u, mohm = 0u, first = 0u;
     // True when a new average is there.
     bool add(uint32_t sourceMv, uint32_t pumpMv, uint32_t ma) {
         if (ma < kImpedanceFromMa) return false;
@@ -216,8 +219,11 @@ struct Impedance {
         if (++n < kImpedanceAvg) return false;
         mohm = sum / n;
         sum = n = 0u;
+        if (first == 0u) first = mohm;
         return true;
     }
+    bool worse() const { return mohm >= 250u && mohm > first + first / 2u; }
+    uint32_t limitMa() const { return worse() ? 0u : impedanceLimitMa(mohm); }
 };
 
 }  // namespace opd2515_ufcs

@@ -410,6 +410,7 @@ struct FastChgState {
     uint8_t noHsStreak = 0u;
     uint8_t ppsFailStreak = 0u;
     uint32_t ufcsFails = 0u;               // since the plug was put in, worker only
+    uint64_t ufcsNotBeforeMs = 0ULL;
     volatile uint32_t badCable = 0u;       // how often the adapter has called the cable bad since then
     // Since the plug was put in. Written by the worker, taken back when the plug is pulled (opd2515_fastchg_note_vbus).
     SvoocKeep keep = {};                   // battery driver's work loop only
@@ -1743,8 +1744,8 @@ void runPpsSession(uint8_t initLevel, const PdSelection &sel, BbI2cBus &mb, Ufcs
             if (ufcsSource(*ufcs)) {
                 deaf = 0u;
                 if (ufcs->way.add(ufcs->src.mv, gFc.masterAdc.vbusMv, totIb)) {
-                    const uint32_t lim = opd2515_ufcs::impedanceLimitMa(ufcs->way.mohm);
-                    if (lim != wayMa && (lim < kPpsHardMaxMa || wayMa < kPpsHardMaxMa)) traceAppendLine("UFCS way %u mOhm: %u mA", ufcs->way.mohm, lim);
+                    const uint32_t lim = ufcs->way.limitMa();
+                    if (lim != wayMa && (lim < kPpsHardMaxMa || wayMa < kPpsHardMaxMa)) traceAppendLine("UFCS way %u mOhm (first %u): %u mA", ufcs->way.mohm, ufcs->way.first, lim);
                     wayMa = lim;
                 }
                 if (wayMa == 0u) { exitReason = "ufcs-way"; break; }
@@ -1869,13 +1870,13 @@ bool runUfcsSession(uint8_t initLevel) {
     l.quiet = true;
     gFc.ppsFailStreak = 0u;
     runPpsSession(initLevel, sel, mb, &l);
-    const bool bad = l.way.mohm != 0u && impedanceLimitMa(l.way.mohm) == 0u;
+    const bool bad = l.way.mohm != 0u && l.way.limitMa() == 0u;
     const bool ok = gFc.ppsFailStreak == 0u && !bad;
     gFc.ppsFailStreak = 0u;
     if (bad) __atomic_store_n(&gFc.usbBad, 1u, __ATOMIC_RELEASE);          // no SuperVOOC through this cable either
     if (mb.active) {                                                       // too warm or nearly full at this moment
         directEnd(mb, &l, "ufcs-not-started");
-        __atomic_store_n(&gFc.settleUntilMs, nowMs() + 30000ULL, __ATOMIC_RELEASE);
+        gFc.ufcsNotBeforeMs = nowMs() + 30000ULL;
     }
     return ok;
 }
@@ -1999,6 +2000,7 @@ void resetPerPlugState() {
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
     gFc.ufcsFails = 0u;
+    gFc.ufcsNotBeforeMs = 0ULL;
     gFc.pdProbedThisPlug = false;
     gFc.ppsHandoff = {};
     gFc.buckChargingEnabled = false;
@@ -2099,7 +2101,7 @@ void svoocWorkerEntry(void *, wait_result_t) {
                 const bool ufcsDue = gFc.ufcsFails < kUfcsMaxFails && __atomic_load_n(&gFc.full, __ATOMIC_ACQUIRE) == 0u &&
                                      (__atomic_load_n(&gFc.badCable, __ATOMIC_ACQUIRE) >= kUfcsAfterBadCable || gFc.noHsStreak > 0u);
                 if (wallOk && gateOk && curveOk && !limPaused && ufcsDue && vbat >= kSafeMinVbatMv && vbat < kPpsExitVbatMv &&
-                    nowMs() >= __atomic_load_n(&gFc.settleUntilMs, __ATOMIC_ACQUIRE)) {
+                    nowMs() >= gFc.ufcsNotBeforeMs) {
                     if (ppsHandoffAllows(gFc.ppsHandoff, vbat, t.socPct)) {
                         if (!runUfcsSession(static_cast<uint8_t>(arm)) && ++gFc.ufcsFails >= kUfcsMaxFails) traceAppendLine("UFCS: given up until unplugged");
                         const int coolSteps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
@@ -2162,6 +2164,7 @@ void setArmedLevel(uint32_t level) {
     gFc.noHsStreak = 0u;
     gFc.ppsFailStreak = 0u;
     gFc.ufcsFails = 0u;
+    gFc.ufcsNotBeforeMs = 0ULL;
     gFc.pdProbedThisPlug = false;
     gFc.ppsHandoff = {};
     traceAppendLine("armedLevel=%u", level);
