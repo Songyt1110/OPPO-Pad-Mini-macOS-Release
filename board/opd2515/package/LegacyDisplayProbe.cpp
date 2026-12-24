@@ -63,6 +63,7 @@ extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" void sm8845_usbcon_register_fb_status(void (*fn)(void));
 extern "C" void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern "C" void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
 extern "C" uint32_t sm8845_usbcon_ring_pending(void);
@@ -1145,6 +1146,7 @@ void logEfiMemoryMap(void) {
 void native_legacy_display_late_probe(void) {
     sm8845_usbcon_register_fb_status(opd2515_fb_usbcon_report);
     sm8845_usbcon_register_cmd(opd2515FbUsbconCmd);
+    opd2515_cmd_note(opd2515FbUsbconCmd);
     opd2515_dpu_probe_init();
     opd2515_crash_dump_init();
     opd2515_hw_survey_init();

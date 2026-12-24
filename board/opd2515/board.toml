@@ -340,8 +340,9 @@ opd2515-efi-map = "0000000000000000000000000000000000000000000000000000000000000
 # No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
 vmm-present = 1
 "sleep-disabled" = 1
-# Raise desiredvnodes from xsmall 1024 to 32768 so macOS desktop does not suffer vnode jetsam.
-"kern.maxvnodes" = 32768
+# File table. 32768 was full minutes after the start and every further file threw out the cached pages of another one: reading
+# 60000 small files again took 2.3-2.7 s, with 131072 1.3 s, for ~20 MB of tables. (Apple: 263168 from 16 GB on.)
+"kern.maxvnodes" = 131072
 
 [package]
 unixnu = "../../work/UniXNU"

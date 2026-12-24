@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>org.unixnu.opd-early</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>/usr/local/libexec/opd-early.sh</string></array>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>/var/log/opd-early.log</string>
+<key>StandardErrorPath</key><string>/var/log/opd-early.log</string>
+</dict></plist>
