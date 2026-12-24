@@ -33,6 +33,8 @@ extern "C" {
 extern "C" int opd2515_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
+
 namespace {
 
 using namespace opd2515_a80211;
@@ -62,6 +64,7 @@ struct WifiNetState {
     uint32_t lastCleanedConnId = 0u;
     uint32_t powerSaveMode = 0u;
     uint64_t linkUpMs = 0u;
+    int linkQuality = 0;    // the last value the network stack took; 0 = none yet
     uint32_t loggedGetBits[20] = {}; // tracks first-seen Apple80211 GET types 0..639
     uint32_t loggedSetBits[20] = {}; // tracks first-seen Apple80211 SET types 0..639
     uint32_t ioctlErrLogCnt = 0u;
@@ -137,9 +140,20 @@ void postDriverAvailable(bool avail, bool fromOpen = false) {
     postEvent(kEvDriverAvailable, &gNet.availEvTmp, sizeof(gNet.availEvTmp));
 }
 
+// The interface's link quality. IOEthernetInterface leaves it to the Wi-Fi family on 802.11 media; without it the quality stays "off", and
+// then apsd does not use the interface and the account services wait 30 s each time. -75 dBm: macOS starts to roam; -82 dBm: the standard's
+// weakest signal. 10 ("abort") is never reported, the kernel drops TCP connections on it.
+void postQuality(bool up, int rssi) {
+    const int q = !up ? -2 : ((rssi == 0 || rssi >= -75) ? 100 : (rssi >= -82 ? 50 : 20));
+    if (q == gNet.linkQuality) return;
+    ifnet_t ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
+    if (ifp && ifnet_set_link_quality(ifp, q) == 0) gNet.linkQuality = q;
+}
+
 void postLink(bool up) {
     gNet.linkUpMs = up ? nowMs() : 0ULL;
     opd2515_ethernet_wifi_link(up);
+    if (!up) postQuality(false, 0);
 }
 
 void postLinkDown(bool involuntary, int reason) {
@@ -309,6 +323,7 @@ void onConnectDone(int result) {
         postEvent(kEvBssidChanged, nullptr, 0u);
         Opd2515WifiStatus st;
         opd2515_wifi_get_status(&st);
+        postQuality(true, st.rssiDbm);
         LinkEvent ev = {};
         ev.rssi = st.rssiDbm;
         ev.noise = static_cast<uint16_t>(-95);
@@ -954,6 +969,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         case kRssi:
         case kNoise: {
             if (type == kRssi && st.state != OPD_STA_UP) { rc = ENOENT; break; }
+            if (type == kRssi) postQuality(true, st.rssiDbm);
             uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.rssiDbm) : -95);
             w[0] = 1u; w[1] = 1u; w[2] = 0u;
             for (int i = 3; i < 13; ++i) w[i] = v;
