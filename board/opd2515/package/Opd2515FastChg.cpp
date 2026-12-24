@@ -2160,6 +2160,10 @@ bool startSession(uint32_t mode, uint32_t arm) {
     bool have = false;
     for (int i = 0; i < 100 && !(have = busTake(gFc.busUser, kBusSession)); ++i) IOSleep(20);   // a console command is reading
     if (!have) return true;
+    if (armedNow() == 0u) {   // switched off, or a sleep begins, since the loop has looked
+        busGive(gFc.busUser);
+        return true;
+    }
     __atomic_store_n(&gFc.dealtWith, 1u, __ATOMIC_RELEASE);
     bool ok = true;
     if (mode == kFcModeSvooc) {

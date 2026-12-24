@@ -705,6 +705,20 @@ static void testPumpsAreOver() {
     }
 }
 
+// Switched off while the thread is still finding out what is plugged in: no session begins any more.
+static void testOffIsOff() {
+    unsigned before = 0u;
+    for (uint32_t ms = 0u; ms < 700u; ms += 3u) {
+        begin(kVooc);
+        uint32_t had = 0u;
+        at(ms, [&] { setArmedLevel(0u); had = W.sessions; });
+        run(3);
+        same("sessions after fast charging was switched off", W.sessions, had);
+        before += had == 0u ? 1u : 0u;
+    }
+    assert(before > 10u && before < 233u);
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -760,6 +774,7 @@ int main(int argc, char **) {
     testUnplugging();
     testLateAnswers();
     testPumpsAreOver();
+    testOffIsOff();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
