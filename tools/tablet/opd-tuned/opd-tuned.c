@@ -14,14 +14,19 @@
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 // How a value is set: "name=%d" is a sysctl, anything else a line for the driver's console; several with ';'. `zero`: for the value 0 if that differs.
 typedef struct { const char *key; long lo, hi, stock; const char *set, *zero; } Knob;
@@ -46,7 +51,6 @@ static const Knob knobs[] = {
     { "memory.high",     0, 1, 0,    "s6 tune mem.high %ld", NULL },
     { "screen.boost",    0, 1, 0,    "s6 tune screen.boost %ld", NULL },
     { "screen.dim",      0, 100, 0,  "s6 tune screen.dim %ld", NULL },
-    { "screen.kelvin",   0, 6900, 0, "s6 tune screen.kelvin %ld", NULL },
     { "memory.auto",     0, 1, 1,    "kern.opd2515.ddr_auto=%ld", NULL },
     { "screen.still",    0, 1, 1,    "dpu idle rate 60;dpu idle refresh 10", "dpu idle off" },
     { "screen.auto",     0, 1, 0,    "kern.opd2515.als_enable=%ld", NULL },
@@ -87,9 +91,63 @@ static int setAll(const Knob *k, long value) {
     return rc;
 }
 
+// ---- The screen's colour temperature: the user's own setting or Night Shift, whichever is warmer ----
+// WindowServer has no way to this panel's colour matrix, so Night Shift changed nothing on the screen. CoreBrightness still keeps its switch, its
+// schedule and its strength; the driver does the rest.
+typedef struct { bool active, on, sunSchedule; int mode; struct { int fromH, fromM, toH, toM; } schedule; unsigned long long disable; bool available; } NightShift;
+enum { kNeutralK = 6900, kWarmestK = 2600 };
+static id night;
+static dispatch_source_t nightLook;   // runs only while Night Shift is on: its strength changes without a word
+static long ownK;
+
+static long nightShiftK(void) {
+    NightShift st = { 0 };
+    float k = 0;
+    if (!night || !((BOOL (*)(id, SEL, void *))objc_msgSend)(night, sel_registerName("getBlueLightStatus:"), &st) || !st.on) return 0;
+    if (!((BOOL (*)(id, SEL, float *))objc_msgSend)(night, sel_registerName("getCCT:"), &k)) return 0;
+    return k < kWarmestK ? kWarmestK : k > kNeutralK ? 0 : (long)k;
+}
+
+static void colour(void) {
+    static long shown = kNeutralK;
+    const long other = nightShiftK();
+    static bool looking = false;
+    if (nightLook && looking != (other != 0)) {
+        looking = other != 0;
+        if (looking) dispatch_resume(nightLook); else dispatch_suspend(nightLook);
+    }
+    long want = ownK ? ownK : kNeutralK;
+    if (other && other < want) want = other;
+    if (want == shown) return;
+    const long from = shown;
+    for (int i = 1; i <= 25; ++i) {   // about a second, without a jump
+        const long k = from + (want - from) * i / 25;
+        if (setOne("s6 tune screen.kelvin %ld", k >= kNeutralK ? 0 : k) != 0) { say("screen.kelvin", want, ": refused"); break; }
+        usleep(40000);
+    }
+    say(other && want == other ? "Night Shift, screen.kelvin" : "screen.kelvin", want == kNeutralK ? 0 : want, "");
+    shown = want;
+}
+
+static void followNightShift(dispatch_queue_t q) {
+    if (!dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY)) return;
+    const Class c = objc_getClass("CBBlueLightClient");
+    if (!c || !class_getInstanceMethod(c, sel_registerName("getBlueLightStatus:")) || !class_getInstanceMethod(c, sel_registerName("getCCT:")) ||
+        !class_getInstanceMethod(c, sel_registerName("setStatusNotificationBlock:"))) return;
+    night = ((id (*)(Class, SEL))objc_msgSend)(c, sel_registerName("new"));
+    if (!night) return;
+    nightLook = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(nightLook, DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(nightLook, ^{ colour(); });
+    ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(night, sel_registerName("setStatusNotificationBlock:"), ^{ dispatch_async(q, ^{ colour(); }); });
+}
+
 static void settings(void) {
     static char text[4096];
     opdSettingsRead(text, sizeof(text));
+    ownK = opdSetting(text, "screen.kelvin", 0, kNeutralK, 0);
+    if (ownK && ownK < kWarmestK) ownK = kWarmestK;
+    colour();
     for (int i = 0; i < kKnobs; ++i) {
         const long want = opdSetting(text, knobs[i].key, knobs[i].lo, knobs[i].hi, knobs[i].stock);
         if (want == now[i]) continue;
@@ -151,6 +209,6 @@ int main(void) {
     notify_register_dispatch(OPD_ENERGY_NOTE, &t[1], q, ^(int x) { uint64_t s = 0; if (notify_get_state(x, &s) == NOTIFY_STATUS_OK) ask(s); });
     static const char *const kEnergy[3] = { "com.apple.system.lowpowermode", "com.apple.system.highpowermode", "com.apple.system.powersources.source" };
     for (int i = 0; i < 3; ++i) notify_register_dispatch(kEnergy[i], &t[2 + i], q, ^(int x) { (void)x; energy(); });
-    dispatch_async(q, ^{ settings(); energy(); });
+    dispatch_async(q, ^{ followNightShift(q); settings(); energy(); });
     dispatch_main();
 }
