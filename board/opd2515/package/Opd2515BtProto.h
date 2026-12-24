@@ -709,6 +709,7 @@ typedef struct {
 #define OPD_BT_ADV_ROTATE_MS    400u
 #define OPD_BT_FAL_MAX          16u
 #define OPD_BT_RLIST_MAX        32u
+#define OPD_BT_CANCEL_MS        1000u   /* LE Create Connection Cancel to its LE Connection Complete: 220-231 ms on the WCN7750 */
 
 typedef struct {
     uint8_t used;
@@ -845,7 +846,8 @@ typedef struct {
     uint32_t          madv_cc_err;
 
     /* Host 0x2005 (LE_Set_Random_Address) serialization around active scan/adv/conn */
-    uint8_t           le_conn_cancelling;
+    uint8_t           le_conn_cancelling; /* the host's 0x200E, until the connection attempt has really ended */
+    uint32_t          le_cancel_ms;
     uint8_t           host_rand_addr_pend;
     uint8_t           host_rand_addr_queued;
     uint8_t           host_rand_addr_inflight;
@@ -924,6 +926,7 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->intern_inflight_op = 0u;
     e->intern_inflight_ms = 0u;
     e->le_conn_cancelling = 0u;
+    e->le_cancel_ms = 0u;
     e->host_rand_addr_pend = 0u;
     e->host_rand_addr_queued = 0u;
     e->host_rand_addr_inflight = 0u;
@@ -1494,6 +1497,19 @@ static inline void opd_bt_chip_q_purge_rlist_ops(OpdBtEngine *e) {
     e->chip_q_tail = write_idx;
 }
 
+/* The host's connection request was taken back for a moment and the controller does not take it again: the host has to hear that its attempt
+ * has ended, or it waits for ever. LE Enhanced Connection Complete with an error, as the controller sends it. */
+static inline void opd_bt_tell_conn_failed(const OpdBtEngine *e, uint8_t st, OpdBtEmitFn emit_to_host, void *ctx) {
+    uint8_t ev[34] = { 0x04u, 0x3eu, 0x1fu, 0x0au, st };
+    const uint8_t *c = e->last_le_conn_cmd;
+    /* The peer, if it was asked for by address and not by the filter accept list */
+    const uint8_t *peer = e->last_le_conn_len < 16u ? NULL
+                        : opd_bt_rd16(c + 1u) == 0x200du ? (c[8] == 0u ? c + 9u : NULL)
+                        : (c[4] == 0u ? c + 6u : NULL);
+    if (peer) memcpy(ev + 8u, peer, 7u);
+    if (emit_to_host) emit_to_host(ctx, ev, (uint32_t)sizeof(ev));
+}
+
 static inline void opd_bt_rlist_abort_cleanup(OpdBtEngine *e) {
     if (!e) return;
     e->rlist_dirty = 0u;
@@ -1524,12 +1540,12 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
         e->intern_inflight_op = 0u;
         e->intern_inflight_len = 0u;
         e->madv_scan_paused = 0u;
-        if (expired_op == 0x2005u || e->host_rand_addr_inflight != 0u) {
+        if (expired_op == 0x2005u) e->hw_rand_addr_valid = 0u;
+        if (e->host_rand_addr_inflight != 0u) {
+            /* The host waits for an answer to this one: opd_bt_host_rand_addr_tick() gives it 0x0C. */
             e->host_rand_addr_inflight = 0u;
-            e->host_rand_addr_pend = 0u;
             e->host_rand_addr_queued = 0u;
-            e->host_rand_addr_retries = 0u;
-            e->hw_rand_addr_valid = 0u;
+            e->host_rand_addr_retries = 255u;
         }
         if (expired_op == 0x2027u || expired_op == 0x2028u || expired_op == 0x2029u ||
             expired_op == 0x202du || expired_op == 0x204eu) {
@@ -1798,13 +1814,14 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
 static inline void opd_bt_rlist_tick(OpdBtEngine *e, uint32_t now_ms) {
     if (!e) return;
     if (e->intern_conn_cancelling != 0u) {
-        if ((uint32_t)(now_ms - e->intern_conn_cancel_ms) >= 1000u) {
-            e->intern_conn_cancelling = 0u;
-            e->le_conn_creating = false;
-            e->intern_rearm_conn = 0u;
-        } else {
-            return;
-        }
+        if ((uint32_t)(now_ms - e->intern_conn_cancel_ms) < OPD_BT_CANCEL_MS) return;
+        /* No answer. The host knows nothing of this cancel and waits for its device: the request goes out again (intern_rearm_conn stays). */
+        e->intern_conn_cancelling = 0u;
+        e->le_conn_creating = false;
+    }
+    if (e->le_conn_cancelling != 0u && (uint32_t)(now_ms - e->le_cancel_ms) >= OPD_BT_CANCEL_MS) {
+        e->le_conn_cancelling = 0u;
+        e->le_conn_creating = false;
     }
     if (!e->rlist_supported || e->rlist_consec_err >= 4u) {
         if ((e->rlist_dirty || e->intern_rearm_conn || e->rlist_scan_paused) &&
@@ -2207,6 +2224,7 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             }
         } else if (op == 0x200eu) {
             e->le_conn_cancelling = 1u;
+            e->le_cancel_ms = now_ms;
         } else if (op == 0x2010u) {
             memset(e->fal, 0, sizeof(e->fal));
         } else if (op == 0x2011u && n >= 11u) {
@@ -2557,8 +2575,9 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 }
             }
             if (op == 0x200eu) {
-                e->le_conn_cancelling = 0u;
+                /* Taken: the attempt still runs for 220-231 ms. A cancel of our own in that time would put back what the host just ended. */
                 if (st != 0x00u) {
+                    e->le_conn_cancelling = 0u;
                     e->le_conn_creating = false;
                     if (e->madv_need_addr_sync) {
                         e->madv_need_addr_sync = 0u;
@@ -2603,7 +2622,11 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 e->intern_inflight_op = 0u;
                 e->intern_inflight_len = 0u;
                 if (st != 0x00u) {
-                    if (op == 0x200du || op == 0x2043u) e->le_conn_creating = false;
+                    if (op == 0x200du || op == 0x2043u) {
+                        e->le_conn_creating = false;
+                        if (op == 0x200du) opd_bt_le_refused_note(e, op, st);
+                        opd_bt_tell_conn_failed(e, st, emit_to_host, ctx);
+                    }
                     e->rlist_hw_err++;
                     opd_bt_record_chip_err(e, op, st, false);
                 } else {

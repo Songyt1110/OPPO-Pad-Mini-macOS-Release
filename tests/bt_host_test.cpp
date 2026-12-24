@@ -4,6 +4,7 @@
 // Compiles directly against board/opd2515/package/Opd2515BtProto.h under ASan+UBSan.
 #include "Opd2515BtProto.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -1338,10 +1339,13 @@ void test_host_rand_addr_timeout_and_retry_cap() {
         assert(opd_bt_pop_chip_cmd(&e, 113u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x2005u);
         assert(e.host_rand_addr_inflight == 1u && e.intern_inflight_op == 0x2005u);
 
-        // Simulate lost CC past 500ms timeout: pop_chip_cmd expires stale 0x2005, clears all host_rand_addr_* & pops 0x200C(1)
+        // Simulate lost CC past 500ms timeout: pop_chip_cmd expires stale 0x2005 & pops 0x200C(1), the next tick answers the host
+        host.pkts.clear();
         assert(opd_bt_pop_chip_cmd(&e, 620u, cmd, &clen) && opd_bt_rd16(cmd + 1u) == 0x200cu && cmd[4] == 0x01u);
-        assert(e.host_rand_addr_inflight == 0u && e.host_rand_addr_pend == 0u && e.host_rand_addr_queued == 0u);
         opd_bt_process_chip_pkt(&e, scanCc, sizeof(scanCc), 621u, EmitLog::emit, &host);
+        opd_bt_engine_tick(&e, 622u, EmitLog::emit, &host);
+        assert(e.host_rand_addr_inflight == 0u && e.host_rand_addr_pend == 0u && e.host_rand_addr_queued == 0u);
+        assert(host.pkts.size() == 1u && opd_bt_rd16(host.pkts[0].data() + 4u) == 0x2005u && host.pkts[0][6] == 0x0cu);
         assert(!opd_bt_host_cmd_deferred(&e));
     }
 
@@ -1387,6 +1391,137 @@ void test_host_rand_addr_timeout_and_retry_cap() {
     }
 }
 
+// A controller that does what the specification says (Core 5.4, Vol 4 Part E), with the WCN7750's time for a cancel.
+struct FakeChip {
+    OpdBtEngine e;
+    EmitLog host;
+    uint32_t now = 1000u;
+    std::vector<uint16_t> ops;
+    bool creating = false, answers_cancel = true;
+    uint32_t cancel_at = 0u, cancels = 0u, creates = 0u, batches = 0u;
+    uint8_t create_st = 0x00u;
+    std::vector<std::vector<uint8_t>> list;      // type, address, key
+
+    FakeChip() { opd_bt_engine_init(&e); e.hw_rlist_cap = 32u; }
+
+    void event(std::vector<uint8_t> ev) { opd_bt_process_chip_pkt(&e, ev.data(), static_cast<uint32_t>(ev.size()), now, EmitLog::emit, &host); }
+    void complete(const uint8_t *c, uint8_t st) { event({ 0x04, 0x0e, 0x04, 0x01, c[1], c[2], st }); }
+    void take(const uint8_t *c, uint32_t n) {
+        const uint16_t op = opd_bt_rd16(c + 1u);
+        ops.push_back(op);
+        if (op == 0x200du) {
+            const uint8_t st = creating ? 0x0cu : create_st;
+            if (st == 0u) { creating = true; ++creates; }
+            event({ 0x04, 0x0f, 0x04, st, 0x01, 0x0d, 0x20 });
+            return;
+        }
+        uint8_t st = 0x00u;
+        if (op == 0x200eu) {
+            ++cancels;
+            if (!creating) st = 0x0cu;
+            else if (cancel_at == 0u && answers_cancel) cancel_at = now + 225u;
+        } else if (op == 0x202du) {
+            if (creating) st = 0x0cu;
+            else if (c[4] != 0u) ++batches;
+        } else if (op == 0x2027u) {
+            assert(n == 43u);
+            std::vector<uint8_t> dev(c + 4u, c + 27u);
+            if (creating) st = 0x0cu;
+            else if (list.size() >= 32u) st = 0x07u;
+            // 7.8.38: "an existing entry ... with the same Peer_Identity_Address ..., or with the same Peer_IRK": Invalid HCI Command Parameters
+            for (auto &d : list) if (std::equal(d.begin(), d.begin() + 7, dev.begin()) || std::equal(d.begin() + 7, d.end(), dev.begin() + 7)) st = 0x12u;
+            if (st == 0u) list.push_back(dev);
+        } else if (op == 0x2028u) {
+            st = 0x02u;
+            for (size_t i = 0; i < list.size(); ++i) if (std::equal(list[i].begin(), list[i].begin() + 7, c + 4u)) { list.erase(list.begin() + static_cast<long>(i)); st = 0u; break; }
+        } else if (op == 0x2029u) {
+            list.clear();
+        }
+        complete(c, st);
+    }
+    void run(uint32_t ms) {
+        for (const uint32_t stop = now + ms; now != stop; ++now) {
+            if (cancel_at != 0u && now >= cancel_at) {
+                cancel_at = 0u;
+                creating = false;
+                event({ 0x04, 0x3e, 0x07, 0x0a, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 });
+            }
+            opd_bt_engine_tick(&e, now, EmitLog::emit, &host);
+            uint8_t c[OPD_BT_CHIP_Q_PKT_MAX];
+            uint32_t n = 0u;
+            if (opd_bt_pop_chip_cmd(&e, now, c, &n)) take(c, n);
+        }
+    }
+    void hostCmd(std::vector<uint8_t> c) {
+        for (uint32_t k = 0u; opd_bt_host_cmd_deferred(&e); ++k) { assert(k < 3000u); run(1u); }
+        if (opd_bt_process_host_pkt(&e, c.data(), static_cast<uint32_t>(c.size()), now, EmitLog::emit, &host)) take(c.data(), static_cast<uint32_t>(c.size()));
+    }
+    void addIrk(uint8_t dev, uint8_t key) {
+        std::vector<uint8_t> c = { 0x01, 0xe9, 0xfc, 24, 0x02 };
+        c.insert(c.end(), 16u, key);
+        const uint8_t who[7] = { 0x01, dev, 0x22, 0x33, 0x44, 0x55, 0xc0 };
+        c.insert(c.end(), who, who + 7);
+        hostCmd(c);
+    }
+    bool has(uint8_t dev) const { for (auto &d : list) if (d[1] == dev) return true; return false; }
+    void connect() {        // to whatever is in the filter accept list
+        std::vector<uint8_t> c(29u, 0u);
+        c[0] = 0x01; c[1] = 0x0d; c[2] = 0x20; c[3] = 25; c[4] = 0x60; c[6] = 0x30; c[8] = 0x01;
+        hostCmd(c);
+    }
+    uint32_t connEvents() const { uint32_t k = 0u; for (auto &p : host.pkts) if (p.size() > 4u && p[1] == 0x3eu && p[3] == 0x0au) ++k; return k; }
+};
+
+// What the host asked for has to go on, or it has to hear that it has ended.
+void test_host_connect_request_is_not_lost() {
+    // The usual case: a new device while an attempt runs.
+    {
+        FakeChip c;
+        c.connect();
+        c.addIrk(1u, 0xa1u);
+        c.run(400u);
+        assert(c.has(1u) && c.creating && c.cancels == 1u && c.creates == 2u && c.connEvents() == 0u);
+    }
+    // The end of our cancel never comes: the attempt is asked for again, not forgotten.
+    {
+        FakeChip c;
+        c.connect();
+        c.answers_cancel = false;
+        c.addIrk(1u, 0xa1u);
+        c.run(900u);
+        c.creating = false;         // it did end, only the event is missing
+        c.run(400u);
+        assert(c.has(1u) && c.creating && c.creates == 2u && !opd_bt_host_cmd_deferred(&c.e));
+    }
+    // The controller does not take it a second time: the host is told, with the peer it had asked for.
+    {
+        FakeChip c;
+        std::vector<uint8_t> direct(29u, 0u);
+        direct[0] = 0x01; direct[1] = 0x0d; direct[2] = 0x20; direct[3] = 25;
+        const uint8_t peer[7] = { 0x01, 0x61, 0x62, 0x63, 0x64, 0x65, 0xe6 };
+        std::copy(peer, peer + 7, direct.begin() + 9);
+        c.hostCmd(direct);
+        c.create_st = 0x0du;        // Connection Rejected due to Limited Resources
+        c.addIrk(1u, 0xa1u);
+        c.host.pkts.clear();
+        c.run(400u);
+        assert(c.connEvents() == 1u && !c.creating && !c.e.le_conn_creating);
+        const std::vector<uint8_t> &ev = c.host.pkts.back();
+        assert(ev.size() == 34u && ev[0] == 0x04u && ev[2] == 31u && ev[4] == 0x0du && std::equal(peer, peer + 7, ev.begin() + 8));
+    }
+    // The host cancels itself and hands over a key in the 225 ms until the attempt has ended (Command Complete comes at once). It gets the event of
+    // its own cancel, and what it cancelled is not started again.
+    {
+        FakeChip c;
+        c.connect();
+        c.hostCmd({ 0x01, 0x0e, 0x20, 0x00 });
+        c.addIrk(1u, 0xa1u);
+        c.run(600u);
+        assert(c.cancels == 1u && c.creates == 1u && !c.creating);
+        assert(c.connEvents() == 1u && c.has(1u) && c.e.rlist_hw_err == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1409,6 +1544,7 @@ int main() {
     test_rlist_translation_and_serialization();
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();
+    test_host_connect_request_is_not_lost();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }
