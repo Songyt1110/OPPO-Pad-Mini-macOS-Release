@@ -1251,8 +1251,11 @@ extern "C" void opd2515_battery_init(void) {
     // Wait until explicitly started (`opd2515_battery_start_live`), keeping boot strictly zero-risk
 }
 
+extern "C" void opd2515_smc_publish(void);
+
 extern "C" void opd2515_battery_start_live(void) {
     if (gBattery) return;
+    opd2515_smc_publish();
     if (!gClassRegistered) {
         void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
         if (!handle) {
