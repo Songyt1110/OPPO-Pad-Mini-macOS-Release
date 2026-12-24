@@ -154,6 +154,14 @@ static inline void buildSoccpPropSetPkt(uint8_t out[24], uint32_t prop, int32_t 
     putLe32(out + 20, static_cast<uint32_t>(val));
 }
 
+// The answer to a setting names its property (battery_charger_resp_msg: oplus_hal_adsp.h:508, checked in oplus_hal_adsp.c:3095). The stock
+// driver has one request under way at a time; here the battery driver's settings and the charging thread's cross. guardWaits: the battery
+// driver has taken it for one of its own.
+constexpr uint32_t kNoSetProp = 0xffffffffu;
+static inline bool setAnswerFor(uint32_t waiting, uint32_t prop, bool guardWaits) {
+    return waiting != kNoSetProp && (prop != 0u ? prop == waiting : !guardWaits);   // 0: a short answer, which names nothing
+}
+
 static inline void buildPpsReadBufReqPkt(uint8_t out[16]) {
     putLe32(out + 0,  kBattmgrOwner);
     putLe32(out + 4,  kMsgTypeReqResp);
@@ -308,6 +316,18 @@ constexpr uint32_t kUcpFromMa = 600u;
 static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUcpFromMa; }
 static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
 static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
+
+// Has the pump stopped by itself? Bit 2 of register 0x06: it switches. Three looks that say no; a look that failed says neither yes nor no. After
+// five of those in a row, a second and more, it has stopped as well: its watchdog is fed by the same reads.
+struct PumpLook { uint8_t still, unread; };
+constexpr uint8_t kPumpStillLooks = 3u, kPumpUnreadLooks = 5u;
+static inline bool pumpStopped(PumpLook &p, bool running, bool read, uint8_t r06) {
+    if (!running) { p = {}; return false; }
+    if (!read) return ++p.unread >= kPumpUnreadLooks;
+    p.unread = 0u;
+    p.still = ((r06 >> 2) & 1u) != 0u ? static_cast<uint8_t>(0u) : static_cast<uint8_t>(p.still + 1u);
+    return p.still >= kPumpStillLooks;
+}
 
 // Fault bitmask synthesized from 4 bytes: reg 0x06, 0x09, 0x0d, 0x0f
 enum ScFaultBit : uint32_t {
@@ -1467,6 +1487,23 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     }
     p.iclUa = static_cast<int32_t>(iclMa * 1000u);
     return p;
+}
+
+// Is the voltage still there that was agreed with a PD charger? One that starts anew, or a plug pulled and put back quickly, is at 5 V again,
+// and nobody has to tell. Two readings from after the agreement.
+constexpr uint32_t kPdSettleMs = 2000u;
+constexpr uint8_t  kPdLowTimes = 3u;   // so often may an agreed voltage be lost, then the charger stays at 5 V until the plug is pulled
+struct PdLow {
+    uint64_t readAt;
+    uint8_t  looks, times;
+};
+static inline bool pdVoltageGone(PdLow &p, uint32_t agreedMv, uint64_t agreedAt, int32_t vbusMv, uint64_t readAt) {
+    if (agreedMv <= 5000u || readAt == p.readAt || readAt < agreedAt + kPdSettleMs) return false;
+    p.readAt = readAt;
+    if (vbusMv < 3500 || static_cast<uint32_t>(vbusMv) * 2u >= agreedMv + 5000u) { p.looks = 0u; return false; }   // below: no VBUS at all
+    if (++p.looks < 2u) return false;
+    p.looks = 0u;
+    return true;
 }
 
 static inline uint32_t ppsAlignMv(uint32_t mv) {

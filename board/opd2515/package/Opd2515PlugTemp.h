@@ -24,6 +24,7 @@ constexpr int32_t  kBattWarmDeciC = 500;      // usbtemp_batt_temp_low/_high: ab
 constexpr uint8_t  kLooks         = 3u;       // RETRY_COUNT
 constexpr uint32_t kRestMs        = 300000u;  // USBTEMP_CC_RECOVER_INTERVAL
 constexpr uint32_t kCoolingMs     = 60000u;   // so long the plug may stay hot at 5 V
+constexpr uint32_t kBoilingMs     = 10000u;   // and so long above kHigh.hotC, or when nobody can tell how hot
 constexpr int32_t  kHotIclUa      = 1000000;  // and with this current at most
 constexpr uint32_t kSeenMs        = 3000u;
 constexpr uint8_t  kCapFull       = 61u;      // 100 mA
@@ -46,13 +47,15 @@ struct Plug {
     int32_t  was[4][2];
     bool     ok[2];
     bool     there, high, cooled, tripped, off;
-    uint8_t  hot, rise, cool, back;
+    uint8_t  hot, rise, cool, back, boil;
 };
 
 enum Event : uint32_t { kEvCool = 1u, kEvCoolEnd = 2u, kEvTrip = 4u, kEvOff = 8u, kEvBack = 16u };
 
-// The stock driver takes nothing from 100 C on: a short circuit reads like that, and a plug on its way there has been seen at 57 C.
-static inline bool plausible(int32_t deciC) { return deciC > -100 && deciC < 1000; }
+// The stock driver takes nothing from 100 C on: a short circuit reads like that. It looks every 50 ms and has switched off long before; here a
+// contact that gets there may just have been hot, so it counts as too hot and not as unread. An open one reads -40 C.
+constexpr int32_t kOverDeciC = 1000;
+static inline bool plausible(int32_t deciC) { return deciC > -100 && deciC < kOverDeciC; }
 
 static inline bool seen(const Plug &p, uint64_t now) { return p.seenAt != 0u && now - p.seenAt <= kSeenMs; }
 
@@ -78,17 +81,18 @@ static inline uint32_t step(Plug &p, const Look &l) {
         p.tripped = hot;
         if (!l.there) return 0u;
     }
-    bool all = true, any = false;
+    bool all = true, any = false, over[2] = {};
     for (unsigned i = 0u; i < 2u; ++i) {
         const bool before = p.ok[i];
         p.ok[i] = l.ok[i] && plausible(l.deciC[i]);
-        p.deciC[i] = p.ok[i] ? l.deciC[i] : 0;
+        over[i] = l.ok[i] && l.deciC[i] >= kOverDeciC;
+        p.deciC[i] = (p.ok[i] || over[i]) ? l.deciC[i] : 0;
         if (p.ok[i] && !before) p.dropFrom[i] = p.deciC[i];
         all = all && p.ok[i];
-        any = any || p.ok[i];
+        any = any || p.ok[i] || over[i];
     }
     if (all) p.seenAt = l.now != 0u ? l.now : 1u;
-    if (!any) return 0u;                        // nothing new; cap() gets lower by itself
+    if (!any && !p.tripped) return 0u;          // nothing new; cap() gets lower by itself
 
     if (l.ibatMa > kHighMa) {
         p.high = true;
@@ -102,13 +106,14 @@ static inline uint32_t step(Plug &p, const Look &l) {
 
     bool hot = false, worse = false, warm = false, cold = true, coldLow = true;
     for (unsigned i = 0u; i < 2u; ++i) {
-        if (!p.ok[i]) continue;
+        if (!p.ok[i] && !over[i]) continue;
         int32_t from = kNoDeciC;                // the lowest of the last two seconds
         for (unsigned k = 0u; k < 4u; ++k) {
             if (p.wasAt[k] != 0u && l.now - p.wasAt[k] <= kRiseMs && p.was[k][i] < from) from = p.was[k][i];
         }
         const int32_t t = p.deciC[i], gap = l.battKnown ? t - l.battDeciC : 0;
-        if (l.battKnown && l.battDeciC > kBattWarmDeciC) hot = hot || gap >= m.hotGap * 10;
+        if (over[i]) hot = true;
+        else if (l.battKnown && l.battDeciC > kBattWarmDeciC) hot = hot || gap >= m.hotGap * 10;
         else hot = hot || t >= m.hotC * 10;
         worse = worse || (t > 300 && gap >= m.riseGap * 10 && t - from >= kRiseDeciC);
         warm = warm || (t >= 300 && (t >= m.coolC * 10 || gap >= m.coolGap * 10));
@@ -120,18 +125,19 @@ static inline uint32_t step(Plug &p, const Look &l) {
         for (unsigned i = 0u; i < 2u; ++i) p.was[k][i] = p.was[k - 1u][i];
     }
     p.wasAt[0] = l.now;
-    for (unsigned i = 0u; i < 2u; ++i) p.was[0][i] = p.ok[i] ? p.deciC[i] : kNoDeciC;
+    for (unsigned i = 0u; i < 2u; ++i) p.was[0][i] = (p.ok[i] || over[i]) ? p.deciC[i] : kNoDeciC;
     p.rise = worse ? static_cast<uint8_t>(p.rise + (p.rise < 255u)) : 0u;
 
     uint32_t ev = 0u;
     if (p.tripped) {
-        const bool stillHot = count(p.hot, hot || worse) && l.now - p.tripAt >= kCoolingMs;
-        bool boiling = false;
-        for (unsigned i = 0u; i < 2u; ++i) boiling = boiling || p.deciC[i] >= kHigh.hotC * 10;
-        if (!p.off && (stillHot || (boiling && p.hot >= kLooks && l.now - p.tripAt >= kCoolingMs / 6u))) { p.off = true; ev |= kEvOff; }
+        // It has been too hot: a contact that cannot be read now, or not any more, is taken for the hottest.
+        const bool boiling = !all || p.deciC[0] >= kHigh.hotC * 10 || p.deciC[1] >= kHigh.hotC * 10;
+        const bool stillHot = count(p.hot, hot || worse || boiling) && l.now - p.tripAt >= kCoolingMs;
+        const bool stillBoiling = count(p.boil, boiling) && l.now - p.tripAt >= kBoilingMs;
+        if (!p.off && (stillHot || stillBoiling)) { p.off = true; ev |= kEvOff; }
         if (count(p.back, coldLow && all) && (p.tripAt == 0u || l.now - p.tripAt >= kRestMs)) {
             p.tripped = p.off = p.cooled = p.high = false;
-            p.hot = p.cool = p.back = 0u;
+            p.hot = p.cool = p.back = p.boil = 0u;
             ev |= kEvBack;
         }
         return ev;
@@ -139,7 +145,7 @@ static inline uint32_t step(Plug &p, const Look &l) {
     if (count(p.hot, hot) || p.rise >= 2u) {
         p.tripped = true;
         p.tripAt = l.now != 0u ? l.now : 1u;
-        p.hot = p.cool = p.back = 0u;
+        p.hot = p.cool = p.back = p.boil = 0u;
         return kEvTrip;
     }
     if (!p.cooled && count(p.cool, warm)) {

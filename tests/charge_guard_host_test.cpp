@@ -140,6 +140,48 @@ void testLimitsCountOnlyWhenConfirmed() {
     assert(n.fw.got == rest);                  // on battery nobody is woken for it
 }
 
+// The firmware does not take a setting, and says so: this was sent every 10 s for as long as the charger was there.
+void testRefused() {
+    Sim s;
+    s.l.plug = true;
+    s.l.atLimit = true;
+    s.fw.refuse = 1000000;
+    s.step(500u);
+    assert(!guardSettled(s.g));                // worth waiting for before a sleep
+    s.steps(19u, 500u);
+    assert(s.fw.got == 5u && keepRefused(s.g.k[kOutput]) && !keepDone(s.g.k[kOutput]) && guardSettled(s.g));
+    s.steps(7200u, 500u);                      // an hour
+    assert(s.fw.got >= 5u + 11u && s.fw.got <= 5u + 12u);
+    // A new value, a new plug, a firmware that has started again: at once.
+    unsigned got = s.fw.got;
+    s.l.atLimit = false;
+    s.step(500u);
+    assert(s.fw.got == got + 1u && !keepRefused(s.g.k[kOutput]));
+    s.steps(100u, 500u);
+    got = s.fw.got;
+    s.l.plug = false;
+    s.step(500u);
+    s.l.plug = true;
+    s.step(500u);
+    assert(s.fw.got >= got + 2u);
+    s.steps(100u, 500u);
+    got = s.fw.got;
+    for (Keep &k : s.g.k) keepAgain(k);
+    s.fw.refuse = 0;
+    s.step(500u);
+    assert(s.fw.got >= got + 1u && keepDone(s.g.k[kOutput]));
+    // Four refusals and it is taken: as before.
+    Keep k = {};
+    keepWant(k, 7);
+    for (int i = 0; i < 4; ++i) {
+        assert(keepDue(k, 10000u + static_cast<uint64_t>(i) * kKeepAgainMs));
+        keepSent(k, 10000u + static_cast<uint64_t>(i) * kKeepAgainMs);
+        assert(!keepAnswer(k, 5));
+    }
+    keepSent(k, 20000u);
+    assert(!keepAnswer(k, 0) && keepDone(k) && k.have == 7 && k.refused == 0u);
+}
+
 // Finding 8: one lost message and the charge limit was gone for good.
 void testChargeLimitHolds() {
     Sim s;
@@ -197,6 +239,97 @@ void testInputDuringSession() {
     assert(s.fw.v[kInput] == 2000000);
 }
 
+// A kernel that died in the middle of a session leaves the charger's input off, or the battery's current at zero. The next one knows nothing
+// of it; the battery may be nearly empty.
+void testAfterACrash() {
+    const bool kWall[] = { false, true };
+    for (const bool wall : kWall) {
+        Sim s;
+        s.fw.v[kInput] = 0;                    // under the pumps
+        s.fw.v[kCurr] = 0;                     // no temperature, or 53 C
+        s.fw.v[kVolt] = 4130;
+        s.fw.v[kOutput] = 0;                   // at the charge limit
+        s.g.fresh = true;                      // the channel has come up
+        s.l.s.socPct = 2u;
+        s.steps(5u);
+        assert(s.fw.got == 0u);                // nothing is plugged in
+        s.l.plug = true;
+        s.l.wall = wall;
+        s.l.s.ageMs[opd2515_watch::kTemp] = kNever;   // the first round of reading is still under way
+        s.step(500u);
+        assert(s.fw.v[kInput] == -1);          // the input waits for nothing
+        s.l.s.ageMs[opd2515_watch::kTemp] = 100u;
+        s.step(500u);
+        assert(s.fw.v[kCurr] == 3300000 && s.fw.v[kVolt] == 4490 && s.fw.v[kOutput] == 1);
+        const unsigned got = s.fw.got;
+        s.steps(50u);
+        assert(s.fw.got == got && !s.g.fresh);   // once
+    }
+    // What has to be off now stays off.
+    Sim h;
+    h.g.fresh = h.l.plug = h.l.plugOff = true;
+    h.fw.v[kInput] = 0;
+    h.steps(5u);
+    assert(h.fw.v[kInput] == 0);
+    Sim w;
+    w.g.fresh = w.l.plug = true;
+    w.l.s.centiC = 5400;
+    w.steps(5u);
+    assert(w.fw.v[kCurr] == 0 && w.fw.v[kInput] == -1);
+}
+
+// What was agreed with the last charger must not reach the next plug, whatever the charging thread is doing while the plug is changed.
+void testPlugChange() {
+    // The thread looks every 500 ms, after a session after 3 s, at a hot battery after 15 s; asleep on, asleep off, in all phases.
+    const uint32_t kBlindMs[] = { 500u, 3000u, 15000u }, kAwayMs[] = { 300u, 1500u, 10000u };
+    for (const uint32_t blind : kBlindMs) for (const uint32_t away : kAwayMs) for (uint32_t phase = 0u; phase < blind; phase += blind / 5u) {
+        Sim s;
+        Supply u = { 0u, -1 };
+        PlugSeen seen = {}, now = {};
+        s.l.plug = true;                                       // a PD charger, 9 V and 3 A
+        assert(supplyAgree(u, 3000000, seen.supply));
+        s.l.iclUa = u.iclUa;
+        s.steps(4u, 500u);
+        assert(s.fw.v[kInput] == 3000000);
+        uint32_t look = s.l.now + phase;                       // the thread's next look
+        const uint32_t out = s.l.now + 1000u, in = out + away;  // a computer's port comes after it
+        bool gone = false, second = false, thread = false;
+        for (int i = 0; i < 400; ++i) {
+            const uint32_t t = s.l.now + 100u;
+            if (!gone && t >= out) { gone = true; supplyGone(u); now.supply = u.count; now.unplugs++; s.l.plug = false; }
+            if (!second && t >= in) { second = true; s.l.plug = true; }
+            if (t >= look) {
+                look = t + 500u;
+                if (plugNews(seen, now) == kPlugOther) thread = true;   // it forgets the old charger's profiles, too
+                else if (!thread) (void)supplyAgree(u, 3000000, seen.supply);   // still at work for the old one
+                seen = now;
+            }
+            s.l.iclUa = u.iclUa;
+            s.step(100u);
+            if (second) assert(s.fw.v[kInput] == -1);
+        }
+        assert(gone && second && thread && u.count == 1u);
+    }
+    // Agreeing takes a while: the charger may go before it, in the middle, or after it.
+    Supply u = { 7u, -1 };
+    supplyGone(u);
+    assert(!supplyAgree(u, 3000000, 7u) && u.iclUa == -1);
+    assert(supplyAgree(u, 3000000, 8u) && u.iclUa == 3000000);
+    supplyGone(u);
+    assert(u.iclUa == -1 && u.count == 9u);
+    assert(supplyAgree(u, -1, 0u));                            // nothing agreed is always true
+    // VBUS is away for a moment and the plug still in: only what was agreed goes, not what was learned about the adapter.
+    assert(plugNews({ 3u, 1u }, { 4u, 1u }) == kPlugAway && plugNews({ 3u, 1u }, { 4u, 2u }) == kPlugOther && plugNews({ 3u, 1u }, { 3u, 1u }) == kPlugSame);
+    // Without a plug there is no agreement either.
+    Sim n;
+    n.l.plug = true;
+    n.l.iclUa = 3000000;
+    n.step();
+    n.l.plug = false;
+    n.step();
+    assert(n.fw.v[kInput] == -1);
+}
+
 void testNoTemperature() {
     Sim s;
     s.l.plug = true;
@@ -240,6 +373,40 @@ void testNoTemperature() {
     z.l.sleeping = true;
     z.step();
     assert(z.events == kEvNoTemp && z.fw.v[kInput] == 0);
+    // Awake for two seconds every five minutes: the first reading is enough, as if there had been no sleep. It took 60 s awake, many wakes.
+    z.l.sleeping = false;
+    z.step(300000u);                           // before the first answer
+    assert(z.fw.v[kInput] == 0);
+    z.l.s.tempOk = true;
+    z.step(500u);
+    assert(z.events == (kEvNoTemp | kEvTempBack) && z.fw.v[kInput] == -1 && z.fw.v[kOutput] == 1);
+    // Also when the answer comes before the sleep has begun.
+    z.l.s.tempOk = false;
+    z.l.sleeping = true;
+    z.step(500u);
+    assert(z.fw.v[kInput] == 0);
+    z.l.s.tempOk = true;
+    z.step(500u);
+    assert(z.fw.v[kInput] == -1);
+    // But a temperature that stays away awake as well is the ordinary fault, with its minute.
+    z.l.s.tempOk = false;
+    z.step(500u);
+    z.l.sleeping = false;
+    z.steps(8u);
+    z.l.s.tempOk = true;
+    z.steps(12u);
+    assert(z.fw.v[kInput] == 0);
+    z.steps(2u);
+    assert(z.fw.v[kInput] == -1);
+    // And so is one that was already away for half a minute before the sleep.
+    z.l.s.tempOk = false;
+    z.steps(8u);
+    z.l.sleeping = true;
+    z.step(500u);
+    z.l.sleeping = false;
+    z.l.s.tempOk = true;
+    z.steps(5u);
+    assert(z.fw.v[kInput] == 0);
     // Without a charger a missing sensor changes nothing.
     Sim n;
     n.l.s.tempOk = false;
@@ -273,6 +440,28 @@ void testPowerOff() {
     u.l.s.tempOk = false;
     u.steps(100u);
     assert((u.events & kEvPowerOff) == 0u && (u.events & kEvNoTemp) != 0u);
+    // The two properties are 18 C apart: nobody charges by that, but the hotter one is enough to switch off.
+    const auto two = [](Sim &s, int32_t p12, int32_t p67) {
+        opd2515_watch::BatterySample &b = s.l.s;
+        b.tempOk = opd2515_watch::tempHotter(true, p12, true, p67, &b.centiC);
+        b.hotOk = opd2515_watch::tempHottest(true, p12, true, p67, &b.hotCentiC);
+    };
+    Sim a;
+    two(a, 6700, 8500);
+    assert(!a.l.s.tempOk);
+    a.steps(3u, 500u);
+    assert(a.events == kEvPowerOff);
+    Sim b;                                     // apart, but not hot; and one that is not connected says nothing
+    two(b, 5000, 6900);
+    b.steps(100u, 500u);
+    assert(b.events == 0u);
+    two(b, 8500, -4000);
+    b.steps(100u, 500u);
+    assert(!b.l.s.hotOk && b.events == 0u);
+    two(b, 6700, 8500);                        // read long ago
+    b.l.s.ageMs[opd2515_watch::kOemTemp] = 16000u;
+    b.steps(100u, 500u);
+    assert(b.events == 0u);
 }
 
 void testSleep() {
@@ -287,8 +476,11 @@ void testSleep() {
 int main() {
     testWarmWithoutFastCharging();
     testLimitsCountOnlyWhenConfirmed();
+    testRefused();
     testChargeLimitHolds();
     testInputDuringSession();
+    testPlugChange();
+    testAfterACrash();
     testNoTemperature();
     testPowerOff();
     testSleep();

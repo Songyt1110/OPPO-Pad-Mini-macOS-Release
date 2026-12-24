@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
 #include "../board/opd2515/package/Opd2515PowerProto.h"
 
 using namespace opd2515_power;
@@ -202,16 +203,33 @@ static void testThermalProtectionAndShellGears() {
 
     // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it.
     ThermalBlind b = {};
-    assert(b.step(650, 12u) == ThermalBlind::kSees);
+    assert(b.step(dieUnseen(650, true, 2500), 12u) == ThermalBlind::kSees);
     uint32_t slowAt = 0u, offAt = 0u;
     for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
-        const uint8_t s = b.step(kTsensInvalidDeciC, 12u);
+        const uint8_t s = b.step(dieUnseen(kTsensInvalidDeciC, false, 0), 12u);
         if (s == ThermalBlind::kSlow && slowAt == 0u) slowAt = ms;
         if (s == ThermalBlind::kOff) offAt = ms;
     }
     assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u);
-    assert(b.step(650, 12u) == ThermalBlind::kSees && b.step(kTsensInvalidDeciC, 12u) == ThermalBlind::kSees);
-    assert(b.step(kTsensInvalidDeciC, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    assert(b.step(false, 12u) == ThermalBlind::kSees && b.step(true, 12u) == ThermalBlind::kSees);
+    assert(b.step(true, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    // Dead sensors answer: all zeros or all ones in every register. A warm battery gives them away; in real frost, or when nobody knows the
+    // battery's temperature, zero is a temperature.
+    const uint32_t kDead[] = { 0u, 0xffffffffu };
+    for (const uint32_t reg : kDead) {
+        const int32_t t = tsensResolveReads(reg, reg, reg);
+        assert(t > kTsensInvalidDeciC && t <= 0);
+        ThermalBlind d = {}, frost = {}, nobody = {};
+        uint8_t seen = 0u;
+        for (uint32_t ms = 12u; ms <= 1100u; ms += 12u) seen = d.step(dieUnseen(t, true, 2500), 12u);
+        assert(seen == ThermalBlind::kSlow);
+        for (uint32_t ms = 0u; ms <= 60000u; ms += 12u) {
+            seen = d.step(dieUnseen(t, true, 2500), 12u);
+            assert(frost.step(dieUnseen(t, true, 500), 12u) == ThermalBlind::kSees && nobody.step(dieUnseen(t, false, 2500), 12u) == ThermalBlind::kSees);
+        }
+        assert(seen == ThermalBlind::kOff && groupTempDeciC(t, 910) == 910);
+    }
+    assert(!dieUnseen(1, true, 6000) && groupTempDeciC(-50, -30) == -30);
     assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
 
     // 6. The hardware limiter counts as set when the firmware says the same for both groups of cores.
@@ -1251,6 +1269,86 @@ static void testPlug() {
     assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
 }
 
+// Before a sleep somebody waits for all values as they are now, whatever is under way at that moment.
+static void testReadAnew() {
+    const uint32_t kUnderWay[] = { 0u, kPollFast, kPollPlug, kPollAll };
+    for (const uint32_t first : kUnderWay) {
+        for (unsigned at = 0u; at < 4u; ++at) {                          // so many values of it have been read
+            Opd2515Battery b{};
+            b.rc = 0;
+            b.setChannelUp(true);
+            unsigned reads = 0u;
+            const auto answer = [&] {
+                assert(b.inFlight && b.cursor < kPollCount && ++reads < 100u);
+                b.clockMs += 3u;
+                b.req.cancelTimeout();
+                b.inFlight = false;
+                b.storeSample(b.cursor, 1);
+                b.cursor++;
+                b.pumpNext();
+            };
+            while (b.inFlight) answer();
+            b.wasOnline = b.vbusThere();
+            b.wasStatus = 1;
+            b.fcActive = 1u;                                             // the quick rounds of a session
+            if (first != 0u) {
+                b.beginCycle(first);
+                for (unsigned i = 0u; i < at; ++i) answer();
+                assert(b.inFlight);
+            }
+            const uint64_t when = b.clockMs;
+            const uint32_t ask = __atomic_add_fetch(&b.wholeAsked, 1u, __ATOMIC_ACQ_REL);
+            const unsigned sent = b.sent;
+            b.readAnew();
+            assert(b.sent == sent + (first == 0u ? 1u : 0u));             // the request that is on its way is not disturbed
+            reads = 0u;
+            while (b.inFlight) {
+                assert(b.wholeDone != ask);
+                answer();
+            }
+            assert(b.wholeDone == ask && !b.cycleAgain);
+            for (unsigned i = 0u; i < kPollCount; ++i) assert((b.goodAt[i] & ~1ull) > when);
+        }
+    }
+    // While nobody asks the quick rounds promise nothing.
+    Opd2515Battery q{};
+    q.rc = 0;
+    q.setChannelUp(true);
+    q.wholeAsked = 5u;                                                   // asked for after this round began
+    while (q.inFlight) { q.inFlight = false; q.storeSample(q.cursor, 1); q.cursor++; q.pumpNext(); }
+    assert(q.wholeDone == 0u);
+    q.wasOnline = true;
+    q.beginCycle(kPollFast);
+    while (q.inFlight) { q.inFlight = false; q.storeSample(q.cursor, 1); q.cursor++; q.pumpNext(); }
+    assert(q.wholeDone == 0u);
+}
+
+// VBUS or the charger's type goes away: counted with the answer that says so, not at the end of a cycle, and the agreed current is gone.
+static void testSupply() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    const uint32_t n = b.supply.count;
+    b.storeSample(kIdxUsbIn, 1);
+    b.storeSample(kIdxOnline, 1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n && opd2515_guard::supplyAgree(b.supply, 3000000, n));
+    b.storeSample(kIdxVolt, 0);
+    assert(b.supply.count == n);
+    // Pulled and put back within half a second: there is VBUS at every look, but the type is not known any more.
+    b.storeSample(kIdxOnline, 0);
+    b.storeSample(kIdxUsbIn, 1);
+    assert(b.supply.count == n + 1u && b.supply.iclUa == -1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n + 1u);
+    b.storeSample(kIdxUsbIn, 0);
+    assert(b.supply.count == n + 2u);
+    // The charger's processor starts again.
+    assert(opd2515_guard::supplyAgree(b.supply, 2000000, n + 2u));
+    b.setChannelUp(false);
+    assert(b.supply.count == n + 3u && b.supply.iclUa == -1);
+}
+
 // What fast charging decides by: read often enough, dated, and gone together with the channel.
 static void testFreshness() {
     using namespace opd2515_watch;
@@ -1315,10 +1413,17 @@ static void testFreshness() {
     b.pumpsOn = 0u;
     tick();
     assert(fault() == kFine);
+    temp = 6700;                         // 85 and 67 C: no temperature to charge by, enough for the power-off
+    oem = 8500;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kOddTemp && t.watch.hotOk && t.watch.hotCentiC == 8500);
+    temp = oem = 3800;
+    tick();
     // The charger's processor restarts: the values from before are nobody's battery.
     b.setChannelUp(false);
     b.getTelemetry(&t);
-    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel);
+    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel && !t.watch.hotOk);
     b.setChannelUp(true);
     b.req.cancelTimeout();
     assert(fault() == kOldSoc);          // up again and nothing read yet
@@ -1330,6 +1435,8 @@ static void testFreshness() {
 int main() {
     battery_test::testPoll();
     battery_test::testPlug();
+    battery_test::testSupply();
+    battery_test::testReadAnew();
     battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;

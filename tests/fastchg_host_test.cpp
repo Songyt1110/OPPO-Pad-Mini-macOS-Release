@@ -525,6 +525,38 @@ static void testUsbPdAndPpsPolicy(void) {
     const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
 
+    // Which answer is the thread's. It waits for "5 V" while the battery driver's own settings are answered, in every order. The one that
+    // counts is refused, the others are fine: refused is what the thread must hear.
+    const uint32_t props[4] = { kPropFixedPdMv, kPropIclOrSusp, kPropFcc, kPropFvMv };
+    for (unsigned first = 0u; first < 4u; ++first) {
+        uint32_t waiting = kPropFixedPdMv, heard = 0u;
+        int32_t res = -110;
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const uint32_t prop = props[(first + i) % 4u];
+            if (!setAnswerFor(waiting, prop, prop != kPropFixedPdMv)) continue;
+            res = prop == kPropFixedPdMv ? 5 : 0;
+            waiting = kNoSetProp;
+            heard++;
+        }
+        assert(heard == 1u && res == 5);
+    }
+    assert(!setAnswerFor(kNoSetProp, kPropFixedPdMv, false));                                         // too late, nobody waits
+    assert(setAnswerFor(kPropFixedPdMv, 0u, false) && !setAnswerFor(kPropFixedPdMv, 0u, true));       // a short answer names nothing
+
+    // The charger is at 5 V again and nobody has told: two readings, taken later than the agreement and not the same one twice.
+    PdLow low = {};
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 11000u));          // from before it was up
+    assert(!pdVoltageGone(low, 9000u, 10000u, 5010, 15000u) && !pdVoltageGone(low, 9000u, 10000u, 5010, 15000u));
+    assert(pdVoltageGone(low, 9000u, 10000u, 5010, 20000u));
+    low = {};
+    for (uint64_t at = 15000u; at < 900000u; at += 5000u) {
+        assert(!pdVoltageGone(low, 9000u, 10000u, at % 10000u == 0u ? 5010 : 8600, at));   // one odd reading, and a charger that sags
+        PdLow none = {};
+        assert(!pdVoltageGone(none, 0u, 10000u, 5010, at) && !pdVoltageGone(none, 5000u, 10000u, 5010, at + 1u));   // nothing agreed
+    }
+    low = {};
+    assert(!pdVoltageGone(low, 12000u, 10000u, 0, 15000u) && !pdVoltageGone(low, 12000u, 10000u, 0, 20000u));   // no VBUS: the plug's edge tells it
+
     // 6. PPS pre-positioning & closed-loop voltage-step regulation
     assert(ppsComputePrePosMv(4000u, 5000u, 11000u) == 8200u);
     assert(ppsComputePrePosMv(4450u, 5000u, 20000u) == 9100u);
@@ -791,8 +823,33 @@ static void testUnderCurrent(void) {
     assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
 }
 
+// Register 0x06 bit 2 = the converter switches (oplus_sc8547.h:126, oplus_hal_sc8547d.c:3342). A read that fails leaves the buffer as it was.
+static void testPumpStopped(void) {
+    const uint8_t runs = 0x04u, stands = 0x00u;
+    PumpLook p = {};
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, true, stands) && pumpStopped(p, true, true, stands));
+    // One look at a pump that has just paused, then the bus fails: the old answer must not count again.
+    p = {};
+    assert(!pumpStopped(p, true, true, stands));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, stands));
+    assert(!pumpStopped(p, true, true, runs) && p.still == 0u && p.unread == 0u);
+    // Failed looks do not hide one that has stopped.
+    assert(!pumpStopped(p, true, true, stands) && !pumpStopped(p, true, false, stands) && !pumpStopped(p, true, true, stands) &&
+           !pumpStopped(p, true, false, stands) && pumpStopped(p, true, true, stands));
+    // It ran when it answered last and does not answer any more.
+    p = {};
+    assert(!pumpStopped(p, true, true, runs));
+    for (int i = 0; i < 4; ++i) assert(!pumpStopped(p, true, false, runs));
+    assert(pumpStopped(p, true, false, runs));
+    // Before it runs nothing is counted.
+    p = {};
+    for (int i = 0; i < 20; ++i) assert(!pumpStopped(p, false, (i & 1) != 0, stands));
+    assert(p.still == 0u && p.unread == 0u);
+}
+
 int main(void) {
     testUnderCurrent();
+    testPumpStopped();
     testThirdPartyCurves();
     testCurveFollows();
     testLowCurrentFull();

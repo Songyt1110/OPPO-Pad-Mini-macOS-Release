@@ -29,6 +29,7 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    uint64_t vbusAtMs;     // when vbusMv was read, 0 = never
     opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
 };
 
@@ -577,18 +578,24 @@ struct ThermalShutdownTracker {
 // Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware (95 C, at most
 // 105) and the sensors' own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt
 // there and cools. A minute of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+// Sensors without power or clock do answer: every register reads all zeros or all ones, 0.0 or -0.1 C. A chip at work next to a battery of
+// more than 5 C is never that cold, not one of its sensors is above zero then.
 constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+constexpr int32_t  kBlindBattCentiC = 500;
+inline bool dieUnseen(int32_t hottestDieDeciC, bool battKnown, int32_t battCentiC) {
+    return hottestDieDeciC <= kTsensInvalidDeciC || (hottestDieDeciC <= 0 && battKnown && battCentiC > kBlindBattCentiC);
+}
 struct ThermalBlind {
     uint32_t ms;
     enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
-    uint8_t step(int32_t hottestDieDeciC, uint32_t dtMs) {
-        if (hottestDieDeciC > kTsensInvalidDeciC) { ms = 0u; return kSees; }
+    uint8_t step(bool unseen, uint32_t dtMs) {
+        if (!unseen) { ms = 0u; return kSees; }
         ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
         return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
     }
 };
-// The hottest sensor stands in for a group of cores whose own do not answer.
-inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > kTsensInvalidDeciC ? group : overall; }
+// The hottest sensor stands in for a group of cores whose own do not answer, or say nothing above zero.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > 0 ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -1488,6 +1495,42 @@ constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (u
 // the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
 constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
 constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA GPIO 18
+// These two pins. The stock system has both without a pull and with a high impedance (live.dts:15347-15361): a pull would bend the voltage
+// that is measured. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
+constexpr uint16_t kSpmiPpidPlugPinL  = 0x78du; // PMIC 7, 0x8800 + 0x100 for every pin after the first
+constexpr uint16_t kSpmiPpidPlugPinR  = 0x799u;
+constexpr uint8_t  kPinRegMode = 0x40u, kPinRegVin = 0x41u, kPinRegPull = 0x42u, kPinRegEn = 0x46u;
+constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.5, 31.5 or 1.5+30 uA, 4 down
+constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance
+inline bool plugPinAsStock(uint8_t pull, uint8_t en) { return (pull & kPinPullMask) == kPinPullNone && (en & kPinEnable) == 0u; }
+
+struct PlugPin {
+    bool    seen;                 // read at least once
+    uint8_t foundPull, foundEn;   // as whoever started the tablet has left them
+    uint8_t pull, en;             // now
+    uint8_t tries;                // writes
+};
+constexpr uint8_t kPlugPinTries = 3u;
+
+// Before every measurement. True: the pin is as the stock system has it, the voltage is the thermistor's. If it is not, it is set like that,
+// in the stock driver's order (pmic_gpio_config_set: the pull first, the enable bit last), and the next look measures: the voltage needs a
+// moment. Not ours to set, or it does not stay: nobody knows what would be measured.
+template <typename Read, typename Write>
+inline bool plugPinSettle(PlugPin &p, bool ours, Read rd, Write wr) {
+    if (rd(kPinRegPull, &p.pull) != 0 || rd(kPinRegEn, &p.en) != 0) return false;
+    if (!p.seen) {
+        p.seen = true;
+        p.foundPull = p.pull;
+        p.foundEn = p.en;
+    }
+    if (plugPinAsStock(p.pull, p.en)) return true;
+    if (!ours || p.tries >= kPlugPinTries) return false;
+    p.tries++;
+    if (wr(kPinRegPull, static_cast<uint8_t>((p.pull & ~kPinPullMask) | kPinPullNone)) == 0) {
+        (void)wr(kPinRegEn, static_cast<uint8_t>(p.en & ~kPinEnable));
+    }
+    return false;
+}
 
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).

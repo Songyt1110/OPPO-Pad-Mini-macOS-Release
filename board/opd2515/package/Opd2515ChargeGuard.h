@@ -20,9 +20,12 @@ struct Keep {
     bool     used;     // false: nobody has asked for anything, the firmware's own value stays
     bool     known;    // have is confirmed
     uint8_t  tries;
+    uint8_t  refused;  // so often in a row has the firmware answered with an error
     uint64_t sentAt;   // 0 = not yet
 };
-constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u;
+// Refused five times it is not a moment's trouble: asked for every five minutes only, and at once after a new value, plug or channel. Not given
+// up altogether, it may be what keeps a warm battery from being charged.
+constexpr uint32_t kKeepAgainMs = 2000u, kKeepSlowMs = 10000u, kKeepRefusedMs = 300000u;
 constexpr uint8_t  kKeepTries = 5u;
 
 static inline uint64_t stamp(uint64_t now) { return now != 0u ? now : 1u; }   // 0 means never
@@ -30,17 +33,18 @@ static inline void keepWant(Keep &k, int32_t v) {
     if (k.used && k.want == v) return;
     k.want = v;
     k.used = true;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
     k.sentAt = 0u;
 }
 static inline void keepAgain(Keep &k) {   // the confirmation is worth nothing any more
     k.known = false;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
     k.sentAt = 0u;
 }
+static inline bool keepRefused(const Keep &k) { return k.refused >= kKeepTries; }
 static inline bool keepDone(const Keep &k) { return !k.used || (k.known && k.have == k.want); }
 static inline bool keepDue(const Keep &k, uint64_t now) {
-    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
+    return !keepDone(k) && (k.sentAt == 0u || now - k.sentAt >= (keepRefused(k) ? kKeepRefusedMs : k.tries < kKeepTries ? kKeepAgainMs : kKeepSlowMs));
 }
 static inline void keepSent(Keep &k, uint64_t now) {
     k.sent = k.want;
@@ -48,11 +52,43 @@ static inline void keepSent(Keep &k, uint64_t now) {
     k.sentAt = stamp(now);
     if (k.tries < 255u) k.tries++;
 }
-static inline void keepAnswer(Keep &k, int32_t res) {
-    if (k.sentAt == 0u || k.known || res != 0) return;
+// True: refused so often that it is only asked for now and then from here on.
+static inline bool keepAnswer(Keep &k, int32_t res) {
+    if (k.sentAt == 0u || k.known) return false;
+    if (res != 0) {
+        if (k.refused < 255u) k.refused++;
+        return k.refused == kKeepTries;
+    }
     k.have = k.sent;
     k.known = true;
-    k.tries = 0u;
+    k.tries = k.refused = 0u;
+    return false;
+}
+
+// ---- What was agreed with the charger that is plugged in ----
+// The charging thread agrees with it at its own pace, the battery driver sees when VBUS or the charger's type goes away. What was agreed
+// before is worth nothing for whatever comes next, also when the thread was busy meanwhile.
+struct Supply {
+    volatile uint32_t count;   // so often has it gone away
+    volatile int32_t  iclUa;   // the input current, -1 = none agreed
+};
+static inline void supplyGone(Supply &s) {
+    (void)__atomic_add_fetch(&s.count, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s.iclUa, -1, __ATOMIC_SEQ_CST);
+}
+// when: the count at which the thread has begun to agree. False: that charger is gone, no current is agreed.
+static inline bool supplyAgree(Supply &s, int32_t ua, uint32_t when) {
+    if (ua >= 0 && __atomic_load_n(&s.count, __ATOMIC_SEQ_CST) != when) return false;
+    __atomic_store_n(&s.iclUa, ua, __ATOMIC_SEQ_CST);
+    if (ua < 0 || __atomic_load_n(&s.count, __ATOMIC_SEQ_CST) == when) return true;
+    __atomic_store_n(&s.iclUa, -1, __ATOMIC_SEQ_CST);
+    return false;
+}
+// The thread does not see every change: it sleeps after a session, asks the firmware, waits for a hot battery. It compares two counts.
+struct PlugSeen { uint32_t supply, unplugs; };
+enum PlugNews : uint8_t { kPlugSame = 0, kPlugAway, kPlugOther };   // Away: the charger was gone for a moment, the plug still in
+static inline PlugNews plugNews(const PlugSeen &seen, const PlugSeen &now) {
+    return now.unplugs != seen.unplugs ? kPlugOther : now.supply != seen.supply ? kPlugAway : kPlugSame;
 }
 
 // ---- The guard ----
@@ -79,6 +115,9 @@ struct Guard {
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
     bool     noTemp;       // charging stopped because nobody knows the temperature
+    bool     forSleep;     // ... only because a sleep began, not after half a minute without one
+    bool     slept;        // the last look was one before a sleep
+    bool     fresh;        // the channel has just come up: what the firmware was told before, perhaps by a kernel that has died, is not known
     uint64_t lostAt, backAt;
     uint64_t hotAt;
     uint8_t  hot, odd[kSettings];
@@ -105,6 +144,15 @@ static inline bool tempKnown(const opd2515_watch::BatterySample &s) {
     return s.up && s.tempOk && s.ageMs[opd2515_watch::kTemp] <= kTempAgeMs;
 }
 
+// For the power-off: the battery's temperature, or the hotter reading of two that contradict each other. A hot battery must not get away with
+// a second sensor that lags behind.
+static inline bool hotKnown(const opd2515_watch::BatterySample &s, int32_t *outCentiC) {
+    using namespace opd2515_watch;
+    if (tempKnown(s)) { *outCentiC = s.centiC; return true; }
+    *outCentiC = s.hotCentiC;
+    return s.up && s.hotOk && s.ageMs[kTemp] <= kTempAgeMs && (s.ageMs[kOemTemp] == kNever || s.ageMs[kOemTemp] <= kTempAgeMs);
+}
+
 static inline void guardLimits(Guard &g, const Look &l, bool known) {
     if (g.noTemp) {
         keepWant(g.k[kCurr], 0);
@@ -115,7 +163,7 @@ static inline void guardLimits(Guard &g, const Look &l, bool known) {
     const bool volt = lim.fvLow != g.fvLow;
     g.capped = lim.capped;
     g.fvLow = lim.fvLow;
-    if (lim.apply || (l.wall && !lim.capped)) {
+    if (lim.apply || ((l.wall || g.fresh) && !lim.capped)) {
         keepWant(g.k[kVolt], lim.fvMv);
         keepWant(g.k[kCurr], lim.fccUa);
     } else if (volt && !lim.capped) {
@@ -145,13 +193,15 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     uint32_t ev = 0u;
     const bool known = tempKnown(l.s);
     // Too hot: three readings over a second. Independent of a charger.
-    if (known && l.s.centiC >= kHotOffCentiC) {
+    int32_t hotC = 0;
+    const bool hotSeen = hotKnown(l.s, &hotC);
+    if (hotSeen && hotC >= kHotOffCentiC) {
         if (l.newTemp) {
             if (g.hot == 0u) g.hotAt = l.now;
             if (g.hot < 255u) g.hot++;
             if (g.hot >= kHotReads && l.now - g.hotAt >= kHotMs) ev |= kEvPowerOff;
         }
-    } else if (known) {
+    } else if (hotSeen) {
         g.hot = 0u;
     }
 
@@ -162,17 +212,21 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
         for (unsigned i = 0u; i < kSettings; ++i) keepAgain(g.k[i]);
         g.k[kVolt].used = g.k[kCurr].used = false;   // the next plug begins with the firmware's own
     }
+    if (g.slept && !l.sleeping) g.lostAt = 0u;   // awake again: half a minute from now
+    g.slept = l.sleeping;
     if (!l.plug) {
         g.noTemp = false;
     } else if (!known) {
         g.backAt = 0u;
         if (g.lostAt == 0u) g.lostAt = stamp(l.now);
-        if (!g.noTemp && (l.sleeping || l.now - g.lostAt >= kTempLostMs)) { g.noTemp = true; ev |= kEvNoTemp; }
+        const bool lost = l.now - g.lostAt >= kTempLostMs;
+        if (lost) g.forSleep = false;
+        if (!g.noTemp && (l.sleeping || lost)) { g.noTemp = true; g.forSleep = !lost; ev |= kEvNoTemp; }
     } else {
         g.lostAt = 0u;
         if (g.noTemp) {
             if (g.backAt == 0u) g.backAt = stamp(l.now);
-            if (l.now - g.backAt >= kTempBackMs) { g.noTemp = false; ev |= kEvTempBack; }
+            if (g.forSleep || l.now - g.backAt >= kTempBackMs) { g.noTemp = false; ev |= kEvTempBack; }
         }
     }
 
@@ -182,13 +236,21 @@ static inline uint32_t guardStep(Guard &g, const Look &l) {
     if (l.plug || g.k[kOutput].used) keepWant(g.k[kOutput], stop ? 0 : 1);
     const bool runOn = l.s.ageMs[opd2515_watch::kSoc] <= kTempAgeMs && l.s.socPct < kKeepRunningPct;
     const bool inputOff = l.session || l.userOff || l.plugOff || (g.noTemp && !runOn);
-    if (inputOff || l.iclUa >= 0 || g.k[kInput].used) keepWant(g.k[kInput], inputOff ? 0 : l.iclUa);
+    const int32_t icl = l.plug ? l.iclUa : -1;
+    if (inputOff || icl >= 0 || g.k[kInput].used || (l.plug && g.fresh)) keepWant(g.k[kInput], inputOff ? 0 : icl);
+    if (l.plug && known) g.fresh = false;  // everything has been said once
     return ev;
 }
 
 // The limits of ordinary charging mean nothing to the pumps and are not touched under them. Without a charger nobody insists.
 static inline bool guardDue(const Guard &g, unsigned i, bool session, uint64_t now) {
     return keepDue(g.k[i], now) && !(session && (i == kVolt || i == kCurr)) && (g.plug || g.k[i].tries < kKeepTries);
+}
+
+// Nothing more to wait for: confirmed, or asked for in vain so often that waiting does not help.
+static inline bool guardSettled(const Guard &g) {
+    for (const Keep &k : g.k) if (!keepDone(k) && !keepRefused(k) && (g.plug || k.tries < kKeepTries)) return false;
+    return true;
 }
 
 // ---- Sleep ----

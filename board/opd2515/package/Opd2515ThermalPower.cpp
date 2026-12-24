@@ -1037,6 +1037,15 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
 // From the battery driver's own loop: it needs neither the governor nor its thread.
 extern "C" void opd2515_thermal_battery_off(int32_t batCentiC) { govHandleEmergencyShutdown(2u, gTsens.last.overallMaxDeciC, batCentiC); }
 
+// The battery is asked only when the die says that it is freezing.
+__attribute__((noinline))
+static bool dieUnseenNow(int32_t hottestDieDeciC) {
+    if (hottestDieDeciC > 0) return false;
+    Opd2515BatteryTelemetry bt = {};
+    opd2515_battery_get_telemetry(&bt);
+    return dieUnseen(hottestDieDeciC, bt.watch.tempOk && bt.watch.ageMs[opd2515_watch::kTemp] <= 120000u, bt.watch.centiC);
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
@@ -1091,7 +1100,7 @@ static void govTickOnce() {
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
     if (thermOn) {
-        blindNow = blind.step(ts.overallMaxDeciC, absDeltaMs(nowAbs, nowAbs - spanAbs) < 200ULL ? static_cast<uint32_t>(absDeltaMs(nowAbs, nowAbs - spanAbs)) : 200u);
+        blindNow = blind.step(dieUnseenNow(ts.overallMaxDeciC), absDeltaMs(nowAbs, nowAbs - spanAbs) < 200ULL ? static_cast<uint32_t>(absDeltaMs(nowAbs, nowAbs - spanAbs)) : 200u);
         if (blindNow != blindWas) {
             sm8845_usbcon_printf("\r\n[thermal] %s\r\n", blindNow != ThermalBlind::kSees ? "NO DIE TEMPERATURE: lowest clocks, off after a minute" : "the die's temperature is back");
             blindWas = blindNow;

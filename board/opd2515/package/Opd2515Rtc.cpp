@@ -795,6 +795,105 @@ static int adcReadChannelLocked(uint16_t channelSpec, uint16_t *outRaw, int32_t 
     return 0;
 }
 
+// The two PMIC pins on which the USB socket's thermistors sit. Under the converter's lock.
+struct PlugPinPort {
+    int32_t           apid;
+    uint32_t          owner;
+    volatile uint8_t *obsVa, *chnVa;   // chnVa only if the pin belongs to this processor
+    opd2515_power::PlugPin pin;
+    bool              told;
+};
+static PlugPinPort gPlugPin[2];
+static bool gPlugPinsProbed;
+
+__attribute__((noinline))
+static void plugPinsProbeLocked() {
+    if (gPlugPinsProbed) return;
+    gPlugPinsProbed = true;
+    volatile uint8_t *core = nullptr, *cmap = nullptr, *own = nullptr;
+    IOMemoryMap *mCore = mapMmio(kSpmiCorePhys,  0x1000u, &core, true);
+    IOMemoryMap *mMap  = mapMmio(kSpmiMapPhys,   0x8000u, &cmap, true);
+    IOMemoryMap *mOwn  = mapMmio(kSpmiOwnerPhys, 0x8000u, &own,  true);
+    for (PlugPinPort &p : gPlugPin) p.apid = -1;
+    if (mCore && mMap && mOwn) {
+        const bool v8 = ((mmioRd32(core, 0x0000u) >> 28) & 0xfu) >= 8u;
+        const uint32_t feat = mmioRd32(core, 0x0004u);
+        uint32_t maxApids = v8 ? (feat & 0x1fffu) : (feat & 0x7ffu);
+        if (maxApids == 0u || maxApids > 4096u) maxApids = 2048u;
+        for (uint32_t apid = 0u; apid < maxApids; ++apid) {
+            const uint32_t m = mmioRd32(cmap, apid * 4u);
+            if (m == 0u || m == 0xffffffffu) continue;
+            const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
+            if (ppid != opd2515_power::kSpmiPpidPlugPinL && ppid != opd2515_power::kSpmiPpidPlugPinR) continue;
+            PlugPinPort &p = gPlugPin[ppid == opd2515_power::kSpmiPpidPlugPinL ? 0 : 1];
+            const uint32_t o = mmioRd32(own, apid * 4u);
+            if (p.apid >= 0 && ((p.owner & 7u) == 0u || (o & 7u) != 0u)) continue;   // the one that belongs to this processor, if there is one
+            p.apid = static_cast<int32_t>(apid);
+            p.owner = o;
+        }
+    }
+    OSSafeReleaseNULL(mCore);
+    OSSafeReleaseNULL(mMap);
+    OSSafeReleaseNULL(mOwn);
+    for (PlugPinPort &p : gPlugPin) {
+        if (p.apid < 0) continue;
+        (void)mapMmio(kSpmiObsPhys + static_cast<uint64_t>(p.apid) * kObsStrideV8, 0x20u, &p.obsVa, false);   // for good
+        if ((p.owner & 7u) == 0u) (void)mapMmio(kSpmiChnPhys + static_cast<uint64_t>(p.apid) * kChnStrideV8, kChnStrideV8, &p.chnVa, false);
+    }
+}
+
+static int plugPinRead(const PlugPinPort &p, uint8_t reg, uint8_t *out) {
+    uint32_t v = 0u;
+    const int rc = p.obsVa ? obsRead(p.obsVa, reg, 1u, &v) : -1;
+    if (rc == 0) *out = static_cast<uint8_t>(v & 0xffu);
+    return rc;
+}
+
+// The same way as the camera's and Bluetooth's supply pins, and only these two registers.
+__attribute__((noinline))
+static int plugPinWrite(const PlugPinPort &p, uint8_t reg, uint8_t val) {
+    if (!p.chnVa || (reg != opd2515_power::kPinRegPull && reg != opd2515_power::kPinRegEn)) return -1;
+    mmioWr32(p.chnVa, 0x10u, val);
+    mmioWr32(p.chnVa, 0x00u, static_cast<uint32_t>(reg) << 4);   // EXT_WRITEL, 1 byte
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t st = mmioRd32(p.chnVa, 0x08u);
+        if (st & kStatusDone) return st == kStatusDone ? 0 : -3;
+    }
+    return -4;
+}
+
+// May the thermistor on this pin be believed now?
+__attribute__((noinline))
+static bool plugPinReadyLocked(unsigned i) {
+    plugPinsProbeLocked();
+    PlugPinPort &p = gPlugPin[i];
+    const uint8_t tries = p.pin.tries;
+    const bool ready = opd2515_power::plugPinSettle(p.pin, p.chnVa != nullptr, [&](uint8_t reg, uint8_t *v) { return plugPinRead(p, reg, v); },
+                                                    [&](uint8_t reg, uint8_t v) { return plugPinWrite(p, reg, v); });
+    if (p.pin.tries != tries || (!ready && !p.told)) {
+        p.told = true;
+        sm8845_usbcon_printf("\r\n[ntc] usb plug pin gpio%u (APID %d, own 0x%02x): pull 0x%02x en 0x%02x: %s\r\n", i == 0u ? 6u : 18u,
+                             p.apid, p.owner, p.pin.pull, p.pin.en, p.pin.tries != tries ? "not as the stock system has it, set"
+                             : p.pin.seen ? "not as the stock system has it and not to be set, this thermistor is not read" : "no answer, this thermistor is not read");
+    }
+    return ready;
+}
+
+__attribute__((noinline))
+static void plugPinsDumpLocked() {
+    using namespace opd2515_power;
+    plugPinsProbeLocked();
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const PlugPinPort &p = gPlugPin[i];
+        uint8_t mode = 0u, vin = 0u, pull = 0u, en = 0u;
+        const int rc = plugPinRead(p, kPinRegMode, &mode) | plugPinRead(p, kPinRegVin, &vin) | plugPinRead(p, kPinRegPull, &pull) | plugPinRead(p, kPinRegEn, &en);
+        sm8845_usbcon_printf("[ntc-live]   usb plug %-5s pin gpio%-2u APID=%d own=0x%02x rc=%d mode=0x%02x vin=0x%02x pull=0x%02x en=0x%02x: %s\r\n",
+                             i == 0u ? "left" : "right", i == 0u ? 6u : 18u, p.apid, p.owner, rc, mode, vin, pull, en,
+                             rc != 0 ? "NOT READ" : plugPinAsStock(pull, en) ? "as the stock system has it" : "NOT as the stock system has it (pull 5, en 0)");
+        if (p.pin.seen) sm8845_usbcon_printf("[ntc-live]     found at the first charger: pull=0x%02x en=0x%02x, set %u times\r\n", p.pin.foundPull, p.pin.foundEn, p.pin.tries);
+    }
+}
+
 } // namespace
 
 extern "C" int opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC,
@@ -827,6 +926,7 @@ extern "C" uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[2]) {
     if (!adcTryLock()) return 0u;
     for (unsigned i = 0u; i < 2u; ++i) {
         uint16_t raw = 0u;
+        if (!plugPinReadyLocked(i)) continue;
         if (adcReadChannelLocked(i == 0u ? opd2515_power::kAdc5ChPlugL : opd2515_power::kAdc5ChPlugR, &raw, &outDeciC[i]) == 0) mask |= 1u << i;
     }
     if (mask == 3u) gAdc.okCount++; else gAdc.errCount++;
@@ -875,5 +975,6 @@ extern "C" void opd2515_spmi_dump_thermal_ntc_live(void) {
             gAdc.errCount++;
         }
     }
+    plugPinsDumpLocked();
     adcUnlock();
 }
