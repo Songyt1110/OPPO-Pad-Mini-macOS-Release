@@ -48,6 +48,8 @@ void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t
 enum { kOpdChargingAtLimit = 1u, kOpdChargingSuspended = 2u };
 uint32_t opd2515_battery_charging_paused(void);
 int  opd2515_battery_get_soccp_temp(int32_t *outCentiC);
+void opd2515_battery_watch(uint32_t on);       // 1: every 500 ms what charging decides by, because a session may begin
+void opd2515_battery_set_pumps(uint32_t on);   // told before the pumps start and after they have stopped
 
 #ifdef __cplusplus
 }

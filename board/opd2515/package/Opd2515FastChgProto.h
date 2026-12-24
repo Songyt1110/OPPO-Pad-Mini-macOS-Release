@@ -981,39 +981,6 @@ static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
     return (cap != 0u && cap < level) ? cap : level;
 }
 
-// Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
-// external SC8547D charge pumps are actively switching. A real 8152 mAh cell cannot cool by
-// >= 3.0 C in a single poll while charging; track raw + latched offset and reset when CP stops
-// or raw jumps back up.
-struct SvoocTempFilter {
-    int32_t lastRaw;
-    int32_t offset;
-    bool    hasLast;
-};
-
-static inline int32_t svoocFilterTemp(SvoocTempFilter &f, int32_t rawCentiC, bool cpActive) {
-    if (!cpActive) {
-        f.offset = 0;
-        f.lastRaw = rawCentiC;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    if (!f.hasLast) {
-        f.lastRaw = rawCentiC;
-        f.offset = 0;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    const int32_t delta = rawCentiC - f.lastRaw;
-    if (delta <= -300) {
-        f.offset += -delta;
-    } else if (delta >= 300 && f.offset > 0) {
-        f.offset = (delta >= f.offset) ? 0 : (f.offset - delta);
-    }
-    f.lastRaw = rawCentiC;
-    return rawCentiC + f.offset;
-}
-
 enum SafetyReject : uint8_t {
     kSafeOk = 0,
     kSafeRejectUnplugged,

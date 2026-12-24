@@ -1211,11 +1211,87 @@ static void testPlug() {
     while (b.retryPending) { b.req.cancelTimeout(); b.handleTimeout(); }
     assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
 }
+
+// What fast charging decides by: read often enough, dated, and gone together with the channel.
+static void testFreshness() {
+    using namespace opd2515_watch;
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.clockMs = 1000;
+    b.setChannelUp(true);
+    b.pumpsOn = 0u;
+    int32_t temp = 3800, oem = 3800;
+    int lose = -1;                       // this property gets no answer
+    unsigned asked[kPollCount] = {};
+    auto run = [&] {
+        while (b.inFlight) {
+            const unsigned i = b.cursor;
+            asked[i]++;
+            b.req.cancelTimeout();
+            if (static_cast<int>(i) == lose) { b.clockMs += kReqTimeoutMs; b.handleTimeout(); continue; }
+            b.clockMs += 3;
+            b.inFlight = false;
+            b.storeSample(i, i == kIdxSoc ? 5000 : i == kIdxVolt ? 4000000 : i == kIdxCurr ? -9000000 : i == kIdxTemp ? temp : i == kIdxOemTemp ? oem : 1);
+            b.cursor++;
+            b.pumpNext();
+        }
+    };
+    auto tick = [&] { b.clockMs += b.refreshPeriod(); b.beginCycle(b.refreshMask()); run(); };
+    auto fault = [&] { Opd2515BatteryTelemetry t = {}; b.getTelemetry(&t); return judge(t.watch); };
+    run();
+    assert(fault() == kFine);
+    b.wasOnline = true;
+    b.fcWatch = 1u;                      // a wall charger is there
+    // Every value within a second and a half, in every round for ten minutes: a poll gap never ends a session.
+    for (int i = 0; i < 1200; ++i) {
+        b.clockMs += b.refreshPeriod();
+        Opd2515BatteryTelemetry t = {};
+        b.getTelemetry(&t);
+        for (uint32_t a : t.watch.ageMs) assert(a <= 600u);
+        assert(judge(t.watch) == kFine && t.watch.socPct == 50u && t.watch.vbatMv == 4000 && t.watch.ibatMa == 9000 && t.watch.centiC == 3800);
+        b.beginCycle(b.refreshMask());
+        run();
+    }
+    // One lost answer in every round: old, not wrong; the value stays the last good one.
+    lose = static_cast<int>(kIdxSoc);
+    tick(); tick();
+    Opd2515BatteryTelemetry t = {};
+    b.getTelemetry(&t);
+    assert(t.socPct == 50u && judge(t.watch) == kFine);
+    tick(); tick();
+    assert(fault() == kOldSoc);
+    lose = -1;
+    tick();
+    assert(fault() == kFine);
+    // The thermistor comes loose while the pumps run, seen through the driver's own path.
+    b.pumpsOn = 1u;
+    temp = oem = 3000;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kFine && t.watch.centiC == 3800 && t.batCentiC == 3000);
+    temp = oem = -3000;
+    tick();
+    assert(fault() == kOddTemp);
+    temp = oem = 3800;
+    b.pumpsOn = 0u;
+    tick();
+    assert(fault() == kFine);
+    // The charger's processor restarts: the values from before are nobody's battery.
+    b.setChannelUp(false);
+    b.getTelemetry(&t);
+    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel);
+    b.setChannelUp(true);
+    b.req.cancelTimeout();
+    assert(fault() == kOldSoc);          // up again and nothing read yet
+    run();
+    assert(fault() == kFine);
+}
 } // namespace battery_test
 
 int main() {
     battery_test::testPoll();
     battery_test::testPlug();
+    battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);

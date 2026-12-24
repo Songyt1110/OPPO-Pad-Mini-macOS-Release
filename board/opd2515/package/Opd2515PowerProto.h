@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "Opd2515BatteryWatch.h"
+
 // Zero-kernel-dependency Stage 7A/7B.1/P2 protocol & telemetry codecs shared by:
 //   - board/opd2515/package/Opd2515ThermalPower.cpp (TSENS-v2 RO, SCMI 0x13 RO, sys snap)
 //   - board/opd2515/package/LegacyDisplayProbe.cpp  (fb perf O(1) histogram)
@@ -27,6 +29,7 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
 };
 
 struct Opd2515DpuTelemetry {

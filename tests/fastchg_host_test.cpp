@@ -457,15 +457,6 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
-
-    // CP-on NTC step-drop filter (live Boot finding: 38.0 -> 30.0 C on CHG_EN=1, 30.0 -> 37.0 C on CHG_EN=0)
-    SvoocTempFilter tf = {};
-    assert(svoocFilterTemp(tf, 3800, false) == 3800 && tf.offset == 0);
-    assert(svoocFilterTemp(tf, 3000, true)  == 3800 && tf.offset == 800); // latches -8 C shift
-    assert(svoocFilterTemp(tf, 3100, true)  == 3900 && tf.offset == 800); // tracks +1 C real warming
-    assert(svoocFilterTemp(tf, 3200, true)  == 4000 && tf.offset == 800); // tracks +2 C real warming
-    assert(svoocFilterTemp(tf, 3700, true)  == 4000 && tf.offset == 300); // partial snap-back reduces offset
-    assert(svoocFilterTemp(tf, 3700, false) == 3700 && tf.offset == 0);   // CP off resets offset
 }
 
 static void testUsbPdAndPpsPolicy(void) {
