@@ -390,7 +390,7 @@ class Opd2515Battery : public IOPMPowerSource {
     void onPlugNews(uint32_t code) {
         const uint64_t now = uptimeMs();
         sm8845_usbcon_printf("[bat] notification 0x%x at %u ms\r\n", code, static_cast<uint32_t>(now));
-        if (plugNewsAt == 0ULL || now - plugNewsAt > kPlugWatchMs) {
+        if (plugNewsAt == 0ULL || now - plugNewsAt > 500u) {   // several belong to one plug, the last ones after an unplugging not to the next
             plugNewsAt = now;
             plugNews = code;
         }
