@@ -1660,6 +1660,7 @@ static uint32_t gRestPins = 2u;                 /* bt rest <0|1|2>: 1 = lines he
 static uint32_t gWokeAtMs = 0u;
 static bool gWokeWatch = false;
 static uint32_t gWakeRecover = 0u;
+static volatile uint32_t gStartsAgain = 0u;     /* the controller gets its firmware again after a sleep, a second or two */
 
 static void bt_pin_hold(unsigned i, bool hold, uint32_t pull) {
     uint32_t cfg = bt_rd32(gPads[i], 0x00u) & ~0x3ffu;
@@ -1682,8 +1683,10 @@ static void bt_rest_worker(void) {
         bt_hw_shutdown();
         __atomic_store_n(&gRested, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE) != 0u) IOSleep(10);
-        bt_hw_recover("started again after a sleep", true);
+        __atomic_store_n(&gStartsAgain, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gRested, 0u, __ATOMIC_RELEASE);
+        bt_hw_recover("started again after a sleep", true);
+        __atomic_store_n(&gStartsAgain, 0u, __ATOMIC_RELEASE);
         return;
     }
     if (up) {
@@ -1723,7 +1726,8 @@ int opd2515_bt_sleep(int sleeping) {
     if (!sleeping) return 0;
     if (!gBtLock) return -1;
     wakeup(&gWorkerWake);
-    for (unsigned k = 0; k < 150u && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
+    const unsigned tries = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 2000u : 150u;   /* its clock may not go in the middle of a start */
+    for (unsigned k = 0; k < tries && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
     return __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) != 0u ? 0 : -110;
 }
 
