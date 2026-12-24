@@ -12,6 +12,7 @@
 //     (IOBufferMemoryDescriptor mapped zero-copy RO to Phase 4 CMIOExtension via clientMemoryForType(0)).
 //   - 100% lazy OFF at boot: zero power draw until explicitly started; full reverse teardown on stop.
 
+#include "Opd2515CameraAf.h"
 #include "Opd2515CameraProto.h"
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515HwMon.h"
@@ -37,6 +38,7 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 }
 
 using namespace opd2515_cam;
+namespace af = opd2515_cam_af;
 
 namespace {
 
@@ -330,6 +332,26 @@ struct BitBangI2c {
         return true;
     }
 
+    // The focus motor has 8-bit register addresses.
+    bool writeRegA8(uint8_t addr7, uint8_t reg, const uint8_t *val, uint32_t len) {
+        start();
+        bool ok = writeByte(static_cast<uint8_t>((addr7 << 1) | 0u)) && writeByte(reg);
+        for (uint32_t i = 0u; ok && i < len; ++i) ok = writeByte(val[i]);
+        stop();
+        return ok;
+    }
+
+    bool readRegA8(uint8_t addr7, uint8_t reg, uint8_t *val) {
+        start();
+        if (!writeByte(static_cast<uint8_t>((addr7 << 1) | 0u))) { stop(); return false; }
+        if (!writeByte(reg))                                     { stop(); return false; }
+        start();
+        if (!writeByte(static_cast<uint8_t>((addr7 << 1) | 1u))) { stop(); return false; }
+        *val = readByte(false);
+        stop();
+        return true;
+    }
+
     bool ping(uint8_t addr7) {
         start();
         const bool ok = writeByte(static_cast<uint8_t>((addr7 << 1) | 0u));
@@ -411,6 +433,23 @@ struct StreamState {
     uint32_t  waitToken;
 };
 
+// Focus motor of the rear camera. Outside StreamState, which is cleared at every stream start.
+struct AfState {
+    bool        motorOn;   // initialised since the rear camera got its supply
+    bool        calRead;   // the EEPROM answered once; it does not change
+    uint16_t    pos;       // last code written, 0 = at rest
+    af::AfRange range;
+    uint8_t     calRaw[af::kEepromAfBytes];
+    uint32_t    moves;
+    uint32_t    calErr;    // EEPROM did not answer
+    uint32_t    initErr;   // motor did not answer: init, move, park
+    uint32_t    moveErr;
+    uint32_t    parkErr;
+    uint32_t    refused;   // codes outside the range
+    af::AfMode   mode;     // "cam af on|once"; stays over streams
+    af::AfSearch search;
+};
+
 struct CamState {
     IOLock   *lock;
     bool      inited;
@@ -449,6 +488,7 @@ struct CamState {
     IOBufferMemoryDescriptor *smmuTblDesc;
     uint64_t                 *smmuTblBase;
 
+    AfState     af;
     StreamState st;
 };
 
@@ -739,6 +779,76 @@ bool powerUpSensorLocked(CamId cam, uint16_t *outChipId) {
     return false;
 }
 
+// ---- Focus motor (rear camera; same bus as the sensor, supply L14B comes and goes with the sensor) ----
+__attribute__((noinline))
+void afReadCalibrationLocked() {
+    if (gC.af.calRead) return;
+    gC.af.range = af::kDefaultRange;
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    if (!i2c.readReg16(af::kEepromAddr7, af::kEepromAfOff, gC.af.calRaw, af::kEepromAfBytes)) {
+        gC.af.calErr++;
+        return;
+    }
+    gC.af.calRead = true;
+    (void)af::rangeFromEeprom(gC.af.calRaw, &gC.af.range);
+}
+
+// Needs the rear camera powered: powerUpSensorLocked() waits longer than the 10 ms stock gives the motor.
+__attribute__((noinline))
+bool afMotorOnLocked() {
+    if (gC.af.motorOn) return true;
+    if ((gC.pwrMask & (1u << kCamRear)) == 0u) return false;
+    afReadCalibrationLocked();
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    for (const af::MotorWrite &w : af::kMotorInit) {
+        if (!i2c.writeRegA8(af::kMotorAddr7, w.reg, &w.val, 1u)) {
+            gC.af.initErr++;
+            const uint8_t down = af::kMotorPowerDown;
+            (void)i2c.writeRegA8(af::kMotorAddr7, af::kMotorRegControl, &down, 1u);
+            return false;
+        }
+        IODelay(af::kMotorInitDelayUs);
+    }
+    gC.af.pos = 0u;
+    gC.af.motorOn = true;
+    return true;
+}
+
+// The only place that writes a position. The caller waits kMotorSettleMs.
+__attribute__((noinline))
+bool afMoveLocked(uint32_t dac) {
+    if (!gC.af.motorOn) return false;
+    if (!af::dacInRange(gC.af.range, dac)) { gC.af.refused++; return false; }
+    uint8_t b[2];
+    af::encodeDac(static_cast<uint16_t>(dac), b);
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    if (!i2c.writeRegA8(af::kMotorAddr7, af::kMotorRegDac, b, 2u)) { gC.af.moveErr++; return false; }
+    gC.af.pos = static_cast<uint16_t>(dac);
+    gC.af.moves++;
+    return true;
+}
+
+// Lets the lens down and switches the motor's output off. powerDownSensorLocked() then takes the supply away.
+__attribute__((noinline))
+void afMotorParkLocked() {
+    if (!gC.af.motorOn) return;
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    uint8_t b[2];
+    bool ok = true;
+    for (uint32_t i = 0u; ok && i < af::kParkSteps && gC.af.pos != 0u; ++i) {
+        const uint16_t next = af::nextParkDac(gC.af.pos, gC.af.range.lo);
+        af::encodeDac(next, b);
+        ok = i2c.writeRegA8(af::kMotorAddr7, af::kMotorRegDac, b, 2u);
+        gC.af.pos = next;
+        IOSleep(af::kParkStepMs);
+    }
+    b[0] = af::kMotorPowerDown;
+    ok = i2c.writeRegA8(af::kMotorAddr7, af::kMotorRegControl, b, 1u) && ok;
+    if (!ok) gC.af.parkErr++;
+    gC.af.pos = 0u;
+    gC.af.motorOn = false;
+}
+
 __attribute__((noinline))
 void powerDownSensorLocked(CamId cam, bool collapseTitan = true) {
     if (cam == kCamFront) {
@@ -751,6 +861,7 @@ void powerDownSensorLocked(CamId cam, bool collapseTitan = true) {
         gC.fRst.restore();
         gC.pwrMask &= ~(1u << kCamFront);
     } else {
+        afMotorParkLocked();   // every way to switch the rear camera off comes through here
         gC.rRst.setOutput(false);
         IOSleep(1);
         (void)setMclkLocked(kCamRear, false);
@@ -1408,9 +1519,48 @@ void queueSlotToWmLocked(uint32_t excludeSlot, uint32_t keepRecent, uint32_t fra
     mmioWr32(gC.csid0.va, kCsidRupAupCmd, 1u);
 }
 
+// Needs gC.lock. False also when the motor failed, which ends autofocus until it is switched on again.
+bool afRunningLocked() {
+    if (gC.af.mode == af::kAfOff || !gC.st.active || gC.st.stopReq || !gC.st.sensorStreaming ||
+        gC.st.cam != kCamRear) return false;
+    if (gC.af.motorOn) return true;
+    if (!afMotorOnLocked()) {
+        gC.af.mode = af::kAfOff;
+        sm8845_usbcon_printf("[cam] af: motor does not answer, autofocus off\r\n");
+        return false;
+    }
+    af::beginSearch(&gC.af.search, gC.af.range, gC.af.mode, gC.af.pos);
+    return true;
+}
+
+// Autofocus for one published frame. The measurement runs without the lock.
+__attribute__((noinline))
+void afOnFrame(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride, uint32_t black, bool exposureSteady) {
+    IOLockLock(gC.lock);
+    const bool want = afRunningLocked() && af::needsFrame(&gC.af.search);
+    IOLockUnlock(gC.lock);
+    if (!want) return;
+
+    const af::AfMeasure m = af::measureSharpness(frame, w, h, stride, black);
+
+    IOLockLock(gC.lock);
+    if (afRunningLocked()) {
+        const int32_t dac = af::onMeasure(&gC.af.search, m, exposureSteady);
+        if (dac >= 0 && !afMoveLocked(static_cast<uint32_t>(dac))) {
+            gC.af.mode = af::kAfOff;
+            afMotorParkLocked();
+            sm8845_usbcon_printf("[cam] af: move to %d failed, autofocus off\r\n", dac);
+        } else if (gC.af.search.mode == af::kAfOff) {
+            gC.af.mode = af::kAfOff;       // "once" is done; the lens stays where it is
+        }
+    }
+    IOLockUnlock(gC.lock);
+}
+
 __attribute__((noinline))
 void streamWorkerThread(void *, wait_result_t) {
     uint32_t aeCounter = 0u;
+    uint32_t aeMovedAt = 0u;
     uint64_t lastActivityNs = nowNs();
     uint64_t lastDoneNs = 0ULL;
     for (;;) {
@@ -1536,13 +1686,16 @@ void streamWorkerThread(void *, wait_result_t) {
         gC.st.lastFrameNs         = nowNs();
         (void)smmuReadFsrLocked();
         updateShmHeaderLocked();
+        const bool afOn   = (cam == kCamRear) && gC.af.mode != af::kAfOff;
+        const bool aeHeld = afOn && gC.af.motorOn && af::holdsExposure(gC.af.search);
         IOLockWakeup(gC.lock, &gC.st.waitToken, false);
         IOLockUnlock(gC.lock);
 
         // Run ultra-fast subsampled AE (<0.05 ms) AFTER userspace is already debayering this frame!
-        if (doAe) {
+        if (doAe && !aeHeld) {
             const uint32_t gMean8 = measureRaw10GreenMean8(slotPtr, w, h, strd, bl);
             if (stepAutoExposure(&newExp, &newGain, vts, gMean8)) {
+                aeMovedAt = aeCounter;
                 IOLockLock(gC.lock);
                 if (gC.st.active && !gC.st.stopReq && gC.st.cam == cam) {
                     if (applySensorExpGainLocked(cam, newExp, newGain, false)) {
@@ -1553,6 +1706,8 @@ void streamWorkerThread(void *, wait_result_t) {
                 IOLockUnlock(gC.lock);
             }
         }
+        // Steady: the exposure was looked at since its last change (every 8th frame) and left alone.
+        if (afOn) afOnFrame(slotPtr, w, h, strd, bl, aeCounter - aeMovedAt >= 8u);
     }
 }
 
@@ -1925,6 +2080,117 @@ void probeSensorLocked(CamId cam) {
         gC.pwrMask, (ok && chipId == expectId) ? "OK" : "FAIL");
 }
 
+// ---- "cam af": focus motor ----
+// Reads only. The motor's registers come first, before anything has been written to it.
+__attribute__((noinline))
+bool afProbeLocked() {
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    uint8_t r[af::kMotorRegCount] = {};
+    bool ok = true;
+    for (uint32_t i = 0u; ok && i < af::kMotorRegCount; ++i) {
+        ok = i2c.readRegA8(af::kMotorAddr7, static_cast<uint8_t>(i), &r[i]);
+    }
+    sm8845_usbcon_printf(
+        "[cam] af motor @0x%02x: %s 00..07 = %02x %02x %02x %02x %02x %02x %02x %02x (00: f2=DW9800W eb=DW9800K) on=%u\r\n",
+        af::kMotorAddr7, ok ? "answers," : "NO ANSWER,", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+        gC.af.motorOn ? 1u : 0u);
+
+    uint8_t id[12] = {};
+    const bool idOk = i2c.readReg16(af::kEepromAddr7, 0x0000u, id, sizeof(id));
+    afReadCalibrationLocked();
+    sm8845_usbcon_printf(
+        "[cam] af eeprom @0x%02x: %s 00..0b = %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+        af::kEepromAddr7, idOk ? "answers," : "NO ANSWER,",
+        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7], id[8], id[9], id[10], id[11]);
+    const uint8_t *c = gC.af.calRaw;
+    sm8845_usbcon_printf(
+        "[cam] af eeprom 71f = %02x %02x %02x %02x: near=%u far=%u -> range %u..%u (%s)\r\n",
+        c[0], c[1], c[2], c[3], (static_cast<uint32_t>(c[0]) << 8) | c[1], (static_cast<uint32_t>(c[2]) << 8) | c[3],
+        gC.af.range.lo, gC.af.range.hi, gC.af.range.calibrated ? "calibrated" : "stock default");
+    return ok;
+}
+
+__attribute__((noinline))
+bool afManualMoveLocked(uint32_t dac) {
+    gC.af.mode = af::kAfOff;
+    if (!afMotorOnLocked()) {
+        sm8845_usbcon_printf("[cam] af pos: motor does not answer\r\n");
+        return false;
+    }
+    if (!af::dacInRange(gC.af.range, dac)) {
+        gC.af.refused++;
+        sm8845_usbcon_printf("[cam] af pos: %u is outside %u..%u, not sent\r\n", dac, gC.af.range.lo, gC.af.range.hi);
+        return false;
+    }
+    const bool ok = afMoveLocked(dac);
+    IOSleep(af::kMotorSettleMs);
+    BitBangI2c i2c = { &gC.rSda, &gC.rScl };
+    uint8_t hi = 0xffu, lo = 0xffu, st = 0xffu;
+    (void)i2c.readRegA8(af::kMotorAddr7, af::kMotorRegDac, &hi);
+    (void)i2c.readRegA8(af::kMotorAddr7, static_cast<uint8_t>(af::kMotorRegDac + 1u), &lo);
+    (void)i2c.readRegA8(af::kMotorAddr7, af::kMotorRegStatus, &st);
+    sm8845_usbcon_printf("[cam] af pos: sent %u (%s), reads back %u, status 0x%02x\r\n",
+                         dac, ok ? "ack" : "NO ACK", (static_cast<uint32_t>(hi) << 8) | lo, st);
+    return ok;
+}
+
+// Without a stream, "probe" and "pos" switch the rear camera on for themselves and off again, whatever happens.
+__attribute__((noinline))
+void cmdCamAfLocked(const char *arg) {
+    const bool powered = (gC.pwrMask & (1u << kCamRear)) != 0u;
+    uint32_t dac = 0u;
+    const bool probe = (strcmp(arg, "probe") == 0);
+    const bool pos   = (strncmp(arg, "pos ", 4) == 0) && af::parseDac(arg + 4, af::kMotorDacMax, &dac);
+
+    if (probe || pos) {
+        if (!powered) {
+            if (gC.st.active) {
+                sm8845_usbcon_printf("[cam] af: the other camera is streaming, stop it first\r\n");
+                return;
+            }
+            uint16_t chipId = 0u;
+            if (!powerUpSensorLocked(kCamRear, &chipId)) {
+                powerDownSensorLocked(kCamRear);
+                sm8845_usbcon_printf("[cam] af: rear camera does not start (id=0x%04x), off again\r\n", chipId);
+                return;
+            }
+        }
+        const bool ok = probe ? afProbeLocked() : afManualMoveLocked(dac);
+        if (!powered) {
+            if (pos && ok) IOSleep(300);   // long enough to see or hear it
+            powerDownSensorLocked(kCamRear);
+        }
+        sm8845_usbcon_printf("[cam] af %s: %s, pwr=%u\r\n", probe ? "probe" : "pos", ok ? "OK" : "FAIL", gC.pwrMask);
+    } else if (strcmp(arg, "park") == 0 || strcmp(arg, "off") == 0) {
+        gC.af.mode = af::kAfOff;
+        afMotorParkLocked();
+        sm8845_usbcon_printf("[cam] af %s: motor off, parkErr=%u pwr=%u\r\n", arg, gC.af.parkErr, gC.pwrMask);
+    } else if (strcmp(arg, "on") == 0 || strcmp(arg, "once") == 0) {
+        gC.af.mode = (arg[2] == '\0') ? af::kAfOn : af::kAfOnce;
+        if (gC.af.motorOn) af::beginSearch(&gC.af.search, gC.af.range, gC.af.mode, gC.af.pos);
+        sm8845_usbcon_printf("[cam] af %s: %s\r\n", arg,
+                             (powered && gC.st.active) ? "running" : "starts with the next rear stream");
+    } else if (*arg == '\0') {
+        sm8845_usbcon_printf(
+            "[cam] af: motor=%u pos=%u range=%u..%u(%s) moves=%u errors: cal=%u init=%u move=%u park=%u refused=%u\r\n",
+            gC.af.motorOn ? 1u : 0u, gC.af.pos, gC.af.range.lo, gC.af.range.hi,
+            gC.af.range.calibrated ? "calibrated" : "stock default", gC.af.moves,
+            gC.af.calErr, gC.af.initErr, gC.af.moveErr, gC.af.parkErr, gC.af.refused);
+        const af::AfSearch &s = gC.af.search;
+        sm8845_usbcon_printf(
+            "[cam] af: mode=%u phase=%u focused=%u sharp=%u ref=%u sweeps=%u found=%u flat=%u disturbed=%u dark=%u\r\n",
+            gC.af.mode, s.phase, s.focused ? 1u : 0u, s.last, s.ref, s.sweeps, s.found, s.flat, s.disturbed, s.gaveUp);
+        for (uint32_t i = 0u; i < s.coarseN; ++i) {
+            sm8845_usbcon_printf("[cam] af walk 1: %u -> %u\r\n", af::detail::coarsePos(s, i), s.coarse[i]);
+        }
+        for (uint32_t i = 0u; i < s.fineN; ++i) {
+            sm8845_usbcon_printf("[cam] af walk 2: %u -> %u\r\n", s.first + i * af::fineStep(s), s.fine[i]);
+        }
+    } else {
+        sm8845_usbcon_printf("[cam] usage: cam af [on|off|once|probe|pos <0..1023>|park]\r\n");
+    }
+}
+
 __attribute__((noinline))
 void surveyCamCcLocked() {
     if (!gC.gcc.open(kGccPa, kGccMapSize) || !gC.camCc.open(kCamCcPa, 0x30000u)) return;
@@ -1986,6 +2252,10 @@ int cmdCam(const char *line) {
             gC.st.patternMode ? 1u : 0u,
             gC.probeCount, gC.frontChipId, gC.frontAddr7Found, gC.rearChipId, gC.rearAddr7Found,
             gC.vanaApid, gC.vanaWrOk ? 1u : 0u);
+    } else if (strcmp(arg, "af") == 0 || strncmp(arg, "af ", 3) == 0) {
+        arg += 2;
+        while (*arg == ' ') ++arg;
+        cmdCamAfLocked(arg);
     } else if (strcmp(arg, "cc") == 0) {
         surveyCamCcLocked();
     } else if (strcmp(arg, "probe front") == 0) {
@@ -2033,7 +2303,7 @@ int cmdCam(const char *line) {
         }
         sm8845_usbcon_printf("[cam] vtsOverride=%d\r\n", gC.vtsOverride);
     } else {
-        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
+        sm8845_usbcon_printf("[cam] usage: cam status|cc|probe front|probe rear|grab front [n]|grab rear [n]|stream start|stop|af [on|off|once|probe|pos <n>|park]|pattern on|off|phyexit <n>|physel <n>|vts <n>|off\r\n");
     }
     IOLockUnlock(gC.lock);
     return 1;
@@ -2160,6 +2430,7 @@ extern "C" void opd2515_camera_init(void) {
     gC.phyExitOverride = -1;
     gC.phySelOverride  = -1;
     gC.vtsOverride     = -1;
+    gC.af.range        = af::kDefaultRange;
     gC.lock = IOLockAlloc();
     if (!gC.lock) return;
 
