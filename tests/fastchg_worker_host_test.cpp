@@ -118,6 +118,7 @@ struct Driver {
     uint64_t next = 0u, wholeAt = 0u;
     bool     online = false, wasOnline = false, kept = false, anew = false;   // anew: somebody wants every value now
     bool     waitVbus = false;
+    bool     dead = false, byHand = false;                             // its loop hangs; the thread has done its part
     int32_t  vbusMv = 0, centiC = 3000, ibatMa = 0;
     uint64_t vbusAt = 0u, readAt = 0u, sawAt = 0u;
     bool     tempOk = true;
@@ -340,7 +341,10 @@ static void tell(uint32_t prop, int32_t val) {                    // a SET on it
     }
     W.answers.push_back({ prop, val, now() + W.answerMs });
 }
-extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) { tell(prop, val); return 0; }
+extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) {
+    if (!D.dead) tell(prop, val);                                      // its loop sends it
+    return 0;
+}
 extern "C" uint32_t opd2515_battery_expect_set(uint32_t prop) { D.want = prop; return D.setSeq; }
 extern "C" int opd2515_battery_soccp_get_ro(uint32_t prop) { W.getProp = prop; W.getAt = now() + 8u; return 0; }
 extern "C" int opd2515_battery_req_pdo_ro(void) { W.pdoAt = now() + 15u; return 0; }
@@ -388,6 +392,13 @@ extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {
     const int32_t was = D.supply.iclUa;
     if (!opd2515_guard::supplyAgree(D.supply, ua, when) || was != ua) D.guardReq = 1u;
 }
+extern "C" int opd2515_battery_waits(void) { return D.guardReq != 0u ? 1 : 0; }
+extern "C" void opd2515_battery_by_hand(int step) {
+    if (step == 0) opd2515_guard::sayPumpsOver([](uint32_t prop, int32_t val) { tell(prop, val); });
+    else opd2515_guard::inputByHand(W.plugCap == 0u, [](uint32_t prop, int32_t val) { tell(prop, val); });
+    D.byHand = true;
+    D.guardReq = 1u;
+}
 extern "C" int opd2515_battery_guard_line(char *out, uint32_t size) { return snprintf(out, size, "model"); }
 extern "C" void opd2515_battery_get_plug(Opd2515PlugState *out) {
     *out = {};
@@ -426,6 +437,8 @@ extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *t) {
 // ---- One millisecond of the world ----
 static void guardCharger() {                                    // Opd2515Battery.cpp, the same steps
     using namespace opd2515_guard;
+    if (D.byHand) guardAnew(D.guard);
+    D.byHand = false;
     Look l = {};
     l.now = now();
     l.plug = D.wasOnline || D.kept;
@@ -587,6 +600,7 @@ static void tick() {
     charger();
     pumps();
     vooc();
+    if (D.dead) return;
     firmware();
     if (D.guardReq != 0u) { D.guardReq = 0u; guardCharger(); }
     if (now() >= D.next) driverRound();
@@ -910,6 +924,47 @@ static void testHangs() {
     assert(W.said.size() == said && D.inputHeld == 0u && !gFc.buckSuspended);
 }
 
+// The other way round: the battery driver's loop hangs in the middle of a session. The values get old, the thread ends the session, and gives the
+// input back itself: 1 A to run the tablet, nothing for a battery that nobody reads any more.
+static void testDriverHangs() {
+    struct Case { const char *what; Adapter kind; uint32_t back; bool hotSocket, off; };   // back: the loop comes back after so many ms
+    const Case cases[] = {
+        { "the driver hangs in SuperVOOC", kVooc, 0u, false, false },
+        { "the driver hangs in PPS", kPdPps, 0u, false, false },
+        { "the driver hangs, a hot socket", kPdPps, 0u, true, false },
+        { "the driver hangs, switched off", kVooc, 0u, false, true },
+        { "the driver comes back", kPdPps, 60000u, false, false },
+        { "the driver comes back in between", kPdPps, 16000u, false, false },
+    };
+    for (const Case &c : cases) {
+        begin(c.kind);
+        size_t from = 0u;
+        at(20000u, [&] { D.dead = true; from = W.said.size(); same(c.what, D.inputHeld, 1u); });
+        if (c.hotSocket) at(23000u, [&] { W.plugCap = 0u; });
+        if (c.off) at(21000u, [&] { setArmedLevel(0u); });
+        int32_t input = 0, output = 1, curr = 1, pumpsSaid = 1;
+        const auto look = [&] { input = W.fw[kPropIclOrSusp]; output = W.fw[kPropOutputSusp]; curr = W.fw[kPropFcc]; pumpsSaid = W.fw[kPropCpWorkStart]; };
+        at(50000u, look);
+        if (c.back != 0u) at(20000u + c.back, [&] { D.dead = false; D.anew = true; D.next = now(); });
+        run(c.back != 0u ? 120u : 60u);
+        if (c.off) look();                                             // the thread has ended by then, and waited for this
+        if (c.back == 0u || c.back > 30000u) {
+            assert(input == (c.hotSocket ? 0 : 1000000) && output == 0 && curr == 0 && pumpsSaid == 0);
+            assert(!pumpOn(kMaster) && !pumpOn(kSlave) && gFc.byHand >= 1u);
+            uint64_t pumps = 0u, on = 0u;
+            for (size_t i = from; i < W.said.size(); ++i) {
+                if (W.said[i].prop == kPropCpWorkStart && W.said[i].val == 0 && pumps == 0u) pumps = W.said[i].at;
+                if (W.said[i].prop == kPropIclOrSusp && W.said[i].val != 0 && on == 0u) { on = W.said[i].at; assert(W.said[i].mv < 6000u || c.kind == kVooc); }
+            }
+            assert(pumps != 0u && (c.hotSocket || on == pumps + 2000u));
+        }
+        if (c.back != 0u) {                                            // and everything is as if nothing had happened
+            assert(W.sessions >= 2u && W.fw[kPropIclOrSusp] == -1 && W.fw[kPropOutputSusp] == 1 && W.fw[kPropFcc] == 3300000);
+        }
+        if (c.back == 0u) assert(W.sessions == 1u);
+    }
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -970,6 +1025,7 @@ int main(int argc, char **) {
     testAfterADeadKernel();
     assert(gSilence < 1000u);
     testHangs();
+    testDriverHangs();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;

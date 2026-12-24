@@ -256,7 +256,7 @@ class Opd2515Battery : public IOPMPowerSource {
     volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
-    volatile uint32_t inputHeld = 0, goingToSleep = 0, guardReq = 0;
+    volatile uint32_t inputHeld = 0, goingToSleep = 0, guardReq = 0, byHand = 0;
     uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
     opd2515_plug::Plug plug = {};                  // work loop only
     uint64_t plugReadAt = 0ULL;
@@ -445,6 +445,10 @@ struct Opd2515Battery : BatteryPollFixture {
     __attribute__((noinline))
     void guardCharger() {
         using namespace opd2515_guard;
+        if (__atomic_exchange_n(&byHand, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            guardAnew(guard);
+            sm8845_usbcon_printf("\r\n[bat] this loop is back: everything is set anew\r\n");
+        }
         Opd2515BatteryTelemetry t = {};
         getTelemetry(&t);
         Look l = {};
@@ -1554,6 +1558,23 @@ public:
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    bool waits() const { return __atomic_load_n(&guardReq, __ATOMIC_ACQUIRE) != 0u; }
+
+    // From the charging thread. The channel takes messages from anybody; whether they arrive nobody sees, the answers come to this loop.
+    void doByHand(int step) {
+        if (!chan || !isChannelUp()) return;
+        const auto send = [this](uint32_t prop, int32_t val) { sendSetting(prop, val); };
+        __atomic_store_n(&byHand, 1u, __ATOMIC_RELEASE);
+        if (step == 0) {
+            opd2515_guard::sayPumpsOver(send);
+        } else {
+            const uint64_t w = __atomic_load_n(&plugWord, __ATOMIC_ACQUIRE);
+            opd2515_guard::inputByHand(((w >> 40) & 5u) != 0u || __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u, send);   // tripped or off
+        }
+        __atomic_store_n(&byHand, 1u, __ATOMIC_RELEASE);   // the loop may have come back in between: once more after these
+        requestGuard();
+    }
+
     void holdInput(uint32_t on) {
         if (__atomic_exchange_n(&inputHeld, on, __ATOMIC_ACQ_REL) != on) requestGuard();
     }
@@ -1928,6 +1949,10 @@ extern "C" void opd2515_battery_set_pumps(uint32_t on) {
 
 extern "C" void opd2515_battery_hold_input(uint32_t on) {
     if (gBattery) gBattery->holdInput(on != 0u ? 1u : 0u);
+}
+extern "C" int opd2515_battery_waits(void) { return gBattery && gBattery->waits() ? 1 : 0; }
+extern "C" void opd2515_battery_by_hand(int step) {
+    if (gBattery) gBattery->doByHand(step);
 }
 extern "C" int opd2515_battery_input_is_off(void) { return gBattery && gBattery->inputIsOff() ? 1 : 0; }
 extern "C" void opd2515_battery_set_icl(int32_t ua, uint32_t when) {

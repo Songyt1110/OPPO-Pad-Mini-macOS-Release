@@ -458,6 +458,8 @@ struct FastChgState {
     volatile uint32_t beat = 0u;           // the worker's sign of life
     volatile uint32_t revoked = 0u;        // the charger was taken away from it: nothing begins any more until a restart
     opd2515_guard::Quiet quiet = {};       // battery driver's work loop only
+    opd2515_guard::Quiet asked = {};       // the other way round, worker only
+    uint32_t byHand = 0u;                  // so often has the worker given the input back itself
     opd2515_watch::SampleRest sampleRest = {};   // after a fault of the battery's readings, worker only
     Sc8547Adc masterAdc = {};
     Sc8547Adc slaveAdc  = {};
@@ -2136,11 +2138,29 @@ void followPlug() {
     }
 }
 
+// The battery driver gives the charger its input back. When its loop hangs that is why the session has ended, its values got too old; and
+// nobody gives anything back. After ten seconds this thread does it, past that loop, and again every ten seconds, for nobody hears the answers.
+// Nobody reads VBUS either: two seconds in any case.
+__attribute__((noinline))
+void helpWithInput() {
+    if (!opd2515_guard::quietTooLong(gFc.asked, opd2515_battery_waits() != 0, 0u, nowMs())) return;
+    if (gFc.byHand++ == 0u) {
+        sm8845_usbcon_printf("[chg] THE BATTERY DRIVER HANGS: the charger's input comes back without it, nothing for the battery\r\n");
+        traceAppendLine("THE BATTERY DRIVER HANGS: input by hand");
+    }
+    opd2515_battery_by_hand(0);
+    IOSleep(2000);
+    if (opd2515_battery_waits() != 0) opd2515_battery_by_hand(1);
+}
+
 // After a session. Not longer than the plug stays in: what comes next is somebody else.
 __attribute__((noinline))
 void pauseAfterSession() {
     const int steps = (gFc.gate.overTempLocked || gFc.gate.underTempLocked) ? 150 : 30;
-    for (int i = 0; i < steps && armedNow() != 0u && !plugChanged(); ++i) IOSleep(100);
+    for (int i = 0; i < steps && armedNow() != 0u && !plugChanged(); ++i) {
+        IOSleep(100);
+        helpWithInput();
+    }
 }
 
 __attribute__((noinline))
@@ -2243,6 +2263,7 @@ void svoocWorker() {
     routeAtStart();
     while (__atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE) != 0u && !revoked()) {
         alive();
+        helpWithInput();
         const uint32_t arm = armedNow();
         if (arm == 0u) {   // switched off (the loop ends) or about to sleep
             __atomic_store_n(&gFc.resting, 1u, __ATOMIC_RELEASE);
@@ -2367,6 +2388,10 @@ void svoocWorker() {
     __atomic_store_n(&gFc.activeMode, kFcModeIdle, __ATOMIC_RELEASE);
     opd2515_battery_set_fastchg_info(0u, 0u, 0u);
     opd2515_battery_watch(0u, 0u);
+    for (int i = 0; i < 130 && opd2515_battery_waits() != 0; ++i) {
+        IOSleep(100);
+        helpWithInput();
+    }
     traceAppendLine("worker exited");
 }
 
@@ -2534,7 +2559,7 @@ void buildDiagBuf() {
                gFc.masterCpOn ? 1u : 0u, gFc.masterAdc.vbusMv, gFc.masterAdc.ibusMa,
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
-    diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most);
+    diagAppend(&pos, "thread: runs=%u revoked=%u silent<=%ums byHand=%u\n", __atomic_load_n(&gFc.workerRunning, __ATOMIC_ACQUIRE), revoked() ? 1u : 0u, gFc.quiet.most, gFc.byHand);
     diagAppend(&pos, "plug: contact=%d returns=%u usbBad=%u badCable=%u ufcsFails=%u full=%u | lost=%u garbled=%u silence=%ums irq=%u/%d answer<=%uus | curve: band=%u row=%u | level: want=%u told=%u adj=%u fail=%u\n",
                __atomic_load_n(&gFc.contact, __ATOMIC_ACQUIRE), gFc.returns, gFc.usbBad, gFc.badCable, gFc.ufcsFails, gFc.full, gFc.txFails, gFc.garbled, gFc.maxGapMs,
                gPumpIrq.listening, gPumpIrq.rc, gFc.maxAnswerUs,

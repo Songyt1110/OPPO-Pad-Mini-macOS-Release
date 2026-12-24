@@ -278,6 +278,19 @@ static inline int32_t blindIcl(GiveBack &b, bool plug, bool read, int32_t icl, u
     return icl < 0 || icl > kBlindIclUa ? kBlindIclUa : icl;
 }
 
+// The first two messages of a give-back.
+template <class Send> static inline void sayPumpsOver(Send send) {
+    send(opd2515_fastchg::kPropCpWorkStart, 0);
+    send(opd2515_fastchg::kPropFixedPdMv, 5000);
+}
+// The input by hand of the charging thread, when this driver's own loop hangs. From here on nobody reads the battery or the USB socket: the
+// tablet may run from the charger with little current, the battery gets nothing. leaveOff: the socket was hot, or somebody wants it off.
+template <class Send> static inline void inputByHand(bool leaveOff, Send send) {
+    send(settingProp(kOutput), 0);
+    send(settingProp(kCurr), 0);
+    if (!leaveOff) send(settingProp(kInput), kBlindIclUa);
+}
+
 // After guardStep. send(property, value) puts a message on its way to the firmware; nobody waits for the answers.
 template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, Send send) {
     GiveBack &b = g.back;
@@ -285,8 +298,7 @@ template <class Send> static inline GiveStep giveBack(Guard &g, const Look &l, S
     if (!l.plug || l.session) { b.toldAt = 0u; return kGiveNone; }   // a session ends in the same order by itself
     if (b.toldAt == 0u) {
         b.toldAt = stamp(l.now);
-        send(opd2515_fastchg::kPropCpWorkStart, 0);
-        send(opd2515_fastchg::kPropFixedPdMv, 5000);
+        sayPumpsOver(send);
         return kGiveSay;
     }
     const bool low = l.vbusAt > b.toldAt && l.vbusMv > 0 && l.vbusMv < kGiveLowMv;
