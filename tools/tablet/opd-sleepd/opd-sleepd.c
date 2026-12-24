@@ -177,6 +177,17 @@ static void freeAudio(void) {
     }
 }
 
+// A stick, a keyboard or a hub on the USB port: nobody has tested yet that they survive a sleep, so only the user's own command puts the
+// tablet to sleep then.
+static int usbDevice(void) {
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOUSBHostDevice"), &it) != kIOReturnSuccess) return 0;
+    const io_object_t one = IOIteratorNext(it);
+    if (one) IOObjectRelease(one);
+    IOObjectRelease(it);
+    return one != IO_OBJECT_NULL;
+}
+
 int main(int argc, char **argv) {
     uint32_t grace = 10, again = 30, state = 0;
     int ac = 0, dry = 0, c;
@@ -216,8 +227,10 @@ int main(int argc, char **argv) {
             if (!may) { say("stays awake", "automatic sleep is off"); continue; }
             if (!plugged && !onBattery()) { say("stays awake", "external power"); continue; }
             if (busy(0, who, sizeof(who))) { say("stays awake", who); continue; }
+            if (usbDevice()) { say("stays awake", "a USB device is connected"); continue; }
             if (dry) { say("would sleep", ""); continue; }
             freeAudio();
+            if (screenWait(dark, 1, &state) == 0 && state != dark) { since = upSeconds(); break; }   // switched on in the last two seconds
             say("sleep", "");
             const IOReturn rc = IOPMSleepSystem(pm);
             if (rc != kIOReturnSuccess) { snprintf(who, sizeof(who), "0x%x", rc); say("refused", who); continue; }
