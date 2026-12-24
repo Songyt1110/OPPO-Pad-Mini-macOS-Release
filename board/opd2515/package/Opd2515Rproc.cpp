@@ -65,6 +65,7 @@ void opd2515_sleep_init(void);
 void opd2515_audio_set_sink(void (*fn)(const int16_t *frames, uint32_t count));
 void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count));
 int  opd2515_audio_dp_is_running(void);
+int  opd2515_audio_line(const char *line);
 int  opd2515_mic_state(void);
 void opd2515_mic_want(int on);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -4062,6 +4063,8 @@ int cmdRproc(const char *line) {
         if (gSoundMode != 0u) gSoundTest = 1u;
         __atomic_store_n(&gAudArgMs, 4000u, __ATOMIC_RELEASE);
         cmd = kCmdAudioBeep;
+    } else if (strcmp(arg, "audio turn") == 0 || strncmp(arg, "audio turn ", 11) == 0) {
+        return opd2515_audio_line(arg); // left and right with the screen; here so that kern.opd2515.cmd reaches it
     } else if (strcmp(arg, "audio beep") == 0 || strncmp(arg, "audio beep ", 11) == 0) {
         uint32_t ms = 1500u;
         if (arg[10] == ' ') {

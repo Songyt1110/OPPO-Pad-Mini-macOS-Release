@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515AudioVolume.h"
+#include "Opd2515SpeakerTurn.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
@@ -46,7 +47,9 @@ int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
 int  opd2515_audio_wake(uint32_t bit, uint32_t waitMs);
 void opd2515_audio_unwant(uint32_t bit);
+int  opd2515_audio_line(const char *line);
 }
+extern volatile uint32_t opd2515_touch_rotation; // Opd2515TouchProbe.cpp: what CGDisplayRotation says, in quarters
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -99,6 +102,7 @@ volatile uint64_t gMicPushed = 0, gMicPopped = 0, gMicPeriods = 0;
 
 volatile int      gStage      = 0;
 volatile uint32_t gClients    = 0;
+volatile uint32_t gTurnMode   = opd2515_spk::kFollow; // left and right with the screen, boot-arg spk-turn, "audio turn"
 volatile uint32_t gRunning    = 0;
 volatile uint64_t gStarts     = 0;
 volatile uint64_t gPeriods    = 0;
@@ -120,6 +124,10 @@ volatile uint32_t gDpWantPlug = 0;
 volatile uint32_t gDpHasPlug  = 0;
 volatile uint32_t gDpPlugSeq  = 0;
 char              gDpWantName[32] = "DisplayPort";
+
+bool speakersChanged() {
+    return opd2515_spk::changed(__atomic_load_n(&gTurnMode, __ATOMIC_ACQUIRE), __atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE));
+}
 
 void setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
     if (OSNumber *n = OSNumber::withNumber(value, bits)) {
@@ -275,6 +283,7 @@ public:
     int32_t hogOwner = -1;
     iceaud::Owners owners = {};
     iceaud::Slew slew = {};
+    opd2515_spk::Turn turn = {}; // the speakers' engine thread owns it
     volatile uint32_t volWant = 0;
     uint32_t volRaw = 48u; // start at -16 dB (75% bar)
     bool volMute = false;
@@ -479,6 +488,7 @@ IOReturn Opd2515AudioDevice::startIO() {
         s->seed = ++seed;
         s->writeEnd = 0;
         iceaud::slewReset(slew, volWant);
+        opd2515_spk::reset(turn, speakersChanged());
         __asm__ volatile("dmb ish" ::: "memory");
         running = true;
         setProperty("is running", kOSBooleanTrue);
@@ -573,6 +583,7 @@ void Opd2515AudioDevice::run() {
             if (sound) gDpSound = gDpSound + 1u;
             gDpPeriods = gDpPeriods + 1u;
         } else {
+            opd2515_spk::apply(at, kPeriodFrames, turn, speakersChanged());
             iceaud::apply(at, kPeriodFrames, slew, volWant, done);
             bool sound = false;
             for (uint32_t i = 0; i < kPeriodFrames * kChannels && !sound; ++i) {
@@ -754,6 +765,9 @@ int cmdAudio(const char *line) {
     if (!line || strncmp(line, "audio", 5) != 0 || (line[5] != '\0' && line[5] != ' ' && line[5] != '\t')) {
         return 0;
     }
+    if (strncmp(line, "audio turn ", 11) == 0 && line[11] >= '0' && line[11] < '0' + static_cast<int>(opd2515_spk::kModes) && line[12] == '\0') {
+        __atomic_store_n(&gTurnMode, static_cast<uint32_t>(line[11] - '0'), __ATOMIC_RELEASE);
+    }
     sm8845_usbcon_printf("\r\n[audio] stage=%d clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu sel=%llu(bad=%llu) maps=%llu vol=%u/64 mute=%u\r\n"
                          "[audio] mic: published=%u periods=%llu pushed=%llu popped=%llu\r\n"
                          "[audio] dp:  published=%u plug=%u clients=%u running=%u starts=%llu periods=%llu sound=%llu late=%llu name='%s'\r\n",
@@ -776,6 +790,13 @@ int cmdAudio(const char *line) {
                          static_cast<unsigned long long>(gDpSound),
                          static_cast<unsigned long long>(gDpLate),
                          gDpDev ? gDpDev->dpName : "-");
+    if (gSpeakerDev) {
+        const opd2515_spk::Turn &t = gSpeakerDev->turn;
+        sm8845_usbcon_printf("[audio] turn: mode=%u (0 fixed, 1 with the screen, 2 the other way) screen=%u -> 0x34 plays %s, 0x35 %s, mix=%u/%u turns=%u\r\n",
+                             __atomic_load_n(&gTurnMode, __ATOMIC_ACQUIRE),
+                             (__atomic_load_n(&opd2515_touch_rotation, __ATOMIC_ACQUIRE) & 3u) * 90u,
+                             t.side ? "right" : "left", t.side ? "left" : "right", t.mix, static_cast<uint32_t>(opd2515_spk::kMixFrames), t.turns);
+    }
     return 1;
 }
 
@@ -953,6 +974,8 @@ extern "C" void opd2515_audio_dp_set_present(int present, const char *name) {
     }
 }
 
+extern "C" int opd2515_audio_line(const char *line) { return cmdAudio(line); }
+
 extern "C" int opd2515_audio_dp_is_running(void) {
     return __atomic_load_n(&gDpRunning, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
@@ -986,6 +1009,8 @@ extern "C" void opd2515_audio_init(void) {
     if (sStarted) return;
     sStarted = true;
     sm8845_usbcon_register_cmd(cmdAudio);
+    uint32_t mode = 0u;
+    if (PE_parse_boot_argn("spk-turn", &mode, sizeof(mode)) && mode < opd2515_spk::kModes) gTurnMode = mode;
     thread_t th = nullptr;
     if (kernel_thread_start(audioAttachWorker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

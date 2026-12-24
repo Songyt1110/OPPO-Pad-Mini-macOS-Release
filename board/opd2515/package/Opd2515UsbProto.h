@@ -1105,6 +1105,37 @@ static inline uint32_t evaluateOtgVbus(const OtgVbusInput &in) {
     return deny;
 }
 
+// ---- The network card on the cable (en1): how long its receive thread sleeps between two looks into the ring ----
+// The console thread puts at most one frame into the ring in a round and sleeps at least 1 ms after a round that moved something
+// (sm8845_usbcon.c), and the ring has 32 places: 16 ms fill half of it at the worst.
+enum : uint32_t {
+    kNetTakenMs   = 1u,     // frames came: look again at once
+    kNetBusyMs    = 4u,     // traffic within the last second, either way: an answer may be on its way
+    kNetIdleMs    = 16u,    // nothing for a second
+    kNetNobodyMs  = 250u,   // no cable, no host, or the interface is down
+    kNetBusyForMs = 1000u,
+};
+
+struct NetPace {
+    bool     there;     // the host has the interface open
+    uint64_t frames;    // frames in and out, as counted last time
+    uint64_t lastMs;    // when that number changed, or the host came
+};
+
+static inline uint32_t netStepMs(NetPace &p, uint64_t nowMs, bool there, uint64_t frames, bool taken) {
+    if (!there) {
+        p.there = false;
+        return kNetNobodyMs;
+    }
+    if (!p.there || frames != p.frames) {
+        p.there  = true;
+        p.frames = frames;
+        p.lastMs = nowMs;
+    }
+    if (taken) return kNetTakenMs;
+    return nowMs - p.lastMs < kNetBusyForMs ? kNetBusyMs : kNetIdleMs;
+}
+
 } // namespace opd2515_usb
 
 #endif // OPD2515_USB_PROTO_H

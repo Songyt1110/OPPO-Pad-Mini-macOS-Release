@@ -64,6 +64,21 @@ GopFramebuffer = "build-opd2515-drivers.py"
 RamBlock = "build-opd2515-drivers.py"
 QcomGeniSpi = "build-opd2515-drivers.py"
 
+# Four of Apple's own USB drivers beside the ones the macOS profile lists (its "roots"; UniXNU appends extra_args to the same command):
+#   usb.cdc.acm            USB serial adapters and boards that follow the standard (Arduino, ESP32-S3, many modems)
+#   usb.cdc                their device half: Apple's composite driver leaves devices of class 2 alone
+#   IOSerialFamily         has been in the collection as a library all along; as a root it keeps the driver that makes /dev/cu.* and tty.*
+#   AppleUSBTopCaseDriver  Magic Trackpad, Mouse and Keyboard on the cable; without it the profile's AppleTopCaseDriverV2 loses the
+#                          personalities that name it (05ac:0324 and others)
+# The code stays where it lies in Apple's collection: measured, the kernel file does not grow and no segment moves.
+[kernel.prelink]
+extra_args = [
+  "--root", "com.apple.driver.usb.cdc.acm",
+  "--root", "com.apple.driver.usb.cdc",
+  "--root", "com.apple.iokit.IOSerialFamily",
+  "--root", "com.apple.driver.AppleUSBTopCaseDriver",
+]
+
 [device_tree]
 source = "device:dts/opd2515.dts"
 include_dirs = ["soc:dts"]

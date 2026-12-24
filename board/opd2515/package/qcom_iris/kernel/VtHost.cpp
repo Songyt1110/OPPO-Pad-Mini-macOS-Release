@@ -51,6 +51,7 @@
 #include <stdarg.h>
 #include "VtWire.h"
 #include "VtRoom.h"
+#include "VtSurface.h"
 #include "IrisMedia.h"
 #include "QcomIrisColor.h"
 #include <pexpert/pexpert.h>
@@ -67,6 +68,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
+volatile uint32_t vt_host_frames_copied;    // decoded into the device's own buffer and copied into the player's by the processor
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
@@ -1237,6 +1239,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         // before it is read.
         if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);
         copyFrame(s, buffer, surface);
+        vt_host_frames_copied = vt_host_frames_copied + 1;
         bumpSurfaceSeed(s, surface.id);
     }
     // Demt: the frame, decoded into that pixel buffer.
@@ -2988,24 +2991,8 @@ void pixelBufferAttributes(Session *s) {
         s->colorSpace, s->colorYcbcr, s->colorXfer, s->colorQuant);
     // '420v'/'420f' for 8-bit, 'x420'/'xf20' for 10-bit (HDR/full-range).
     const int format = p->integer(int64_t(qcom_iris_apple_pixel_format(s->tenBit, ac.full_range)));
-    int surfKeys[3] = {}, surfVals[3] = {};
-    unsigned surfCount = 0;
-    if (ac.ycbcr_matrix) {
-        surfKeys[surfCount] = p->string("IOSurfaceYCbCrMatrix");
-        surfVals[surfCount] = p->string(ac.ycbcr_matrix);
-        surfCount++;
-    }
-    if (ac.color_primaries) {
-        surfKeys[surfCount] = p->string("IOSurfaceColorPrimaries");
-        surfVals[surfCount] = p->string(ac.color_primaries);
-        surfCount++;
-    }
-    if (ac.transfer_function) {
-        surfKeys[surfCount] = p->string("IOSurfaceTransferFunction");
-        surfVals[surfCount] = p->string(ac.transfer_function);
-        surfCount++;
-    }
-    const int surfProps = p->dict(surfCount ? surfKeys : nullptr, surfCount ? surfVals : nullptr, surfCount);
+    const int surfProps = surfaceProperties(*p, ac.ycbcr_matrix, ac.color_primaries, ac.transfer_function,
+                                            directLayout() ? pictureAllocation(s->width, s->height + s->extendBottom, s->tenBit) : 0);
     const int keys[7] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
     const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),

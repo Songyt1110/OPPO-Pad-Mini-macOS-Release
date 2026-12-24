@@ -3,10 +3,12 @@
 // Compiles directly against board/opd2515/package/Opd2515AwdlProto.h under ASan+UBSan.
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlCore.h"
+#include "Opd2515WifiWake.h"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 using namespace opd2515_awdl;
 
@@ -687,6 +689,69 @@ void test_single_mac_mcc_vht80_guard() {
     assert(!awdlNeedsBwReconcile(true, false, true, 5745u, true, 5785u));
 }
 
+// The worker's step against AWDL's clock. AW = 16 TU, four AW = one slot: M. Stute et al., "One Billion Apples' Secret Sauce",
+// MobiCom 2018, section 4; TU = 1024 us: IEEE 802.11. The worker is run as a loop that sleeps stepMs() and looks.
+void test_worker_step_against_awdl_windows() {
+    using opd2515_wifi_wake::Load;
+    using opd2515_wifi_wake::stepMs;
+    constexpr uint32_t kAw = 16u * 1024u, kSlot = 4u * kAw;
+    Load idle{};
+    idle.awdl = true;
+    idle.en0IdleMs = idle.awdlIdleMs = ~0ULL;
+
+    // Nobody near and nothing to send: not a thousand wakes a second any more, with and without a network.
+    for (const bool up : {false, true}) {
+        Load l = idle;
+        l.up = up;
+        uint32_t wakes = 0u;
+        for (uint32_t ms = 0u; ms < 1000u; ms += stepMs(l)) ++wakes;
+        assert(wakes <= 250u);
+    }
+
+    // The first frame of a peer, at every moment of a slot and of the worker's step: it is read within a quarter of an AW, so an
+    // answer still falls into the slot in which the peer is on this channel, unless the frame came at the slot's very end.
+    const uint32_t step = stepMs(idle) * 1000u;
+    assert(step * 4u <= kAw);
+    uint32_t inSlot = 0u, all = 0u;
+    for (uint32_t frame = 0u; frame < kSlot; frame += 97u) {
+        for (uint32_t phase = 0u; phase < step; phase += 250u) {
+            const uint32_t look = frame + (step - (frame + phase) % step);
+            assert(look - frame <= kAw / 4u);
+            inSlot += look < kSlot ? 1u : 0u;
+            ++all;
+        }
+    }
+    assert(inSlot * 100u >= all * 96u);
+
+    // From then on every millisecond, as before: a peer, a frame that waits, data in the last three seconds, a scan, a join.
+    for (unsigned i = 0u; i < 5u; ++i) {
+        Load l = idle;
+        if (i == 0u) l.awdlPeers = 1u;
+        if (i == 1u) l.awdlQueued = 1u;
+        if (i == 2u) l.awdlIdleMs = 2999u;
+        if (i == 3u) l.scan = true;
+        if (i == 4u) l.joining = true;
+        assert(stepMs(l) == 1u);
+    }
+
+    // Our own beacons with nobody near: every 110 ms (PSF) and 220 ms (MIF) by a clock the worker reads once per step.
+    for (const uint32_t period : {110u, 220u}) {
+        uint32_t sent = 0u, last = 0u;
+        for (uint32_t ms = 0u; ms < 60000u; ms += stepMs(idle)) {
+            if (ms - last >= period) { last = ms; ++sent; }
+        }
+        assert(sent * 100u >= 60000u / period * 96u);
+    }
+
+    // Without AirDrop nothing changes: 1 ms with traffic, 4 ms in the first second after it, then 8 ms.
+    Load l{};
+    l.up = true;
+    l.en0IdleMs = 99u;    assert(stepMs(l) == 1u);
+    l.en0IdleMs = 100u;   assert(stepMs(l) == 4u);
+    l.en0IdleMs = 1000u;  assert(stepMs(l) == 8u);
+    l.up = false;         assert(stepMs(l) == 8u);
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +764,7 @@ int main() {
     test_sui_preservation_and_sync_phase_and_rssi_guard();
     test_continuity_service_allowlist_and_priority();
     test_single_mac_mcc_vht80_guard();
+    test_worker_step_against_awdl_windows();
     std::printf("PASS: awdl_host_test (AP/RAW guard + PSF/MIF + SUI + 16TU Sync + RSSI guard + RAW802.11<->Eth + TSF + LRU + IOUC ring + Core IOCTL + Continuity priority + MCC VHT80 guard ASan+UBSan) 100%% OK!\n");
     return 0;
 }

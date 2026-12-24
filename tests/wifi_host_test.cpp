@@ -18,6 +18,7 @@
 #include "Opd2515WifiProto.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
+#include "Opd2515WifiIrq.h"
 
 #include <cassert>
 #include <cstdio>
@@ -2135,7 +2136,123 @@ static void testWpssRestart() {
     }
 }
 
+// The chip's interrupts (Opd2515WifiIrq.h). The numbers: `interrupts` of qcom,wcn7750 in this tablet's own device tree, and what its stock
+// system's /proc/interrupts calls the lines it took from there.
+static void testWifiInterruptLines() {
+    using namespace opd2515_wifi_irq;
+    static const uint16_t kDtSpis[32] = {0x380, 0x381, 0x382, 0x383, 0x384, 0x385, 0x386, 0x387, 0x388, 0x389, 0x38a, 0x38b, 0x38c, 0x38d, 0x38e, 0x38f,
+                                         0x390, 0x391, 0x392, 0x393, 0x394, 0x395, 0x396, 0x397, 0x398, 0x399, 0x39b, 0x39c, 0x39d, 0x39e, 0x39f, 0x3a0};
+    for (uint32_t id = 0; id < 1020u; ++id) {
+        bool listed = false;
+        for (const uint16_t spi : kDtSpis) listed = listed || spi + 32u == id;   // arm,gic-v3 binding: SPI n is INTID 32 + n
+        assert(inDeviceTree(id) == listed);
+    }
+    uint32_t taken[2] = {0u, 0u};
+    for (uint32_t i = 0; i < kLines; ++i) {
+        assert(inDeviceTree(line(i).intid));                       // never a line that belongs to somebody else
+        uint32_t &w = taken[(line(i).intid - kFirst) / 32u];
+        assert((w & (1u << (line(i).intid % 32u))) == 0u);         // one ring, one line
+        w |= 1u << (line(i).intid % 32u);
+        assert(lineOfRing(line(i).ringId) == static_cast<int>(i));
+    }
+    assert(line(static_cast<uint32_t>(lineOfRing(101u))).intid == 929u);   // GICv3 929 Edge WLAN_CE_1
+    assert(line(static_cast<uint32_t>(lineOfRing(102u))).intid == 930u);   // GICv3 930 Edge WLAN_CE_2
+    assert(line(static_cast<uint32_t>(lineOfRing(107u))).intid == 935u);   // GICv3 935 Edge WLAN_CE_7
+    assert(lineOfRing(21u) < 0 && lineOfRing(24u) < 0);                    // REO status, TCL: nobody waits for them
+    assert(kGicWord * 32u == kFirst);
+
+    // Linux ath11k hal.c, ath11k_hal_srng_dst_hw_init: the time in units of 8 us from bit 16, entries times words from bit 0, with
+    // ce.c's 1 entry / 0x1000 us for the copy engine and hal.h's 128 / 500, 256 / 1000 and 1 / 256 for the data path.
+    assert(threshold(1u, 4u, 0x1000u) == 0x02000004u);
+    assert(threshold(128u, 8u, 500u) == 0x003e0400u);
+    assert(threshold(256u, 8u, 1000u) == 0x007d0800u);
+    assert(threshold(1u, 8u, 256u) == 0x00200008u);
+}
+
+// One edge-triggered line as Arm IHI 0069 has it: an edge that comes while the line is disabled stays pending and fires when it is enabled.
+struct WifiIrqSim {
+    uint32_t inRing = 0u, now = 0u, kick = 0u, pauses = 0u;
+    bool enabled = false, pending = false, broken = false;
+    uint64_t taken = 0u;
+    uint32_t arriveAt = ~0u;    // step of the sleep's own calls at which one entry arrives
+    uint32_t step = 0u, longestWait = 0u, arrivedAt = 0u;
+
+    void fire() { while (enabled && pending) { pending = false; enabled = false; kick = 1u; ++taken; } }
+    void entry() { ++inRing; arrivedAt = now; if (!broken) { pending = true; fire(); } }
+    void tick() { if (step++ == arriveAt) entry(); }
+    bool kicked() { tick(); return kick != 0u; }
+    bool entries() { tick(); return inRing != 0u; }
+    void arm() { tick(); enabled = true; fire(); }
+    void pause() { ++pauses; now += 1u; }
+    uint64_t interrupts() { return taken; }
+    bool wait(uint32_t ms) {
+        tick();
+        uint32_t waited = 0u;
+        while (kick == 0u && waited < ms) { ++waited; ++now; if (arriveAt == 1000u + waited) entry(); }
+        if (waited > longestWait) longestWait = waited;
+        return kick != 0u;
+    }
+};
+
+static void testWifiInterruptSleep() {
+    using namespace opd2515_wifi_irq;
+    // An entry at every point of the way to the sleep and in it is taken within a millisecond, never at the end of a long sleep.
+    for (uint32_t at = 0u; at < 1090u; at = at == 12u ? 1001u : at + 1u) {
+        WifiIrqSim sim;
+        Watch watch;
+        sim.arriveAt = at;
+        uint32_t came = 0u, tookAt = ~0u;
+        for (uint32_t turn = 0u; turn < 6u && tookAt == ~0u; ++turn) {
+            sim.kick = 0u;
+            if (sim.inRing != 0u) { tookAt = sim.now; came = sim.inRing; sim.inRing = 0u; break; }
+            (void)sleepForWork(watch, sim, 0u);
+        }
+        assert(came == 1u && watch.lost == 0u);
+        assert(tookAt == sim.arrivedAt);
+    }
+
+    // Nothing to do: ten wakes a second, not a hundred and more.
+    {
+        WifiIrqSim sim;
+        Watch watch;
+        uint32_t wakes = 0u;
+        while (sim.now < 1000u) { sim.kick = 0u; (void)sleepForWork(watch, sim, 0u); ++wakes; }
+        assert(wakes <= 10u && watch.lost == 0u);
+        assert(sleepForWork(watch, sim, 4u) == Slept::clock && sim.now == 1004u);   // a shorter step is kept
+    }
+
+    // The line never fires: after the first sleep the worker looks as often as it did without interrupts, and one that comes ends it.
+    {
+        WifiIrqSim sim;
+        Watch watch;
+        sim.broken = true;
+        sim.arriveAt = 1003u;
+        assert(sleepForWork(watch, sim, 0u) == Slept::lost && watch.lost == 1u && watch.longest() == kSleepLostMs);
+        sim.inRing = 0u;
+        sim.arriveAt = ~0u;
+        sim.longestWait = 0u;
+        const uint32_t from = sim.now;
+        for (uint32_t i = 0u; i < 10u; ++i) { sim.kick = 0u; (void)sleepForWork(watch, sim, 0u); }
+        assert(sim.longestWait <= 8u && sim.now - from <= 80u && watch.longest() == kSleepLostMs);
+        sim.broken = false;
+        sim.kick = 0u;
+        sim.arriveAt = 1002u;
+        assert(sleepForWork(watch, sim, 0u) == Slept::interrupt && watch.longest() == kSleepMaxMs);
+    }
+
+    // An entry the worker cannot take yet does not make it spin.
+    {
+        WifiIrqSim sim;
+        Watch watch;
+        sim.inRing = 1u;
+        for (uint32_t i = 0u; i < 640u; ++i) assert(sleepForWork(watch, sim, 0u) == Slept::no);
+        assert(sim.pauses == 10u);
+    }
+}
+
 int main() {
+    testWifiInterruptLines();
+    testWifiInterruptSleep();
     testJoinBssSelection();
     testBootAndRestartTickets();
     testWpssRestart();
