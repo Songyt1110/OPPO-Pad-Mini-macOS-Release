@@ -129,8 +129,7 @@ struct qcom_iris_session {
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
     uint32_t frame_rate_q16, operating_rate;   /* pictures a second: 16.16, and whole */
-    uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
-    bool color_described;
+    uint32_t color_primaries, transfer, matrix, full_range;   /* encoder: HFI values, which are H.273's; 0: none given */
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
     uint32_t hfi_rc_type, hfi_layer_type, hfi_layer_count;
     struct qcom_iris_subscription src_subcr, dst_subcr;
@@ -167,6 +166,8 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uin
 /* Pictures a second, 16.16: what the firmware's rate control shares the bit rate out over. Also while the session streams. */
 enum {QcomIrisMaxFrameRate = 480};
 int qcom_iris_encoder_set_frame_rate(struct qcom_iris_session *, uint32_t q16);
+/* What the coded stream says of its colours (H.273 code points, 0: not known). Also while the session streams. */
+int qcom_iris_encoder_set_color(struct qcom_iris_session *, uint32_t primaries, uint32_t transfer, uint32_t matrix, bool full_range);
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
 int qcom_iris_encoder_drain(struct qcom_iris_session *);

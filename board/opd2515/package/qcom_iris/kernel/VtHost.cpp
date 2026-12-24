@@ -148,6 +148,7 @@ enum : uint32_t {
     CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
     CidH264Entropy = 0x00990a61, CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
+    CidSignalColor = 0x0099f001,   // IrisMedia's own: H.273 primaries << 16 | transfer << 8 | matrix, full range bit 25
     CidDecDisplayDelay = 0x00990b8d, CidDecDisplayDelayEnable = 0x00990b8e,   // V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)
     DecCmdStart = 0, DecCmdStop = 1,
     MediaEvtError = 0, MediaEvtDqbuf = 1, MediaEvtEvent = 2,
@@ -522,6 +523,8 @@ struct Session {
     uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
     int32_t encLevel = -1;           // V4L2 H.264/HEVC level enum (-1 = AutoLevel)
     const char *encProfileLevelName = nullptr;
+    uint8_t encColour[3] = {};       // ColorPrimaries, TransferFunction, YCbCrMatrix as H.273 code points (0 = unset)
+    bool encFullRange = false;       // what the encoder was told last: the range of the frames given
     int8_t encEntropyMode = -1;      // -1 = default (CABAC), 0 = CAVLC, 1 = CABAC
     bool encProfileSet = false;
     bool encRealTime = false;
@@ -1855,8 +1858,15 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) 
     return at;
 }
 
+// The colours a coded stream's format description names besides its parameter sets: the app's own.
+constexpr const char *ColourKeys[3] = {"CVImageBufferColorPrimaries", "CVImageBufferTransferFunction", "CVImageBufferYCbCrMatrix"};
+const char *colourName(const Session *s, unsigned kind) { return qcom_iris_apple_color_name(s->encColour[kind], qcom_iris_color_kind(kind)); }
+bool fullRangeFormat(uint32_t pixelFormat) {
+    return pixelFormat == qcom_iris_apple_pixel_format(false, true) || pixelFormat == qcom_iris_apple_pixel_format(true, true);
+}
+
 // Efds: the guest makes the stream's format description (and answers with it, which this host does not need).
-__attribute__((noinline)) bool describeToGuest(Session *s) {
+__attribute__((noinline)) bool describeToGuest(Session *s, bool fullRange) {
     uint8_t *record = static_cast<uint8_t *>(IOMalloc(1024));
     if (!record) return false;
     const uint32_t recordSize = configurationRecord(s, record, 1024);
@@ -1867,9 +1877,13 @@ __attribute__((noinline)) bool describeToGuest(Session *s) {
     if (p && message) {
         const int atomKeys[1] = {p->string(hevcSession(s) ? "hvcC" : "avcC")};
         const int atomValues[1] = {p->data(record, recordSize)};
-        const int keys[2] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
-        const int values[2] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
-        const int extensions = p->dict(keys, values, 2);
+        int keys[6] = {p->string("FormatName"), p->string("SampleDescriptionExtensionAtoms")};
+        int values[6] = {p->string(hevcSession(s) ? "HEVC" : "H.264"), p->dict(atomKeys, atomValues, 1)};
+        uint32_t count = 2;
+        for (unsigned i = 0; i < 3; ++i)
+            if (const char *name = colourName(s, i)) { keys[count] = p->string(ColourKeys[i]); values[count++] = p->string(name); }
+        if (fullRange) { keys[count] = p->string("FullRangeVideo"); values[count++] = p->boolean(true); }
+        const int extensions = p->dict(keys, values, count);
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer w(message, 4096);
         w.header(cc("Efds"), FlagHostRequest, s->uuid, request);
@@ -1884,6 +1898,14 @@ __attribute__((noinline)) bool describeToGuest(Session *s) {
     if (message) IOFree(message, 4096);
     IOFree(record, 1024);
     return sent;
+}
+
+// One entry of an atom dictionary whose value is a property list's string, boolean or data.
+void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const void *data, uint32_t n) {
+    const uint32_t entry = a.begin(cc("keyv"));
+    stringKey(a, key);
+    plistLeaf(a, type, kind, data, n);
+    a.end(entry);
 }
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
@@ -1927,6 +1949,9 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         a.end(atomEntry);
         a.end(atoms);
         a.end(entry);
+        for (unsigned i = 0; i < 3; ++i)
+            if (const char *name = colourName(s, i)) dictionaryLeaf(a, ColourKeys[i], cc("strk"), 's', name, uint32_t(strlen(name)));
+        if (fullRangeFormat(f.view.format)) dictionaryLeaf(a, "FullRangeVideo", cc("bulv"), 'b', nullptr, 1);
         a.end(dict);
         a.end(extn);
         a.end(fdsc);
@@ -1934,16 +1959,8 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
         const uint32_t array = a.begin(cc("aray"));
         // A sync sample has no NotSync at all (WebRTC and others test for the key, not its value).
         const uint32_t attachments = a.begin(cc("dict"));
-        if (!key) {
-            const uint32_t notSync = a.begin(cc("keyv"));
-            stringKey(a, "NotSync");
-            plistLeaf(a, cc("bulv"), 'b', nullptr, 1);
-            a.end(notSync);
-        }
-        const uint32_t depends = a.begin(cc("keyv"));
-        stringKey(a, "DependsOnOthers");
-        plistLeaf(a, cc("bulv"), 'b', nullptr, key ? 0 : 1);
-        a.end(depends);
+        if (!key) dictionaryLeaf(a, "NotSync", cc("bulv"), 'b', nullptr, 1);
+        dictionaryLeaf(a, "DependsOnOthers", cc("bulv"), 'b', nullptr, key ? 0 : 1);
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2074,6 +2091,13 @@ void applyEncoderFrameRate(Session *s) {
     if (s->encGopDurationMs) applyEncoderGop(s);
 }
 
+// The VUI's colours: the app's ColorPrimaries, TransferFunction and YCbCrMatrix, and the range of the frames it gives.
+void applyEncoderColours(Session *s) {
+    if (!s->open) return;
+    const uint32_t value = uint32_t(s->encColour[0]) << 16 | uint32_t(s->encColour[1]) << 8 | s->encColour[2] | (s->encFullRange ? 1u << 25 : 0);
+    if (const int r = setEncControl(s, CidSignalColor, value)) failed(101, r);
+}
+
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
     if (!s || !key) return;
     constexpr int64_t kMinBps = 100000, kMaxBps = 160000000;
@@ -2154,6 +2178,13 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
             applyEncoderProfileLevel(s);
         }
+    } else if (!strcmp(key, "ColorPrimaries") || !strcmp(key, "TransferFunction") || !strcmp(key, "YCbCrMatrix")) {
+        const qcom_iris_color_kind kind = key[0] == 'C' ? QcomColorPrimaries : key[0] == 'T' ? QcomColorTransfer : QcomColorMatrix;
+        char val[32] = "";
+        if (bp.readString(valIdx, val, sizeof val)) {
+            s->encColour[kind] = qcom_iris_apple_color_code(val, kind);
+            applyEncoderColours(s);
+        }
     } else if (!strcmp(key, "AllowFrameReordering")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encAllowReordering = b;
@@ -2180,7 +2211,7 @@ bool feedFrame(Session *s) {
         if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
     if (!f) return false;
     f->fed = true;
-    const bool forceKey = f->forceKeyFrame;
+    bool forceKey = f->forceKeyFrame;
     f->forceKeyFrame = false;
     s->output[index].queued = true;
     const SurfaceView view = f->view;
@@ -2189,6 +2220,12 @@ bool feedFrame(Session *s) {
     if (cmTimeUs(f->pts, us)) s->encMeter.add(us);
     IOLockUnlock(s->lock);
     applyEncoderFrameRate(s);
+    if (const bool full = fullRangeFormat(view.format); full != s->encFullRange) {
+        // The range is in the sequence header: a new one with the next key frame, which this frame becomes unless it is the first.
+        s->encFullRange = full;
+        applyEncoderColours(s);
+        if (s->spsSize) forceKey = true;
+    }
     Mapped &out = s->output[index];
     const uint32_t w = s->width, h = s->height;
     const uint32_t stride = s->encStride ? s->encStride : ((w + 127u) & ~127u);
@@ -2285,7 +2322,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
     IOLockUnlock(s->lock);
     if (picture && !f) failed(86, int32_t(frame));
     if (f) {
-        if (!s->describedToGuest) s->describedToGuest = describeToGuest(s);
+        if (!s->describedToGuest) s->describedToGuest = describeToGuest(s, fullRangeFormat(f->view.format));
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
         releaseEncodes(s);
@@ -2417,15 +2454,15 @@ void encoderWorkerMain(void *argument, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-// Epba: the pixel buffers the encoder takes (420v of the session's size). Sent, not waited for: this runs on the guest's thread.
+// Epba: the pixel buffers the encoder takes (420v or 420f of the session's size). Sent, not waited for: this runs on the guest's thread.
 __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(512));
     if (!p || !buffer) { delete p; if (buffer) IOFree(buffer, 512); return; }
-    const int format = p->integer(875704438);   // '420v'
+    const int formats[2] = {p->integer(qcom_iris_apple_pixel_format(false, false)), p->integer(qcom_iris_apple_pixel_format(false, true))};
     const int keys[6] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties")};
-    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(64), p->integer(64),
+    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(formats, 2), p->integer(64), p->integer(64),
                            p->dict(nullptr, nullptr, 0)};
     const int attributes = p->dict(keys, values, 6);
     Writer w(buffer, 512);
@@ -2453,6 +2490,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->frameHead = s->frameTail = 0;
     s->encToldRate = 0;
     s->encMeter = {};
+    s->encFullRange = false;
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
     int r = iris_media_open(s->device, &s->v4l2);
@@ -2484,6 +2522,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     if (f.planes[0].bytesperline >= width) s->encStride = f.planes[0].bytesperline;
     // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
     applyEncoderProfileLevel(s);
+    applyEncoderColours(s);
     (void)setEncControl(s, CidBFrames, 0);
     (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
@@ -3626,6 +3665,10 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                 else if (!strcmp(name, "PrioritizeEncodingSpeedOverQuality")) top = p->boolean(s ? s->encPrioritizeSpeed : false);
                 else if (!strcmp(name, "MaxFrameDelayCount")) top = p->integer(0);
                 else if (!strcmp(name, "RealTime")) top = p->boolean(s ? s->encRealTime : false);
+                else if (s && (!strcmp(name, "ColorPrimaries") || !strcmp(name, "TransferFunction") || !strcmp(name, "YCbCrMatrix"))) {
+                    const char *colour = colourName(s, name[0] == 'C' ? QcomColorPrimaries : name[0] == 'T' ? QcomColorTransfer : QcomColorMatrix);
+                    if (colour) top = p->string(colour);
+                }
             }
         }
         if (p && top >= 0) {

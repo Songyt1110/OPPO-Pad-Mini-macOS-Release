@@ -38,6 +38,7 @@ enum : uint32_t {
     CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5, CidPrependSpsPps = 0x009909e8,
     CidH264Entropy = 0x00990a61, CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
+    CidSignalColor = 0x0099f001,   /* ours: the VUI's colours, H.273 code points: primaries << 16 | transfer << 8 | matrix, full range bit 25 */
     CidDisplayDelay = 0x00990b8d, CidDisplayDelayEnable = 0x00990b8e,
     DecCmdStart = 0, DecCmdStop = 1,
     EncCmdStart = 0, EncCmdStop = 1,
@@ -572,6 +573,8 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
         case CidH264Level:     return qcom_iris_session_set_cap(&m->iris, QcomIrisCapLevelH264, control[1]) ? Einval : 0;
         case CidHevcProfile:   return qcom_iris_session_set_cap(&m->iris, QcomIrisCapProfileHevc, control[1]) ? Einval : 0;
         case CidHevcLevel:     return qcom_iris_session_set_cap(&m->iris, QcomIrisCapLevelHevc, control[1]) ? Einval : 0;
+        case CidSignalColor:   return qcom_iris_encoder_set_color(&m->iris, control[1] >> 16 & 0xff, control[1] >> 8 & 0xff, control[1] & 0xff,
+                                                                  control[1] >> 25 & 1) ? Einval : 0;
         case CidForceKeyFrame: return qcom_iris_encoder_request_sync_frame(&m->iris) ? Einval : 0;
         default:               return Einval;
         }

@@ -580,11 +580,13 @@ static uint32_t color_info(const struct qcom_iris_session *s)
 {
     uint32_t primaries = HFI_PRIMARIES_RESERVED, transfer = HFI_TRANSFER_RESERVED, matrix = HFI_MATRIX_COEFF_RESERVED;
     uint32_t described = 0, signal = 0, full = 0;
-    if (s->color_described) {
+    if (s->color_primaries || s->transfer || s->matrix) {
         described = 1; signal = 1;
-        primaries = s->color_primaries; transfer = s->transfer; matrix = s->matrix;
-        full = s->full_range;
+        primaries = s->color_primaries ? s->color_primaries : HFI_PRIMARIES_UNSPECIFIED;
+        transfer = s->transfer ? s->transfer : HFI_TRANSFER_UNSPECIFIED;
+        matrix = s->matrix ? s->matrix : HFI_MATRIX_COEFF_UNSPECIFIED;
     }
+    if (s->full_range) full = signal = 1;
     return (matrix & 0xff) | ((transfer << 8) & 0xff00) | ((primaries << 16) & 0xff0000) | ((described << 24) & 0x1000000) |
            ((full << 25) & 0x2000000) | ((UNSPECIFIED_COLOR_FORMAT << 26) & 0x1c000000) | ((signal << 29) & 0x20000000);
 }
@@ -960,6 +962,13 @@ int qcom_iris_encoder_set_frame_rate(struct qcom_iris_session *s, uint32_t q16)
     if (!s->encoder || q16 < 1u << 16 || q16 > QcomIrisMaxFrameRate << 16) return -EINVAL_;
     s->frame_rate_q16 = q16;
     return output_streaming(s) ? property_u32(s, HFI_PROP_FRAME_RATE, port_of(s, false), HFI_PAYLOAD_Q16, q16) : 0;
+}
+/* OPPO's SIGNAL_COLOR_INFO capability of an encoder (msm_vidc_alor.c: the raw port, dynamic). */
+int qcom_iris_encoder_set_color(struct qcom_iris_session *s, uint32_t primaries, uint32_t transfer, uint32_t matrix, bool full_range)
+{
+    if (!s->encoder || primaries > 255 || transfer > 255 || matrix > 255) return -EINVAL_;
+    s->color_primaries = primaries; s->transfer = transfer; s->matrix = matrix; s->full_range = full_range;
+    return input_streaming(s) ? config_param(s, HFI_PROP_SIGNAL_COLOR_INFO, true) : 0;
 }
 
 /* iris_venc_streamon_input */
