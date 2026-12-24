@@ -709,6 +709,9 @@ typedef struct {
 #define OPD_BT_ADV_ROTATE_MS    400u
 #define OPD_BT_FAL_MAX          16u
 #define OPD_BT_RLIST_MAX        32u
+#define OPD_BT_RLIST_SETTLE_MS  30u     /* bluetoothd hands over its keys one after the other, a few ms apart: load them once */
+#define OPD_BT_RLIST_RETRY_MS   2000u   /* after four errors in a row */
+#define OPD_BT_RLIST_RETRIES    5u
 #define OPD_BT_CANCEL_MS        1000u   /* LE Create Connection Cancel to its LE Connection Complete: 220-231 ms on the WCN7750 */
 
 typedef struct {
@@ -722,6 +725,7 @@ typedef struct {
     uint8_t  addr_type;
     uint8_t  addr[6];
     uint8_t  irk[16];
+    uint8_t  refused;   /* the controller does not take this one; the others go on without it */
     uint32_t seq;
 } OpdBtRlistEntry;
 
@@ -870,6 +874,12 @@ typedef struct {
     uint8_t           rlist_dirty;
     uint8_t           rlist_scan_paused;
     uint8_t           rlist_consec_err;
+    uint8_t           rlist_changed;    /* since the last tick */
+    uint32_t          rlist_changed_ms;
+    uint32_t          rlist_settle_ms;
+    uint8_t           rlist_gave_up;
+    uint8_t           rlist_retries;
+    uint32_t          rlist_gave_up_ms;
     uint8_t           intern_conn_cancelling;
     uint8_t           intern_rearm_conn;
     uint32_t          intern_conn_cancel_ms;
@@ -898,6 +908,7 @@ static inline void opd_bt_engine_init(OpdBtEngine *e) {
     e->hw_rlist_cap = 8u;
     e->rlist_supported = 1u;
     e->privacy_mode_supported = 1u;
+    e->rlist_settle_ms = OPD_BT_RLIST_SETTLE_MS;
 }
 
 static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
@@ -944,6 +955,11 @@ static inline void opd_bt_engine_clear_links(OpdBtEngine *e) {
     e->rlist_dirty = 0u;
     e->rlist_scan_paused = 0u;
     e->rlist_consec_err = 0u;
+    e->rlist_changed = 0u;
+    e->rlist_changed_ms = 0u;
+    e->rlist_gave_up = 0u;
+    e->rlist_retries = 0u;
+    e->rlist_gave_up_ms = 0u;
     e->intern_conn_cancelling = 0u;
     e->intern_rearm_conn = 0u;
     e->intern_conn_cancel_ms = 0u;
@@ -1365,6 +1381,14 @@ static inline int opd_bt_rlist_find(const OpdBtEngine *e, uint8_t addr_type, con
     return -1;
 }
 
+/* The host changed something: a new start for whatever went wrong before. */
+static inline void opd_bt_rlist_touch(OpdBtEngine *e) {
+    e->rlist_consec_err = 0u;
+    e->rlist_retries = 0u;
+    e->rlist_changed = 1u;
+    e->rlist_dirty = 1u;
+}
+
 static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const uint8_t *p, uint32_t n) {
     if (op != 0xfce9u || n < 5u) return;
     uint8_t sub = p[4];
@@ -1381,9 +1405,9 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
                 return; /* duplicate no-op */
             }
             memcpy(e->rlist[idx].irk, irk, 16u);
+            e->rlist[idx].refused = 0u;
             e->rlist[idx].seq = ++e->rlist_seq;
-            e->rlist_consec_err = 0u;
-            e->rlist_dirty = 1u;
+            opd_bt_rlist_touch(e);
             return;
         }
         int free_idx = -1;
@@ -1411,9 +1435,9 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
             e->rlist[free_idx].addr_type = atype;
             memcpy(e->rlist[free_idx].addr, addr, 6u);
             memcpy(e->rlist[free_idx].irk, irk, 16u);
+            e->rlist[free_idx].refused = 0u;
             e->rlist[free_idx].seq = ++e->rlist_seq;
-            e->rlist_consec_err = 0u;
-            e->rlist_dirty = 1u;
+            opd_bt_rlist_touch(e);
         }
     } else if (sub == 0x03u && n >= 12u) {
         /* _BCM_LEMetaRemoveIrk: p[5]=addr_type, p[6..11]=bd_addr[6] */
@@ -1423,8 +1447,7 @@ static inline void opd_bt_handle_rlist_vsc(OpdBtEngine *e, uint16_t op, const ui
         int idx = opd_bt_rlist_find(e, atype, addr);
         if (idx >= 0) {
             memset(&e->rlist[idx], 0, sizeof(e->rlist[idx]));
-            e->rlist_consec_err = 0u;
-            e->rlist_dirty = 1u;
+            opd_bt_rlist_touch(e);
         }
     } else if (sub == 0x04u) {
         /* _BCM_LEMetaClearIrk */
@@ -1751,6 +1774,17 @@ static inline void opd_bt_host_rand_addr_tick(OpdBtEngine *e, uint32_t now_ms,
     e->madv_dirty = 1u;
 }
 
+/* Not to be loaded: refused before, or the key of one that is loaded already. A controller refuses the same key for two addresses (Core 5.4, Vol 4
+ * Part E, 7.8.38). It happens when a keyboard was paired again under another address and the old entry stayed: the one in the filter accept list
+ * wins, then the newer one. */
+static inline bool opd_bt_rlist_skip(const OpdBtEngine *e, const uint8_t want[OPD_BT_RLIST_MAX], uint32_t i) {
+    if (!e->rlist[i].used || want[i] || e->rlist[i].refused) return true;
+    for (uint32_t j = 0u; j < OPD_BT_RLIST_MAX; ++j) {
+        if (want[j] && memcmp(e->rlist[j].irk, e->rlist[i].irk, 16u) == 0) return true;
+    }
+    return false;
+}
+
 static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t want[OPD_BT_RLIST_MAX]) {
     memset(want, 0, OPD_BT_RLIST_MAX);
     uint8_t cap = e->hw_rlist_cap;
@@ -1763,7 +1797,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || want[i]) continue;
+            if (opd_bt_rlist_skip(e, want, i)) continue;
             if (opd_bt_fal_find(e, e->rlist[i].addr_type, e->rlist[i].addr) < 0) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
@@ -1780,7 +1814,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
             int best = -1;
             uint32_t best_seq = 0u;
             for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-                if (!e->rlist[i].used || want[i]) continue;
+                if (opd_bt_rlist_skip(e, want, i)) continue;
                 int hi = opd_bt_hw_rlist_find(e, e->rlist[i].addr_type, e->rlist[i].addr);
                 if (hi < 0 || memcmp(e->hw_rlist[hi].irk, e->rlist[i].irk, 16u) != 0) continue;
                 if (best < 0 || e->rlist[i].seq > best_seq) {
@@ -1798,7 +1832,7 @@ static inline uint8_t opd_bt_rlist_select_targets(const OpdBtEngine *e, uint8_t 
         int best = -1;
         uint32_t best_seq = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
-            if (!e->rlist[i].used || want[i]) continue;
+            if (opd_bt_rlist_skip(e, want, i)) continue;
             if (best < 0 || e->rlist[i].seq > best_seq) {
                 best = (int)i;
                 best_seq = e->rlist[i].seq;
@@ -1830,9 +1864,26 @@ static inline void opd_bt_rlist_tick(OpdBtEngine *e, uint32_t now_ms) {
             e->host_rand_addr_pend == 0u && e->le_conn_cancelling == 0u) {
             opd_bt_rlist_abort_cleanup(e);
         }
+        /* Not for good: a controller that was busy for a moment refuses everything too. */
+        if (e->rlist_supported && e->rlist_retries < OPD_BT_RLIST_RETRIES) {
+            if (e->rlist_gave_up == 0u) {
+                e->rlist_gave_up = 1u;
+                e->rlist_gave_up_ms = now_ms;
+            } else if ((uint32_t)(now_ms - e->rlist_gave_up_ms) >= OPD_BT_RLIST_RETRY_MS) {
+                e->rlist_retries++;
+                e->rlist_consec_err = 0u;
+                e->rlist_dirty = 1u;
+            }
+        }
         return;
     }
+    e->rlist_gave_up = 0u;
+    if (e->rlist_changed != 0u) {
+        e->rlist_changed = 0u;
+        e->rlist_changed_ms = now_ms;
+    }
     if (!e->rlist_dirty && !e->intern_rearm_conn && !e->rlist_scan_paused) return;
+    if (!e->intern_rearm_conn && !e->rlist_scan_paused && (uint32_t)(now_ms - e->rlist_changed_ms) < e->rlist_settle_ms) return;
     if (e->chip_q_count > 0u || e->intern_inflight_op != 0u ||
         e->host_cmd_inflight_cnt > 0u || e->host_scan_q_cnt > 0u ||
         e->host_rand_addr_pend != 0u || e->le_conn_cancelling != 0u) {
@@ -2228,15 +2279,9 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
         } else if (op == 0x2010u) {
             memset(e->fal, 0, sizeof(e->fal));
         } else if (op == 0x2011u && n >= 11u) {
-            if (opd_bt_fal_add(e, p[4], p + 5u)) {
-                e->rlist_consec_err = 0u;
-                e->rlist_dirty = 1u;
-            }
+            if (opd_bt_fal_add(e, p[4], p + 5u)) opd_bt_rlist_touch(e);
         } else if (op == 0x2012u && n >= 11u) {
-            if (opd_bt_fal_remove(e, p[4], p + 5u)) {
-                e->rlist_consec_err = 0u;
-                e->rlist_dirty = 1u;
-            }
+            if (opd_bt_fal_remove(e, p[4], p + 5u)) opd_bt_rlist_touch(e);
         }
         /* 5. Track host LE scan / adv / random address state & HFP/SCO control commands */
         if (op == 0x200cu && n >= 6u) {
@@ -2510,6 +2555,11 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                         } else if (st == 0x01u || st == 0x11u) {
                             e->rlist_supported = 0u;
                             opd_bt_rlist_abort_cleanup(e);
+                        } else if (st == 0x12u && e->intern_inflight_len >= 27u) {
+                            /* This entry is wrong, not the moment: again and again would stop every connection attempt for it. */
+                            int bad = opd_bt_rlist_find(e, e->intern_inflight_pkt[4], e->intern_inflight_pkt + 5u);
+                            if (bad >= 0) e->rlist[bad].refused = 1u;
+                            e->rlist_dirty = 1u;
                         } else if (++e->rlist_consec_err < 4u) {
                             e->rlist_dirty = 1u;
                         } else {

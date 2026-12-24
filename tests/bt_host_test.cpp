@@ -1005,6 +1005,7 @@ void test_host_rand_addr_and_madv_during_conn() {
 void test_rlist_translation_and_serialization() {
     OpdBtEngine e;
     opd_bt_engine_init(&e);
+    e.rlist_settle_ms = 0u;       // steps of 1 ms here; test_rlist_with_a_real_controller has the time
     EmitLog host;
     uint8_t cmd[OPD_BT_CHIP_Q_PKT_MAX] = {};
     uint32_t clen = 0u;
@@ -1145,7 +1146,7 @@ void test_rlist_translation_and_serialization() {
     const uint8_t addrC[6] = { 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6 };
     const uint8_t addrD[6] = { 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6 };
     uint8_t addIrkC[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
-    memcpy(addIrkC + 5u, irkA, 16u); addIrkC[21] = 0x01u; memcpy(addIrkC + 22u, addrC, 6u);
+    memcpy(addIrkC + 5u, irkB, 16u); addIrkC[5] = 0xc0u; addIrkC[21] = 0x01u; memcpy(addIrkC + 22u, addrC, 6u);
     uint8_t addIrkD[28] = { 0x01, 0xe9, 0xfc, 24u, 0x02u };
     memcpy(addIrkD + 5u, irkB, 16u); addIrkD[21] = 0x01u; memcpy(addIrkD + 22u, addrD, 6u);
 
@@ -1210,6 +1211,7 @@ void test_rlist_multibatch_abort_recovery() {
 
     auto setup_multibatch = [&](uint32_t &t) {
         opd_bt_engine_init(&e);
+        e.rlist_settle_ms = 0u;       // steps of 1 ms here; test_rlist_with_a_real_controller has the time
         e.hw_rlist_cap = 32u;
         e.rlist_supported = 1u;
 
@@ -1522,6 +1524,75 @@ void test_host_connect_request_is_not_lost() {
     }
 }
 
+void test_rlist_with_a_real_controller() {
+    // Nine keys as bluetoothd hands them over at its start, 2 ms apart, while an attempt runs: one break in it, not nine.
+    {
+        FakeChip c;
+        c.connect();
+        for (uint8_t d = 1u; d <= 9u; ++d) { c.addIrk(d, static_cast<uint8_t>(0xa0u + d)); c.run(2u); }
+        c.run(600u);
+        assert(c.list.size() == 9u && c.creating && c.e.rlist_hw_err == 0u);
+        assert(c.cancels == 1u && c.batches == 1u);
+    }
+    // A keyboard paired again: another address, the same key, the old entry still there. The new one gets loaded, the rest too, and it ends.
+    {
+        FakeChip c;
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(2u, 0xa2u);
+        c.run(200u);
+        c.connect();
+        c.addIrk(3u, 0xa1u);
+        c.addIrk(4u, 0xa4u);
+        c.run(3000u);
+        assert(c.has(3u) && !c.has(1u) && c.has(2u) && c.has(4u) && c.creating);
+        assert(c.cancels == 1u && c.e.rlist_dirty == 0u);
+        // The old one is removed later, or the new one: what is left is loaded.
+        std::vector<uint8_t> rem = { 0x01, 0xe9, 0xfc, 8, 0x03, 0x01, 3u, 0x22, 0x33, 0x44, 0x55, 0xc0 };
+        c.hostCmd(rem);
+        c.run(600u);
+        assert(c.has(1u) && !c.has(3u) && c.has(2u) && c.has(4u));
+    }
+    // Of the two, the one the host wants to connect to.
+    {
+        FakeChip c;
+        c.hostCmd({ 0x01, 0x11, 0x20, 0x07, 0x01, 1u, 0x22, 0x33, 0x44, 0x55, 0xc0 });
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(3u, 0xa1u);
+        c.run(200u);
+        assert(c.has(1u) && !c.has(3u));
+    }
+    // An entry the controller does not take for a reason of its own (here: it has the key already, and we do not know): the others are loaded, and
+    // the attempt goes on instead of being stopped for it again and again.
+    {
+        FakeChip c;
+        c.list.push_back({ 0x01, 0x77, 0x22, 0x33, 0x44, 0x55, 0xc0, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1 });
+        c.connect();
+        c.addIrk(1u, 0xa1u);
+        c.addIrk(2u, 0xa2u);
+        c.run(3000u);
+        assert(c.has(2u) && !c.has(1u) && c.creating && c.cancels <= 2u);
+        assert(c.e.rlist_dirty == 0u && !opd_bt_host_cmd_deferred(&c.e));
+    }
+    // The controller refuses everything for a second: later it has the keys all the same.
+    {
+        FakeChip c;
+        c.creating = true;          // something runs that the driver does not know of
+        c.addIrk(1u, 0xa1u);
+        c.run(1000u);
+        assert(!c.has(1u) && c.e.rlist_consec_err >= 4u);
+        c.creating = false;
+        c.run(2000u);
+        assert(c.has(1u) && c.e.hw_res_en == 1u);
+    }
+    // 40 devices, the controller has 32 places: the newest are in.
+    {
+        FakeChip c;
+        for (uint8_t d = 1u; d <= 40u; ++d) c.addIrk(d, d);
+        c.run(2000u);
+        assert(c.list.size() == 32u && c.has(40u) && c.has(9u) && !c.has(8u) && c.e.rlist_hw_err == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1545,6 +1616,7 @@ int main() {
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();
     test_host_connect_request_is_not_lost();
-    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
+    test_rlist_with_a_real_controller();
+    std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D + resolving list) 100%% GREEN!\n");
     return 0;
 }

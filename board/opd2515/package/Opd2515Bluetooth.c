@@ -1975,12 +1975,12 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 uint32_t waitMs = 5u;
                 /* Both directions asleep and nothing else going on in the system: nothing can follow the last packet without a wake byte. */
                 const uint32_t quietMs = (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u && !opd_bt_lerdy_waiting(&gEngine) &&
-                                          !opd_bt_lesec_waiting(&gEngine)) ? opd2515_quiet_delay_ms(1u) : 0u;
+                                          !opd_bt_lesec_waiting(&gEngine) && gEngine.rlist_dirty == 0u) ? opd2515_quiet_delay_ms(1u) : 0u;
                 if (hostTxPaused || deferHostCmd) waitMs = 1u;
                 else if (rfrHeld) waitMs = 2u;
                 else if (quietMs != 0u) waitMs = quietMs;
                 else if (gDevOpen && (uint32_t)(now - gLastActivityMs) < 50u) waitMs = 1u;
-                else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine)) waitMs = 10u;
+                else if (opd_bt_lerdy_waiting(&gEngine) || opd_bt_lesec_waiting(&gEngine) || gEngine.rlist_dirty != 0u) waitMs = 10u;
                 else if (!gDevOpen || (gIbs.on && gIbs.tx == 0u && gIbs.rx == 0u)) {
                     const uint32_t darkMs = opd2515_dark_idle_delay_ms(1u);
                     waitMs = darkMs != 0u ? darkMs : 15u;
@@ -2121,18 +2121,19 @@ static int cmd_bt(const char *line) {
                              gEngine.madv_tx_cmds, gEngine.madv_cc_ok, gEngine.madv_cc_err,
                              gEngine.hw_le_scan_on, gEngine.host_le_scan_on,
                              gEngine.madv_scan_paused, gEngine.host_cmd_inflight_cnt);
-        uint32_t rlistUsed = 0u, rlistInHw = 0u, falUsed = 0u;
+        uint32_t rlistUsed = 0u, rlistInHw = 0u, falUsed = 0u, rlistRefused = 0u;
         for (uint32_t i = 0u; i < OPD_BT_RLIST_MAX; ++i) {
             if (gEngine.rlist[i].used) rlistUsed++;
+            if (gEngine.rlist[i].used && gEngine.rlist[i].refused) rlistRefused++;
             if (gEngine.hw_rlist[i].used) rlistInHw++;
         }
         for (uint32_t i = 0u; i < OPD_BT_FAL_MAX; ++i) {
             if (gEngine.fal[i].used) falUsed++;
         }
-        sm8845_usbcon_printf("[bt] ble_rlist: sup=%u priv=%u cap=%u used=%u inHw=%u fal=%u resOn=%u dirty=%u adds=%u rems=%u hwOk=%u hwErr=%u\r\n",
+        sm8845_usbcon_printf("[bt] ble_rlist: sup=%u priv=%u cap=%u used=%u inHw=%u fal=%u resOn=%u dirty=%u adds=%u rems=%u hwOk=%u hwErr=%u refused=%u retries=%u\r\n",
                              gEngine.rlist_supported, gEngine.privacy_mode_supported, gEngine.hw_rlist_cap,
                              rlistUsed, rlistInHw, falUsed, gEngine.hw_res_en, gEngine.rlist_dirty,
-                             gEngine.rlist_adds, gEngine.rlist_rems, gEngine.rlist_hw_ok, gEngine.rlist_hw_err);
+                             gEngine.rlist_adds, gEngine.rlist_rems, gEngine.rlist_hw_ok, gEngine.rlist_hw_err, rlistRefused, gEngine.rlist_retries);
         return 1;
     } else if (strcmp(arg, "trace") == 0) {
         gTraceMode = gTraceMode ? 0u : 1u;
