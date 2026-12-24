@@ -544,6 +544,8 @@ struct SvoocFsm {
     uint8_t  adjustState;      // 0=idle, 1=0x7f_sent, 2=cmd03_replied (matches oplus_chg_v2 chip+0x161)
     uint8_t  adjustFailCnt;    // retries exhausted / TX_FAIL count (chip+0x162, max 3)
     uint8_t  overCurrStreak;   // consecutive slow ticks where actual/sent > target
+    uint8_t  lowTicks;         // slow ticks at clearly less than the level that is wanted, see kSvoocLowCurrTicks
+    uint8_t  lowAsks;          // times the level was asked for again because of that
     uint8_t  lastCmdHandled;   // previous adapter cmd (for TX_FAIL retry on cmd 0x03)
     uint8_t  errCount;
     uint8_t  replyHead;        // [0x163]: starts 0x1 (SVOOC), falls back 0x6 (VOOC30) -> 0x5 (VOOC20)
@@ -581,6 +583,10 @@ static inline void svoocFsmInit(SvoocFsm &s, uint8_t targetLevel100mA) {
 constexpr uint8_t  kSvoocCurrChangeRetries = 5u;   // oplus_voocphy_set_fastchg_current @ 0x201e18
 constexpr uint8_t  kSvoocMaxAdjustFails    = 3u;   // oplus_voocphy_svooc_commu_with_voocphy chip+0x162
 constexpr uint32_t kSvoocOverCurrMarginMa  = 300u; // expect*100 + 300 mA watchdog @ 0x1ff7a8
+// Seen once, 2026-12-24: 1.5 A for the whole session although no limit was in force; a new session gave 3.6 A. The cause is not known. Two ways
+// lead there: raising the level gave up after kSvoocMaxAdjustFails, or the adapter gives less than it was told. Neither was noticed.
+// So the level is told again every 30 s while there is so little.
+constexpr uint8_t  kSvoocLowCurrTicks      = 75u;  // of 400 ms
 
 static inline void svoocFsmSetTargetCurr(SvoocFsm &s, uint8_t targetLevel100mA) {
     const uint8_t c = (targetLevel100mA < 10u) ? 10u
@@ -619,6 +625,19 @@ static inline bool svoocFsmOnTxFail(SvoocFsm &s) {
 static inline bool svoocFsmPollCurrWatchdog(SvoocFsm &s, uint32_t totalIbusMa, bool *outStuck = nullptr) {
     if (outStuck) *outStuck = false;
     if (s.sentCurrLevel == 0u) return false;
+    if (s.targetCurrLevel >= 15u && totalIbusMa < static_cast<uint32_t>(s.targetCurrLevel) * 60u) {
+        if (++s.lowTicks >= kSvoocLowCurrTicks) {
+            s.lowTicks = 0u;
+            if (s.lowAsks < 255u) s.lowAsks++;
+            s.adjustFailCnt = 0u;
+            s.adjustState = 0u;
+            s.overCurrStreak = 0u;
+            s.currChangeReq = kSvoocCurrChangeRetries;
+            return true;
+        }
+    } else {
+        s.lowTicks = 0u;
+    }
     if (s.currChangeReq > 0u) {
         s.overCurrStreak = 0u;
         return false;

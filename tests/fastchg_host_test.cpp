@@ -293,6 +293,24 @@ static void testSuperVoocCodecAndIdent(void) {
         for (int t = 0; t < 3; ++t) (void)svoocFsmPollCurrWatchdog(fsm, 3500u, &stuck);
     }
     assert(stuck);
+
+    // Far less than wanted: told again every 30 s, also after raising the level was given up. Enough current: left alone.
+    for (int given_up = 0; given_up < 2; ++given_up) {
+        svoocFsmInit(fsm, 61u);
+        fsm.sentCurrLevel = given_up ? 15u : 61u;
+        fsm.adjustFailCnt = given_up ? static_cast<uint8_t>(kSvoocMaxAdjustFails + 1u) : 0u;
+        for (int round = 1; round <= 3; ++round) {
+            for (uint32_t t = 1; t < kSvoocLowCurrTicks; ++t) assert(!svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
+            assert(svoocFsmPollCurrWatchdog(fsm, 1530u, &stuck) && !stuck);
+            assert(fsm.lowAsks == round && fsm.currChangeReq == kSvoocCurrChangeRetries && fsm.adjustFailCnt == 0u);
+            fsm.currChangeReq = 0u;
+            if (given_up) fsm.adjustFailCnt = static_cast<uint8_t>(kSvoocMaxAdjustFails + 1u);
+        }
+    }
+    svoocFsmInit(fsm, 35u);
+    fsm.sentCurrLevel = 35u;
+    for (int t = 0; t < 1000; ++t) assert(!svoocFsmPollCurrWatchdog(fsm, 3600u, &stuck));
+    assert(fsm.lowAsks == 0u);
 }
 
 static void testDualCpAndSafety(void) {

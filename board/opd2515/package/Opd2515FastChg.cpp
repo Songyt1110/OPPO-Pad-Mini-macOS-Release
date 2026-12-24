@@ -357,7 +357,7 @@ void traceAppendLine(const char *fmt, ...) {
 
     // The trace holds about half a minute. What tells why charging changed is also kept in the console log.
     if (strncmp(fmt, "session start", 13) == 0 || strncmp(fmt, "teardown", 8) == 0 || strncmp(fmt, "CABLE", 5) == 0 ||
-        strncmp(fmt, "THERM", 5) == 0) {
+        strncmp(fmt, "THERM", 5) == 0 || strncmp(fmt, "LOW CURRENT", 11) == 0) {
         sm8845_usbcon_printf("[chg] %s", line);
     }
 
@@ -1025,7 +1025,12 @@ void runSvoocSession(uint8_t initLevel) {
             if (gFc.masterCpOn) {
                 const uint32_t totIbPre = gFc.masterAdc.ibusMa + (gFc.slaveCpOn ? gFc.slaveAdc.ibusMa : 0u);
                 bool taperStuck = false;
+                const uint8_t lowAsks = gFc.fsm.lowAsks;
                 if (svoocFsmPollCurrWatchdog(gFc.fsm, totIbPre, &taperStuck)) {
+                    if (gFc.fsm.lowAsks != lowAsks) {
+                        traceAppendLine("LOW CURRENT %umA, wanted %u00mA, last told %u00mA: asked again (#%u)",
+                                        totIbPre, gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.lowAsks);
+                    }
                     traceAppendLine("CURR WDOG rearm 0x7f (sent=%u tgt=%u ib=%umA fail=%u)",
                                     gFc.fsm.sentCurrLevel, gFc.fsm.targetCurrLevel, totIbPre, gFc.fsm.adjustFailCnt);
                 } else if (taperStuck) {
@@ -1801,7 +1806,9 @@ void buildDiagBuf() {
                gFc.masterCpOn ? 1u : 0u, gFc.masterAdc.vbusMv, gFc.masterAdc.ibusMa,
                gFc.slaveCpOn ? 1u : 0u, gFc.slaveAdc.ibusMa,
                gFc.noHsStreak, gFc.ppsFailStreak);
-    diagAppend(&pos, "cable: limit=%u00mA off=%u forgiven=%u\n", gFc.link.cap, gFc.link.off ? 1u : 0u, gFc.link.forgiven ? 1u : 0u);
+    diagAppend(&pos, "cable: limit=%u00mA off=%u forgiven=%u | level: want=%u told=%u adj=%u fail=%u low=%u\n",
+               gFc.link.cap, gFc.link.off ? 1u : 0u, gFc.link.forgiven ? 1u : 0u,
+               gFc.fsm.targetCurrLevel, gFc.fsm.sentCurrLevel, gFc.fsm.adjustState, gFc.fsm.adjustFailCnt, gFc.fsm.lowAsks);
 
     struct PropSpec { uint32_t id; const char *name; };
     static constexpr PropSpec kProps[] = {
