@@ -66,6 +66,17 @@ static int onBattery(void) {
 
 static int console(const char *line) { return sysctlbyname("kern.opd2515.cmd", NULL, NULL, (void *)(uintptr_t)line, strlen(line)); }
 
+// launchd ends this program with SIGTERM: a dimmed screen gets its brightness back first.
+static volatile sig_atomic_t gDimmed;
+static void bye(int sig) {
+    if (gDimmed) console("dpu dim 0");
+    _exit(128 + sig);
+}
+static void dim(int on) {
+    gDimmed = on;
+    console(on ? "dpu dim 1" : "dpu dim 0");
+}
+
 static double upSeconds(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
 // Seconds since the last touch, key or pointer movement; -1 = unknown.
@@ -148,16 +159,17 @@ static int lit(uint32_t *state, double since, int dry) {
     char who[224];
     if (busy(1, who, sizeof(who))) { say("screen stays on", who); return screenWait(was, 15000, state); }
     if (dry) { say("screen would go off", ""); return screenWait(was, 15000, state); }
-    console("dpu dim 1");
+    dim(1);
     const double start = upSeconds();
     while (*state == was && upSeconds() - start < 8) {
         const int rc = screenWait(was, 200, state);
-        if (rc != 0 && errno != EINTR) { console("dpu dim 0"); return rc; }
+        if (rc != 0 && errno != EINTR) { dim(0); return rc; }
         const double now = idleSeconds();
-        if (now >= 0 && now < upSeconds() - start) { console("dpu dim 0"); return 0; }   // somebody is there
+        if (now >= 0 && now < upSeconds() - start) { dim(0); return 0; }   // somebody is there
     }
-    if (*state != was || othersPolicy()) { console("dpu dim 0"); return 0; }
+    if (*state != was || othersPolicy()) { dim(0); return 0; }
     say("screen off", "nobody there");
+    gDimmed = 0;   // the next panel change ends it
     console("btn tap");
     return screenWait(was, 5000, state);
 }
@@ -200,6 +212,8 @@ int main(int argc, char **argv) {
     }
     if (grace < 3 || grace > 3600) grace = 10;
     if (again < 5 || again > 3600) again = 30;
+    signal(SIGTERM, bye);
+    signal(SIGINT, bye);
     if (screenWait(~0u, 1, &state) != 0) { perror("kern.opd2515.screen_wait"); sleep(60); return 1; }
     io_connect_t pm = IOPMFindPowerManagement(MACH_PORT_NULL);
     if (!pm) { fprintf(stderr, "no power management\n"); return 1; }
