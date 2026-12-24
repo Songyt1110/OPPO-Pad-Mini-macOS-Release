@@ -3543,9 +3543,7 @@ void runTfaInit() {
         if (rev == opd2515_tfa9866::kChipRev9866) {
             // Pure TFA9866 (0xf3==0x0000, verified on OPD2515 Boot #60 & Issue #105):
             // Soft-reset preserves factory TFA9866 OTP (AUD 0x02=0x0008 48kHz, 0x5f=0x00c0, 0x76=0xf000).
-            // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S with per-amp L/R RX slot:
-            //   0x34 (Left)  -> 0x22 = 0x0210 (Slot 0)
-            //   0x35 (Right) -> 0x22 = 0x0211 (Slot 1)
+            // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S; 0x34 (left) plays slot 0, 0x35 (right) slot 1.
             opd2515_tfa9866::Tfa9866TdmConfig tdm{};
             if (!opd2515_tfa9866::tdmConfigForAddr(a, &tdm)) {
                 sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 unmapped I2C addr (skipped)\r\n", a);
@@ -3554,12 +3552,12 @@ void runTfaInit() {
             bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u); // soft reset (restores 0xf261 PWDN=1 + factory OTP)
             IODelay(2000);
             bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
-            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // TX slots, 2-slot mode (clears TDMERR)
-            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // RX audio slot mapping (0x34->Slot0, 0x35->Slot1)
+            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // the slot this one plays
+            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // the slot it would send on
             bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu); // clear latched status flags
             bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu); // clear latched interrupts
-            sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm22=0x%04x slot=%u, PWDN)\r\n",
-                                 a, rev & 0xffff, tdm.reg22, tdm.rxSlot);
+            sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm21=0x%04x slot=%u, PWDN)\r\n",
+                                 a, rev & 0xffff, tdm.reg21, tdm.rxSlot);
         } else if ((rev & 0xff) == 0x74 || (rev & 0xff) == 0x78 || (rev & 0xff) == 0x72 || (rev & 0xff) == 0x94) {
             // TFA9874 / TFA9878 / TFA9872 / TFA9894 TFA2-v6 family: safe minimal I2S 48kHz 16-bit stereo init
             bus.write16(a, 0x00u, 0x0002u); // soft reset (I2CR)
