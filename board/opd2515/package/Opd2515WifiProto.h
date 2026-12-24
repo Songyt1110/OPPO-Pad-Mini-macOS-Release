@@ -226,6 +226,7 @@ constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
 // ---- WMI VDEV/PEER parameter IDs & key constants ----
 constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
+constexpr uint32_t kVdevParamListenInterval   = 0x04u; // power save: the radio looks at one beacon in this many
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;

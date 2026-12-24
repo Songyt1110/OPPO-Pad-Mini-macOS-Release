@@ -3566,6 +3566,10 @@ void wifiApplyPostConnectParams() {
     bool kaOk = wifiSetStaKeepalive(30u); // stock wifi_live_state.txt: gStaKeepAlivePeriod=30, Method=1 (NULL)
     // Wave 3A T3.2 E3-verified: auto-enable WCN7750 STA Power Save (200 ms inactivity timeout)
     // to eliminate ~124.5-151.7 mW med / ~274.9-378.1 mW mean lit-idle CAM overhead (runtime override: `s6 wifi ps off`).
+    // With power save on, the radio looks at one beacon in <listen interval>. The association asks for 10, so a packet from outside waited up
+    // to a second. Measured from another computer, same start, back and forth twice, 30 pings each: 10 -> 480-620 ms on average,
+    // 1 -> 85 ms. ColorOS uses 9 only while the whole system is suspended. (Same change as in PR 81 by 459217974.)
+    (void)wmiSetVdevParam(kVdevParamListenInterval, 1u);
     const bool autoPs = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
     bool psOk = autoPs ? wifiSetStaPowersave(true) : false;
     sm8845_usbcon_printf("[wifi] post-connect params: wmm=%u keepalive(30s)=%u ps(auto=%u)=%u\r\n",
