@@ -301,6 +301,14 @@ constexpr uint8_t kScDtVbusOvp        = 0x5au;
 constexpr uint8_t kScDtIbusOcpMaster  = 0x2fu; // 0x20 | 0x0f
 constexpr uint8_t kScDtIbusOcpSlave   = 0x2eu; // 0x20 | 0x0e
 
+// Under-current protection of the master pump: it stops by itself when the current ends, so that the battery does not push it back into the
+// cable. Off only while a session starts, on again above 600 mA with the longest start time, 81.92 s (oplus_ap_voocphy.c:1809-1811,
+// oplus_chg_ufcs.c:4511 and 4528-4531; bits: oplus_hal_sc8547d.c:3287-3322).
+constexpr uint32_t kUcpFromMa = 600u;
+static inline bool ucpDue(bool on, uint32_t ibusMa) { return !on && ibusMa > kUcpFromMa; }
+static inline uint8_t ucpReg05(uint8_t r05, bool on) { return static_cast<uint8_t>(on ? r05 & 0x7fu : r05 | 0x80u); }
+static inline uint8_t ucpReg08(uint8_t r08, bool on) { return static_cast<uint8_t>((r08 & 0x1fu) | (on ? 0xe0u : 0u)); }
+
 // Fault bitmask synthesized from 4 bytes: reg 0x06, 0x09, 0x0d, 0x0f
 enum ScFaultBit : uint32_t {
     kScFaultTsd          = 1u << 0,
@@ -981,39 +989,6 @@ static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
     return (cap != 0u && cap < level) ? cap : level;
 }
 
-// Compensates for the live-observed SOCCP BATTMGR NTC step drop (38.0 -> 30.0 C, -8 C) while
-// external SC8547D charge pumps are actively switching. A real 8152 mAh cell cannot cool by
-// >= 3.0 C in a single poll while charging; track raw + latched offset and reset when CP stops
-// or raw jumps back up.
-struct SvoocTempFilter {
-    int32_t lastRaw;
-    int32_t offset;
-    bool    hasLast;
-};
-
-static inline int32_t svoocFilterTemp(SvoocTempFilter &f, int32_t rawCentiC, bool cpActive) {
-    if (!cpActive) {
-        f.offset = 0;
-        f.lastRaw = rawCentiC;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    if (!f.hasLast) {
-        f.lastRaw = rawCentiC;
-        f.offset = 0;
-        f.hasLast = true;
-        return rawCentiC;
-    }
-    const int32_t delta = rawCentiC - f.lastRaw;
-    if (delta <= -300) {
-        f.offset += -delta;
-    } else if (delta >= 300 && f.offset > 0) {
-        f.offset = (delta >= f.offset) ? 0 : (f.offset - delta);
-    }
-    f.lastRaw = rawCentiC;
-    return rawCentiC + f.offset;
-}
-
 enum SafetyReject : uint8_t {
     kSafeOk = 0,
     kSafeRejectUnplugged,
@@ -1154,18 +1129,64 @@ static constexpr SvoocCurveBand kSvoocCurves[kSvoocBands] = {
     { 4400, 43u, 45u, { 0u, 0u, 0u, 2u,  2u,  2u }, 4140u, 4130u },
 };
 
+// ---- Adapters of other makers over UFCS and PPS ----
+// The same rules with "ufcs_charge_third_strategy" (live.dts:38515-38580) and "pps_charge_third_strategy" (38750-38815): never more than 4 A
+// over UFCS, and the voltages end 60 mV lower. When the last row's voltage is passed, too, the curve is over
+// (oplus_strategy_pps_ufcs_curve_v2.c:781-812). Below 12 C UFCS ends at 4080 mV ("oplus,ufcs_full_cool_sw_vbat_third"), otherwise at 4500
+// ("..._normal_hw_vbat_third"). An OPPO adapter would have to prove itself for more; this driver does not ask it to.
+static constexpr SvoocCurveRow kThirdRows[] = {
+    { 4150u, 29u, 0u }, { 4150u, 25u, 0u }, { 4150u, 20u, 0u }, { 4480u, 17u, 0u }, { 4480u, 15u, 0u }, { 4490u, 10u, 0u },   // cool
+    { 4150u, 37u, 0u }, { 4150u, 35u, 0u }, { 4150u, 30u, 0u }, { 4230u, 29u, 0u }, { 4230u, 25u, 0u }, { 4230u, 20u, 0u },   // little cool
+    { 4480u, 17u, 0u }, { 4480u, 15u, 0u }, { 4490u, 10u, 0u },
+    { 4230u, 50u, 0u }, { 4480u, 45u, 0u }, { 4480u, 40u, 0u }, { 4480u, 35u, 0u }, { 4480u, 30u, 0u }, { 4480u, 29u, 0u },   // 16..35 C
+    { 4480u, 25u, 0u }, { 4480u, 20u, 0u }, { 4480u, 15u, 0u }, { 4490u, 10u, 0u },
+    { 4230u, 50u, 0u }, { 4460u, 45u, 0u }, { 4460u, 40u, 0u }, { 4460u, 35u, 0u }, { 4460u, 30u, 0u }, { 4460u, 29u, 0u },   // 35..44 C
+    { 4460u, 25u, 0u }, { 4460u, 20u, 0u }, { 4460u, 15u, 0u }, { 4470u, 10u, 0u },
+    { 4120u, 20u, 0u }, { 4120u, 15u, 0u }, { 4130u, 10u, 0u },                                                                 // warm
+};
+static constexpr SvoocCurveBand kUfcsCurves[kSvoocBands] = {
+    {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4150u, 4080u },
+    { 1200,  6u, 14u, { 0u, 0u, 0u, 4u, 5u, 7u }, 4520u, 4500u },
+    { 1600, 15u, 24u, { 2u, 2u, 2u, 4u, 6u, 7u }, 4520u, 4500u },
+    { 2100, 15u, 24u, { 2u, 2u, 2u, 4u, 4u, 7u }, 4520u, 4500u },
+    { 3500, 25u, 34u, { 2u, 2u, 2u, 3u, 4u, 6u }, 4520u, 4500u },
+    { 4400, 35u, 37u, { 0u, 0u, 0u, 2u, 2u, 2u }, 4140u, 4130u },
+};
+static constexpr SvoocCurveBand kPpsCurves[kSvoocBands] = {
+    {  500,  0u,  5u, { 0u, 0u, 1u, 4u, 4u, 5u }, 4520u, 4500u },
+    { 1200,  6u, 14u, { 0u, 0u, 0u, 4u, 5u, 7u }, 4520u, 4500u },
+    { 1600, 15u, 24u, { 0u, 0u, 2u, 4u, 6u, 7u }, 4520u, 4500u },
+    { 2100, 15u, 24u, { 0u, 0u, 0u, 4u, 4u, 7u }, 4520u, 4500u },
+    { 3500, 25u, 34u, { 0u, 0u, 0u, 3u, 4u, 6u }, 4520u, 4500u },
+    { 4400, 35u, 37u, { 0u, 0u, 0u, 2u, 2u, 2u }, 4140u, 4130u },
+};
+enum CurveKind : uint8_t { kCurveOwn = 0, kCurveUfcs, kCurvePps };
+// "oplus_spec,ufcs_high_soc_third", last step of "oplus,pps_charge_strategy_soc": above it no session begins.
+constexpr uint32_t kDirectMaxStartSoc = 85u;
+static inline bool directMayStart(uint32_t socPct, bool fast) { return socPct <= (fast ? kFastMaxSocPct : kDirectMaxStartSoc); }
+
 constexpr uint32_t kSvoocCurveTickMs    = 500u;
 constexpr uint32_t kSvoocCurveOverMa    = 1000u;   // TARGET_VOL_OFFSET_THR: with more current than told the voltage says nothing
 constexpr int32_t  kSvoocBandHystCentiC = 100;     // VOOC_TEMP_RANGE_THD
 
 struct SvoocCurveState {
     uint8_t  band;
-    uint8_t  row;        // in kSvoocRows
+    uint8_t  row;        // in kSvoocRows or kThirdRows
     uint8_t  streak;     // readings in a row that say "next row"
     uint8_t  fullStreak;
+    uint8_t  kind;       // CurveKind
+    bool     fast;       // the mode it was chosen for
     uint16_t ticks;      // spent in this row
     uint32_t restMs;
 };
+
+// "Fast" goes by one table of currents for every adapter, the user's wish; it ends at the adapter's own voltages all the same.
+static inline bool curveOwnRows(const SvoocCurveState &st) { return st.fast || st.kind == kCurveOwn; }
+static inline const SvoocCurveBand &curveEnd(const SvoocCurveState &st) {
+    return (st.kind == kCurveUfcs ? kUfcsCurves : st.kind == kCurvePps ? kPpsCurves : kSvoocCurves)[st.band];
+}
+static inline const SvoocCurveBand &curveBand(const SvoocCurveState &st) { return curveOwnRows(st) ? kSvoocCurves[st.band] : curveEnd(st); }
+static inline const SvoocCurveRow &curveRow(const SvoocCurveState &st) { return (curveOwnRows(st) ? kSvoocRows : kThirdRows)[st.row]; }
 
 static inline uint8_t svoocTempBand(int32_t batCentiC) {
     uint8_t b = 0u;
@@ -1173,18 +1194,26 @@ static inline uint8_t svoocTempBand(int32_t batCentiC) {
     return b;
 }
 
-static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return kSvoocRows[st.row].ibusLevel; }
+static inline uint8_t svoocCurveLevel(const SvoocCurveState &st) { return curveRow(st).ibusLevel; }
+
+// Above 44 C the stock system begins, and goes on into that band, only with an empty battery: "oplus_spec,vooc_warm_vol_thr" and "..._soc_thr"
+// (live.dts:24414-24415), "oplus,ufcs_warm_allow_vol/_soc" (38456-38457), the same for PPS (38692-38693).
+constexpr uint32_t kWarmStartMv = 4000u, kWarmStartSoc = 55u;
 
 // Highest level (100 mA) that a session may begin with, 0 = no fast charging now.
-static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, bool fast = false) {
+static inline uint8_t svoocCurveSelect(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, bool fast = false,
+                                       CurveKind kind = kCurveOwn) {
     st = {};
+    st.fast = fast;
+    st.kind = kind;
     if (socPct > chargeMaxSoc(fast) || batCentiC < kSafeMinTempCentiC || batCentiC > kSafeMaxTempCentiC) return 0u;
     st.band = svoocTempBand(batCentiC);
-    const SvoocCurveBand &b = kSvoocCurves[st.band];
-    if (vbatMv > b.fullMv) return 0u;
+    const SvoocCurveBand &b = curveBand(st);
+    if (vbatMv > curveEnd(st).fullMv) return 0u;
+    if (!fast && st.band == kBandWarm && (vbatMv > kWarmStartMv || socPct > kWarmStartSoc)) return 0u;
     const uint8_t s = (socPct <= 20u) ? 0u : (socPct <= 35u) ? 1u : (socPct <= 55u) ? 2u : (socPct <= 75u) ? 3u : (socPct <= 85u) ? 4u : 5u;
     st.row = static_cast<uint8_t>(b.first + (fast ? 0u : b.start[s]));
-    while (st.row < b.last && vbatMv > kSvoocRows[st.row].vbatMv) st.row++;
+    while (st.row < b.last && vbatMv > curveRow(st).vbatMv) st.row++;
     return svoocCurveLevel(st);
 }
 
@@ -1199,18 +1228,22 @@ static inline bool svoocCurveBandLeft(const SvoocCurveState &st, int32_t batCent
 
 // Level for now (100 mA), 0 = full. vbatMv is the gauge's.
 static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint32_t ibusMa, uint32_t dtMs, bool fast = false) {
-    const SvoocCurveBand &b = kSvoocCurves[st.band];
+    const SvoocCurveBand &b = curveBand(st);
     st.restMs += dtMs;
     if (st.restMs < kSvoocCurveTickMs) return svoocCurveLevel(st);
     st.restMs = (st.restMs < 2u * kSvoocCurveTickMs) ? st.restMs - kSvoocCurveTickMs : 0u;
-    if (vbatMv > b.fullOnceMv) return 0u;
-    if (vbatMv > b.fullMv) {
+    if (vbatMv > curveEnd(st).fullOnceMv) return 0u;
+    if (vbatMv > curveEnd(st).fullMv) {
         if (++st.fullStreak > 5u) return 0u;
     } else {
         st.fullStreak = 0u;
     }
-    if (st.row >= b.last) return svoocCurveLevel(st);
-    const SvoocCurveRow &r = kSvoocRows[st.row];
+    const SvoocCurveRow &r = curveRow(st);
+    if (st.row >= b.last) {
+        if (curveOwnRows(st)) return svoocCurveLevel(st);
+        st.streak = vbatMv > r.vbatMv ? static_cast<uint8_t>(st.streak + 1u) : static_cast<uint8_t>(0u);
+        return st.streak > 3u ? static_cast<uint8_t>(0u) : r.ibusLevel;
+    }
     if (st.ticks < 0xffffu) st.ticks++;
     const bool volt = vbatMv > r.vbatMv && ibusMa < static_cast<uint32_t>(r.ibusLevel) * 100u + kSvoocCurveOverMa;
     if (volt || (!fast && r.ticks != 0u && st.ticks >= r.ticks)) {
@@ -1225,19 +1258,59 @@ static inline uint8_t svoocCurveStep(SvoocCurveState &st, uint32_t vbatMv, uint3
     return svoocCurveLevel(st);
 }
 
+// During a session. When the temperature has left the band or the user has changed the mode the curve is chosen again. Above the state of charge
+// up to which a session may begin that never gives more than now.
+static inline uint8_t svoocCurveFollow(SvoocCurveState &st, uint32_t socPct, int32_t batCentiC, uint32_t vbatMv, uint32_t ibusMa, uint32_t dtMs,
+                                       bool fast, CurveKind kind, bool *again) {
+    *again = st.fast != fast || svoocCurveBandLeft(st, batCentiC);
+    if (!*again) return svoocCurveStep(st, vbatMv, ibusMa, dtMs, fast);
+    const uint32_t most = chargeMaxSoc(fast);
+    const uint8_t was = svoocCurveLevel(st);
+    if (svoocCurveSelect(st, socPct > most ? most : socPct, batCentiC, vbatMv, fast, kind) == 0u) return 0u;
+    while (socPct > most && st.row < curveBand(st).last && svoocCurveLevel(st) > was) st.row++;
+    return svoocCurveLevel(st);
+}
+
+// ---- Little current at a high voltage: full ----
+// "strategy_temp_range_t1..t5" of this tablet's device tree (live.dts:24431-24443, the same for UFCS and PPS at 38488-38513): so little into the
+// battery at so much voltage, seven looks in a row, one a second (oplus_strategy_low_curr_full.c:584-600). Without it the pumps go on pressing
+// at 4.5 V until the voltage alone says stop.
+struct LowCurrFull { int16_t fromCentiC; uint16_t maMv[5][2]; };
+constexpr LowCurrFull kLowCurrFull[] = {
+    {  500, { {  400u, 4510u }, {  365u, 4505u }, {  330u, 4490u }, {  295u, 4480u }, {  260u, 4470u } } },
+    { 1200, { { 1009u, 4550u }, {  959u, 4545u }, {  859u, 4530u }, {  759u, 4520u }, {  609u, 4510u } } },
+    { 1600, { { 1926u, 4550u }, { 1876u, 4545u }, { 1776u, 4530u }, { 1676u, 4520u }, { 1526u, 4510u } } },
+    { 3800, { { 2554u, 4546u }, { 2354u, 4543u }, { 1904u, 4505u }, { 1454u, 4488u }, { 1000u, 4471u } } },
+};
+constexpr int32_t  kLowCurrFullToCentiC = 4400;
+constexpr uint32_t kLowCurrFullMs = 7000u;
+
+static inline bool lowCurrentFull(uint32_t &ms, int32_t batCentiC, uint32_t vbatMv, int32_t ibatMa, uint32_t dtMs) {
+    bool low = false;
+    if (batCentiC >= kLowCurrFull[0].fromCentiC && batCentiC < kLowCurrFullToCentiC) {
+        unsigned b = 0u;
+        while (b + 1u < sizeof(kLowCurrFull) / sizeof(kLowCurrFull[0]) && batCentiC >= kLowCurrFull[b + 1u].fromCentiC) b++;
+        for (unsigned i = 0u; i < 5u && !low; ++i) low = ibatMa <= static_cast<int32_t>(kLowCurrFull[b].maMv[i][0]) && vbatMv >= kLowCurrFull[b].maMv[i][1];
+    }
+    ms = low ? ms + (dtMs < 1000u ? dtMs : 1000u) : 0u;
+    return ms >= kLowCurrFullMs;
+}
+
 // Main PMIC buck thermal cap (capture/live.dts:38265-38291, oplus,wired & oplus,comm).
-// Only engages when warm (>=41.0 C) or extreme cold (<0 C), and restores once cooled to <=39.0 C,
-// so cool normal charging (including USB host SDP) is left untouched.
+// The current only when warm (>=41.0 C) or extreme cold (<0 C), restored once cooled to <=39.0 C, so cool normal charging (including USB host
+// SDP) is left untouched. The voltage from 35 C on ("oplus_spec,fv-mv" with "batt-them-thr", live.dts:38283-38288; 2 C back, BATT_TEMP_HYST). The battery driver applies it (Opd2515ChargeGuard.h).
 struct BuckThermalLimit {
     bool    apply; // true = send fccUa & fvMv to SOCCP
     bool    capped;
     int32_t fccUa;
     int32_t fvMv;
+    bool    fvLow; // from 35 C on 4470 instead of 4490 mV, back below 33 C
 };
 
 static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool screenOn,
-                                                       bool currentlyCapped) {
-    BuckThermalLimit lim = {};
+                                                       bool currentlyCapped, bool fvLowNow = false) {
+    const bool fvLow = batCentiC >= (fvLowNow ? 3300 : 3500);
+    BuckThermalLimit lim = { false, false, 3300000, fvLow ? 4470 : 4490, fvLow };
     if (batCentiC < 0 || batCentiC >= 5300) {
         lim.apply = true; lim.capped = true; lim.fccUa = 0; lim.fvMv = 4130;
     } else if (batCentiC >= 4500) {
@@ -1255,9 +1328,7 @@ static inline BuckThermalLimit computeBuckThermalLimit(int32_t batCentiC, bool s
         lim.fvMv = 4470;
     } else if (currentlyCapped && batCentiC <= 3900) {
         // Cooled back down with 2.0 C hysteresis -> restore stock defaults
-        lim.apply = true; lim.capped = false;
-        lim.fccUa = 3300000;
-        lim.fvMv = 4490;
+        lim.apply = true;
     } else if (currentlyCapped) {
         // Hold current cap inside 39..41 C hysteresis band
         lim.apply = false; lim.capped = true;
@@ -1368,23 +1439,18 @@ static inline PdSelection selectBestPdProfile(const uint32_t pdos[kPpsMaxPdos], 
 }
 
 struct PdBuckPlan {
-    bool     enableCharging; // true -> ensure kPropOutputSusp = 1
+    bool     enableCharging;
     uint16_t fixedPdMv;      // 5000, 9000, or 12000
     int32_t  iclUa;          // 1000000..3000000
-    int32_t  fccUa;          // 0..3300000
-    int32_t  fvMv;           // 4130..4490
-};
+};   // the battery's own limits (FCC, FV) are the battery driver's: computeBuckThermalLimit
 
 static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
-                                           bool screenOn, uint32_t armedLevel,
-                                           bool limitPaused) {
+                                           uint32_t armedLevel, bool limitPaused) {
     PdBuckPlan p = {};
     if (limitPaused || batCentiC < 0 || batCentiC >= 5300) {
         p.enableCharging = false;
         p.fixedPdMv = 5000u;
         p.iclUa = 2000000;
-        p.fccUa = 0;
-        p.fvMv = 4130;
         return p;
     }
     p.enableCharging = true;
@@ -1395,25 +1461,11 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
     }
     if (batCentiC >= 4500) {
         p.fixedPdMv = 5000u;
-        p.iclUa = static_cast<int32_t>((iclMa > 2000u ? 2000u : iclMa) * 1000u);
-        p.fccUa = screenOn ? 1000000 : 2000000;
-        p.fvMv = 4130;
-    } else if (batCentiC >= 4300) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 1500000 : 2000000;
-        p.fvMv = 4470;
-    } else if (batCentiC >= 4100) {
-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = screenOn ? 2000000 : 2500000;
-        p.fvMv = 4470;
+        if (iclMa > 2000u) iclMa = 2000u;
     } else {
         p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
-        p.iclUa = static_cast<int32_t>(iclMa * 1000u);
-        p.fccUa = 3300000;
-        p.fvMv = 4490;
     }
+    p.iclUa = static_cast<int32_t>(iclMa * 1000u);
     return p;
 }
 
@@ -1492,6 +1544,37 @@ static inline void ppsRegStep(uint32_t curReqMv, uint32_t totalIbusMa, uint32_t 
     if (outNewReqMv) *outNewReqMv = nextMv;
     if (outNewReqMa) *outNewReqMa = nextMa;
 }
+
+// ---- Too much current with an adapter that is told voltage and current (PPS, UFCS) ----
+// The regulator above takes an answer for granted. An adapter that does not follow keeps its current, and the battery may take more than the
+// stock driver allows: "oplus,ufcs_ibat_over_third" 9400 mA and "oplus,pps_ibat_over_third" 11400 mA of this tablet's device tree, looked at
+// once a second, eight times in a row (oplus_chg_ufcs.c:4521, 4547-4560). Charging "fast" goes past the curves for foreign adapters by the
+// user's wish; there the limit for the maker's own holds, 13600 mA. A battery that is emptied by 3 A while it should charge: the same (4565).
+constexpr int32_t  kUfcsMaxIbatMa      = 9400;
+constexpr int32_t  kPpsMaxIbatMa       = 11400;
+constexpr uint32_t kDirectOverMs       = 8000u;
+constexpr uint32_t kDirectOverMarginMa = 500u;
+
+struct DirectOver { uint32_t busMs, battMs; };
+enum DirectOverWhat : uint8_t { kOverNone = 0, kOverBus, kOverBattery };
+
+static inline int32_t directMaxIbatMa(bool ufcs, bool fast) { return fast ? kSvoocMaxIbatMa : ufcs ? kUfcsMaxIbatMa : kPpsMaxIbatMa; }
+
+static inline DirectOverWhat directOverStep(DirectOver &o, uint32_t ibusMa, uint32_t targetMa, int32_t ibatMa, int32_t maxIbatMa, uint32_t dtMs) {
+    if (dtMs > 1000u) dtMs = 1000u;       // one look counts for a second at most
+    o.busMs  = ibusMa > targetMa + kDirectOverMarginMa ? o.busMs + dtMs : 0u;
+    o.battMs = ibatMa > maxIbatMa || ibatMa < kSvoocMinIbatMa ? o.battMs + dtMs : 0u;
+    return o.battMs >= kDirectOverMs ? kOverBattery : o.busMs >= kDirectOverMs ? kOverBus : kOverNone;
+}
+
+// ---- Who uses the pumps' two wires ----
+// They are driven by hand. A console command in the middle of a session would garble a frame or read away the pump's fault flags.
+enum BusUser : uint32_t { kBusFree = 0u, kBusConsole, kBusSession };
+static inline bool busTake(volatile uint32_t &who, uint32_t user) {
+    uint32_t none = kBusFree;
+    return __atomic_compare_exchange_n(&who, &none, user, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline void busGive(volatile uint32_t &who) { __atomic_store_n(&who, static_cast<uint32_t>(kBusFree), __ATOMIC_RELEASE); }
 
 } // namespace opd2515_fastchg
 

@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Gate C host test (ASan+UBSan) of Opd2515ChargeGuard.h against a charger firmware that loses messages, refuses and restarts.
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
+
+using namespace opd2515_guard;
+using opd2515_watch::kNever;
+
+namespace {
+
+// The firmware's side: its own values after a start, and what it was told.
+struct Firmware {
+    int32_t v[kSettings] = { 4490, 3300000, 1, -1 };
+    int lose = 0;        // so many messages get lost
+    int refuse = 0;      // so many are answered with an error
+    unsigned got = 0u;
+    void restart() { v[kVolt] = 4490; v[kCurr] = 3300000; v[kOutput] = 1; v[kInput] = -1; }
+};
+
+struct Sim {
+    Guard g = {};
+    Firmware fw;
+    Look l = {};
+    uint32_t events = 0u;
+    Sim() {
+        l.now = 1000000u;
+        l.screenOn = true;
+        l.iclUa = -1;
+        l.s.up = l.s.plug = l.s.tempOk = true;
+        l.s.socPct = 50u;
+        l.s.vbatMv = 4000;
+        l.s.centiC = 3000;
+        for (uint32_t &a : l.s.ageMs) a = 100u;
+    }
+    // Every step is one look, 5 s apart as with a charger.
+    void step(uint32_t ms = 5000u) {
+        l.now += ms;
+        l.newTemp = l.s.ageMs[opd2515_watch::kTemp] < ms;
+        l.newCurr = l.s.ageMs[opd2515_watch::kCurr] < ms;
+        events |= guardStep(g, l);
+        for (unsigned i = 0u; i < kSettings; ++i) {
+            if (!guardDue(g, i, l.session, l.now)) continue;
+            keepSent(g.k[i], l.now);
+            fw.got++;
+            if (fw.lose > 0) { fw.lose--; continue; }
+            if (fw.refuse > 0) { fw.refuse--; keepAnswer(g.k[i], 1); continue; }
+            fw.v[i] = g.k[i].want;
+            keepAnswer(g.k[i], 0);
+        }
+    }
+    void steps(unsigned n, uint32_t ms = 5000u) { for (unsigned i = 0u; i < n; ++i) step(ms); }
+};
+
+// The stock tables of this tablet (live.dts, oplus,wired and oplus,comm): from 45 C at most 1 A and 4130 mV, nothing from 53 C on. Neither
+// the fast-charging thread (wall) nor a session is needed for it.
+void testWarmWithoutFastCharging() {
+    Sim s;
+    s.step();
+    assert(s.fw.got == 0u);                    // nothing there, nothing to say
+    s.l.plug = true;                           // a computer's port, or fast charging switched off
+    s.steps(3u);
+    assert(s.fw.v[kCurr] == 3300000 && s.g.k[kCurr].used == false);   // cool: the firmware's own limits stay
+    s.l.s.centiC = 3600;
+    s.step();
+    assert(s.fw.v[kVolt] == 4470 && s.g.k[kCurr].used == false);      // from 35 C on ("oplus_spec,fv-mv", live.dts:38288)
+    s.l.s.centiC = 3400;
+    s.step();
+    assert(s.fw.v[kVolt] == 4470);
+    s.l.s.centiC = 3200;
+    s.step();
+    assert(s.fw.v[kVolt] == 4490);
+    s.l.s.centiC = 4600;
+    s.step();
+    assert(s.fw.v[kVolt] == 4130 && s.fw.v[kCurr] == 1000000);
+    s.l.s.centiC = 5300;
+    s.step();
+    assert(s.fw.v[kCurr] == 0);
+    s.l.s.centiC = 3800;
+    s.step();
+    assert(s.fw.v[kCurr] == 3300000);
+    s.l.s.centiC = -100;
+    s.step();
+    assert(s.fw.v[kCurr] == 0);
+    // The battery is hot already when the plug goes in.
+    Sim p;
+    p.l.s.centiC = 4600;
+    p.l.plug = true;
+    p.step();
+    assert(p.fw.v[kVolt] == 4130 && p.fw.v[kCurr] == 1000000);
+    // Under the pumps the charger is off and its limits are left alone; they are set as soon as the pumps rest.
+    Sim d;
+    d.l.plug = d.l.wall = d.l.session = true;
+    d.l.s.centiC = 4600;
+    d.steps(3u);
+    assert(d.fw.v[kInput] == 0 && d.fw.v[kCurr] == 3300000);
+    d.l.session = false;
+    d.step();
+    assert(d.fw.v[kVolt] == 4130 && d.fw.v[kCurr] == 1000000 && d.fw.v[kInput] == -1);
+}
+
+void testLimitsCountOnlyWhenConfirmed() {
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.fw.lose = 3;                             // the first round is lost
+    s.step();
+    assert(!keepDone(s.g.k[kVolt]));
+    s.step();
+    assert(keepDone(s.g.k[kVolt]) && keepDone(s.g.k[kCurr]) && keepDone(s.g.k[kOutput]));
+    const unsigned before = s.fw.got;
+    s.steps(100u);
+    assert(s.fw.got == before);                // confirmed: not sent again
+    s.l.s.centiC = 4600;
+    s.fw.refuse = 4;                           // refused twice
+    s.step();
+    assert(s.fw.v[kCurr] == 3300000 && !keepDone(s.g.k[kCurr]));
+    s.steps(2u);
+    assert(s.fw.v[kCurr] == 1000000 && s.fw.v[kVolt] == 4130);
+    // A late answer to an older value confirms nothing about the new one.
+    Keep k = {};
+    keepWant(k, 5);
+    keepSent(k, 10u);
+    keepWant(k, 6);
+    keepAnswer(k, 0);
+    assert(!keepDone(k));
+    // The firmware never answers: 5 quick tries, then every 10 s, for as long as there is a charger.
+    Sim n;
+    n.l.plug = true;
+    n.l.atLimit = true;
+    n.fw.lose = 1000000;
+    n.steps(3600u, 100u);                      // six minutes
+    assert(n.fw.got >= 35u && n.fw.got <= 45u);
+    n.l.plug = false;
+    n.steps(3600u, 100u);
+    const unsigned rest = n.fw.got;
+    n.steps(3600u, 100u);
+    assert(n.fw.got == rest);                  // on battery nobody is woken for it
+}
+
+// Finding 8: one lost message and the charge limit was gone for good.
+void testChargeLimitHolds() {
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.steps(3u);
+    s.l.atLimit = true;
+    s.fw.lose = 1;
+    s.step();
+    assert(s.fw.v[kOutput] == 1);
+    s.step();
+    assert(s.fw.v[kOutput] == 0);
+    // The firmware forgets it: the battery is charged against the setting. Seen three times, then sent again.
+    s.fw.restart();
+    s.l.s.ibatMa = 2500;
+    s.steps(4u);
+    assert(s.fw.v[kOutput] == 0 && (s.events & kEvOdd) != 0u);
+    s.l.s.ibatMa = -300;
+    const unsigned got = s.fw.got;
+    s.steps(50u);
+    assert(s.fw.got == got);
+    // The channel comes back after a restart: everything once more, without waiting for the current.
+    s.fw.restart();
+    for (Keep &k : s.g.k) keepAgain(k);
+    s.step();
+    assert(s.fw.v[kOutput] == 0);
+    s.l.atLimit = false;
+    s.step();
+    assert(s.fw.v[kOutput] == 1);
+}
+
+// Finding 8, lower: whoever wants the input back during direct charging does not get it.
+void testInputDuringSession() {
+    Sim s;
+    s.l.plug = s.l.wall = true;
+    s.l.userOff = true;                        // s6 pm battery 1
+    s.step();
+    assert(s.fw.v[kInput] == 0);
+    s.l.session = true;
+    s.l.userOff = false;                       // its guard timer runs out while the pumps work
+    s.steps(20u);
+    assert(s.fw.v[kInput] == 0);
+    s.l.session = false;
+    s.step();
+    assert(s.fw.v[kInput] == -1);
+    s.l.session = true;                        // and the other way round
+    s.step();
+    s.l.userOff = true;
+    s.step();
+    s.l.session = false;
+    s.steps(3u);
+    assert(s.fw.v[kInput] == 0);
+    s.l.userOff = false;
+    s.l.iclUa = 2000000;                       // agreed with a PD charger
+    s.step();
+    assert(s.fw.v[kInput] == 2000000);
+}
+
+void testNoTemperature() {
+    Sim s;
+    s.l.plug = true;
+    s.steps(3u);
+    // Answers stay away for a moment: nothing happens.
+    s.l.s.ageMs[opd2515_watch::kTemp] = 16000u;
+    s.steps(5u);
+    assert(s.events == 0u && s.fw.v[kInput] == -1);
+    s.l.s.ageMs[opd2515_watch::kTemp] = 100u;
+    s.steps(2u);
+    // The thermistor is open: half a minute, then no more charging, told once, and the tablet stays on.
+    s.l.s.tempOk = false;
+    s.steps(6u);
+    assert(s.fw.v[kInput] == -1);
+    s.step();
+    assert(s.events == kEvNoTemp && s.fw.v[kInput] == 0 && s.fw.v[kOutput] == 0 && s.fw.v[kCurr] == 0);
+    s.events = 0u;
+    s.steps(500u);
+    assert(s.events == 0u && s.fw.v[kInput] == 0);
+    // Nearly empty: the charger runs the tablet again, the battery still gets nothing.
+    s.l.s.socPct = 19u;
+    s.step();
+    assert(s.fw.v[kInput] == -1 && s.fw.v[kOutput] == 0 && s.fw.v[kCurr] == 0);
+    s.l.s.socPct = 50u;
+    s.step();
+    // A loose contact: one good reading is not enough.
+    s.l.s.tempOk = true;
+    s.steps(5u);
+    s.l.s.tempOk = false;
+    s.step();
+    s.l.s.tempOk = true;
+    s.steps(12u);
+    assert(s.fw.v[kInput] == 0 && s.events == 0u);
+    s.steps(2u);
+    assert(s.events == kEvTempBack && s.fw.v[kInput] == -1 && s.fw.v[kOutput] == 1);
+    // Before a sleep there is no half minute: nobody would look for the next five.
+    Sim z;
+    z.l.plug = true;
+    z.step();
+    z.l.s.tempOk = false;
+    z.l.sleeping = true;
+    z.step();
+    assert(z.events == kEvNoTemp && z.fw.v[kInput] == 0);
+    // Without a charger a missing sensor changes nothing.
+    Sim n;
+    n.l.s.tempOk = false;
+    n.steps(1000u);
+    assert(n.events == 0u && n.fw.got == 0u);
+}
+
+// OPPO's sys_high_temp_protect: the battery's shutdown at 70 C. By the clock: it used to count the ticks of the governor's thread.
+void testPowerOff() {
+    Sim s;
+    s.l.s.centiC = 7000;
+    s.step(500u);
+    s.step(500u);
+    assert(s.events == 0u);
+    s.step(500u);
+    assert(s.events == kEvPowerOff);
+    // The same reading looked at often is one reading.
+    Sim r;
+    r.l.s.centiC = 7100;
+    r.step(500u);
+    r.l.s.ageMs[opd2515_watch::kTemp] = 600u;
+    r.steps(10u, 500u);
+    assert(r.events == 0u);
+    // It cools down in between, or nobody knows: no shutdown.
+    Sim c;
+    for (int i = 0; i < 50; ++i) { c.l.s.centiC = (i % 3 == 2) ? 6900 : 7100; c.step(500u); }
+    assert(c.events == 0u);
+    Sim u;
+    u.l.plug = true;
+    u.l.s.centiC = 9000;
+    u.l.s.tempOk = false;
+    u.steps(100u);
+    assert((u.events & kEvPowerOff) == 0u && (u.events & kEvNoTemp) != 0u);
+}
+
+void testSleep() {
+    assert(sleepSeconds(0u, 7200u, false) == 7200u);
+    assert(sleepSeconds(0u, 7200u, true) == 300u);
+    assert(sleepSeconds(0u, 0u, true) == 300u && sleepSeconds(0u, 0u, false) == 0u);
+    assert(sleepSeconds(1000u, 7200u, true) == 300u && sleepSeconds(1000u, 7200u, false) == 1000u && sleepSeconds(60u, 7200u, true) == 60u);
+}
+
+} // namespace
+
+int main() {
+    testWarmWithoutFastCharging();
+    testLimitsCountOnlyWhenConfirmed();
+    testChargeLimitHolds();
+    testInputDuringSession();
+    testNoTemperature();
+    testPowerOff();
+    testSleep();
+    printf("charge_guard_host_test: ALL PASSED\n");
+    return 0;
+}

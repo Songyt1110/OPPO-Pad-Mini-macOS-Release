@@ -36,3 +36,10 @@ static inline long opdSetting(const char *text, const char *key, long lo, long h
     }
     return otherwise;
 }
+
+// Must a value be sent? has: what was sent last, or the stock value at the start of the program. taken: the driver took it from this run of the
+// program. settled: the system is up for long enough that the driver may have something else than its own stock value.
+static inline int opdMustSend(long want, long has, int taken, int settled, long stock) {
+    if (want != has) return 1;
+    return !taken && (settled || want != stock);
+}

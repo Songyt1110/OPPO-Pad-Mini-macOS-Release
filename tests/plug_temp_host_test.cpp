@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Gate C host test (ASan+UBSan) of Opd2515PlugTemp.h: the temperature of the USB socket. Expected values: the stock driver's voltage table
+// "855" (op_charge.h:362 con_temp_855, :511 con_volt_855), its own log on this tablet, and "oplus_spec,usbtemp_*" of the device tree
+// (live.dts:38053-38077) as used in oplus_mms_wired.c.
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
+#include "../board/opd2515/package/Opd2515PlugTemp.h"
+#include "../board/opd2515/package/Opd2515PowerProto.h"
+
+using namespace opd2515_plug;
+
+namespace {
+
+// What the converter gives for a voltage at the pin when it measures against the 1.875 V of the pull-up.
+int32_t deciAt(uint32_t mv) {
+    int32_t d = 0;
+    assert(opd2515_power::scaleVadc7ThermDeciC(static_cast<uint16_t>(mv * 0x4000u / 1875u), d));
+    return d;
+}
+
+void testReading() {
+    static const struct { int32_t c; uint16_t mv; } kStock[] = {
+        {0, 1465}, {25, 938}, {30, 829}, {40, 631}, {48, 497}, {54, 412}, {57, 375}, {60, 341}, {65, 290}, {69, 255}, {80, 179}, {100, 96}, {125, 46},
+    };
+    for (const auto &s : kStock) assert(abs(deciAt(s.mv) - s.c * 10) <= (s.c <= 69 ? 5 : 10));   // there a millivolt is nearly a degree
+    // Android on this tablet, 3.8 s after the start: "usbtemp_volt_l[928], usb_temp_l[25], usbtemp_volt_r[929], usb_temp_r[25] temp[250]"
+    assert(deciAt(928) / 10 == 25 && deciAt(929) / 10 == 25);
+    // Channels 0x74b and 0x749: PMIC 7, pins 6 and 18 with the pull-up, 200 us.
+    const uint8_t cur[7] = {};
+    opd2515_power::Adc5Gen3ImmediateCfg cfg = {};
+    opd2515_power::buildAdc5Gen3ImmediateCfg(opd2515_power::kAdc5ChPlugL, cur, cfg);
+    assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x4bu && cfg.regs[6] == 2u);
+    opd2515_power::buildAdc5Gen3ImmediateCfg(opd2515_power::kAdc5ChPlugR, cur, cfg);
+    assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x49u);
+    // Nothing there reads -40 C, a short circuit 127 C.
+    assert(!plausible(deciAt(1870)) && !plausible(deciAt(5)) && plausible(250) && plausible(999) && !plausible(1000));
+}
+
+struct Rig {
+    Plug p = {};
+    Look l = {};
+    Rig(int32_t batt, int32_t ma) {
+        l.now = 1000000u;
+        l.there = l.battKnown = l.ok[0] = l.ok[1] = true;
+        l.battDeciC = batt;
+        l.ibatMa = ma;
+    }
+    uint32_t look(int32_t left, int32_t right, uint32_t ms = 500u) {
+        l.now += ms;
+        l.deciC[0] = left;
+        l.deciC[1] = right;
+        return step(p, l);
+    }
+    uint32_t hold(int32_t left, int32_t right, unsigned n) {
+        uint32_t ev = 0u;
+        for (unsigned i = 0u; i < n; ++i) ev |= look(left, right);
+        return ev;
+    }
+    uint8_t now() const { return cap(p, l.now); }
+};
+
+void testHot() {
+    // 57 C with up to 5 A into the battery, 69 C above; three looks.
+    Rig a(400, 3000);
+    a.hold(350, 350, 4);
+    assert(a.now() == 61u && fine(a.p, a.l.now));
+    // slowly up to 56.9: 12 C over the battery and 54 C mean 3 A at most, but go on
+    uint32_t ev = 0u;
+    for (int32_t t = 350; t <= 569; t += 3) ev |= a.look(t, 350);
+    assert((ev & kEvTrip) == 0u && (ev & kEvCool) != 0u && a.now() == 30u && !fine(a.p, a.l.now));
+    assert(a.look(570, 350) == 0u && a.look(570, 350) == 0u);
+    assert(a.look(570, 350) == kEvTrip && a.now() == 0u);
+
+    Rig b(400, 8000);
+    b.hold(400, 400, 4);
+    ev = 0u;
+    for (int32_t t = 400; t <= 599; t += 2) ev |= b.look(400, t);
+    assert(ev == 0u && b.now() == 61u);            // 57 C is allowed here
+    for (int32_t t = 600; t <= 689; t += 2) ev |= b.look(400, t);
+    assert(ev == kEvCool && b.now() == 30u);       // 20 C over the battery
+    assert(b.hold(400, 690, 2) == 0u && b.look(400, 690) == kEvTrip);
+
+    // One odd reading is nothing.
+    Rig c(300, 3000);
+    c.hold(310, 310, 4);
+    for (int i = 0; i < 20; ++i) { assert(c.look(900, 310) == 0u); assert(c.look(310, 310) == 0u); }
+    assert(c.now() == 61u);
+
+    // A battery above 50 C: 7 C more than it, 12 at high current.
+    Rig d(520, 3000);
+    d.hold(530, 530, 4);
+    assert(d.hold(580, 580, 5) == kEvCool);        // 58 C, but only 6 above the battery
+    assert(d.hold(591, 580, 3) == kEvTrip);
+}
+
+void testRise() {
+    // 3 C within a second and a half and 12 C hotter than the battery: a bad contact long before 57 C.
+    Rig a(300, 3000);
+    a.hold(425, 310, 4);
+    uint32_t ev = a.look(440, 310);
+    ev |= a.look(456, 310);
+    ev |= a.look(470, 310);
+    assert((ev & kEvTrip) != 0u);
+    // The same distance reached slowly only limits the current.
+    Rig b(300, 3000);
+    ev = 0u;
+    for (int32_t t = 310; t <= 440; t += 2) ev |= b.look(t, 310);
+    assert(ev == kEvCool);
+    // At high current the distance has to be 24 C.
+    Rig c(300, 9000);
+    c.hold(425, 310, 4);
+    assert(c.look(440, 310) == 0u && c.look(456, 310) == 0u && c.look(470, 310) == 0u);
+    // A sensor that comes back has not risen from zero.
+    Rig d(200, 3000);
+    d.l.ok[0] = false;
+    d.hold(0, 210, 3);
+    d.l.ok[0] = true;
+    assert((d.hold(330, 210, 2) & kEvTrip) == 0u);
+}
+
+void testCurrentDrops() {
+    // Heated by 9 A to 62 C. When the current falls the limit is not 57 C at once: the plug gets 30 s to cool.
+    Rig a(400, 9000);
+    for (int32_t t = 400; t <= 620; t += 2) (void)a.look(t, t);
+    a.l.ibatMa = 3000;
+    uint32_t ev = 0u;
+    for (int i = 0; i < 50; ++i) ev |= a.look(620 - i, 620 - i);
+    assert((ev & kEvTrip) == 0u);
+    // But not when it gets hotter all the same.
+    Rig b(400, 9000);
+    for (int32_t t = 400; t <= 620; t += 2) (void)b.look(t, t);
+    b.l.ibatMa = 3000;
+    ev = 0u;
+    for (int i = 0; i < 12; ++i) ev |= b.look(620 + 4 * i, 620);
+    assert((ev & kEvTrip) != 0u);
+}
+
+void testBack() {
+    Rig a(350, 3000);
+    (void)a.hold(600, 350, 3);
+    assert(a.now() == 0u);
+    // Cool after a minute, but the stock driver waits five (USBTEMP_CC_RECOVER_INTERVAL).
+    assert(a.hold(400, 350, 590) == 0u && a.now() == 0u);
+    assert(a.hold(400, 350, 20) == kEvBack && a.now() == 61u && !a.p.off);
+    // Still hot a minute after the return to 5 V: the input goes off, and stays off until it is cool.
+    Rig b(350, 3000);
+    (void)b.hold(600, 350, 3);
+    b.l.ibatMa = 500;
+    assert(b.hold(600, 350, 118) == 0u && !b.p.off);
+    assert(b.hold(600, 350, 5) == kEvOff && b.p.off);
+    assert(b.hold(485, 350, 1000) == 0u && b.p.off);            // 48 C or less, 6 C over the battery or less
+    assert(b.hold(410, 350, 3) == kEvBack && !b.p.off);
+    // Pulled out while hot: the next plug has to be seen cool, too, but need not wait five minutes.
+    Rig c(350, 3000);
+    (void)c.hold(600, 350, 3);
+    assert(nearHot(c.p));
+    c.l.there = false;
+    (void)c.look(0, 0);
+    assert(!nearHot(c.p));                                      // nothing to look at
+    c.l.there = true;
+    assert(c.look(600, 350) == 0u && c.now() == 0u);
+    assert(c.hold(380, 350, 3) == kEvBack && c.now() == 61u);
+}
+
+void testUnread() {
+    // Nobody knows the temperature: 3 A at most, and not "fine" (which the 480 mOhm cable needs).
+    Rig a(300, 3000);
+    a.l.ok[0] = a.l.ok[1] = false;
+    assert(a.hold(0, 0, 10) == 0u && a.now() == 30u && !fine(a.p, a.l.now));
+    a.l.ok[1] = true;
+    assert(a.hold(0, 310, 10) == 0u && a.now() == 30u);         // one contact is not enough
+    assert(a.hold(0, 580, 3) != 0u && a.now() == 0u);           // but it can be hot
+    Rig b(300, 3000);
+    (void)b.hold(310, 310, 3);
+    b.l.ok[0] = b.l.ok[1] = false;
+    assert(b.hold(0, 0, 6) == 0u && b.now() == 61u);            // three seconds
+    assert(b.hold(0, 0, 1) == 0u && b.now() == 30u);
+}
+
+void testAdapterAndInput() {
+    uint8_t n = 0u;
+    assert(!adapterHot(n, 57, 3000) && !adapterHot(n, 57, 3000) && adapterHot(n, 57, 3000));
+    n = 0u;
+    for (int i = 0; i < 9; ++i) assert(!adapterHot(n, -50, 3000) && !adapterHot(n, 68, 8000) && !adapterHot(n, 56, 3000));
+    // The guard takes the input away.
+    opd2515_guard::Guard g = {};
+    opd2515_guard::Look l = {};
+    l.now = 5000u;
+    l.plug = l.plugOff = true;
+    l.iclUa = kHotIclUa;
+    l.s.up = l.s.tempOk = true;
+    l.s.centiC = 3000;
+    l.s.socPct = 10u;
+    (void)opd2515_guard::guardStep(g, l);
+    assert(g.k[opd2515_guard::kInput].want == 0);
+    l.plugOff = false;
+    (void)opd2515_guard::guardStep(g, l);
+    assert(g.k[opd2515_guard::kInput].want == 1000000);
+}
+
+} // namespace
+
+int main() {
+    testReading();
+    testHot();
+    testRise();
+    testCurrentDrops();
+    testBack();
+    testUnread();
+    testAdapterAndInput();
+    printf("plug_temp_host_test: ALL PASSED\n");
+    return 0;
+}

@@ -821,6 +821,19 @@ extern "C" int opd2515_spmi_adc5_read_shell_ntc(int32_t *outBoardDeciC,
     return (mask != 0u) ? 0 : ((rcB != 0) ? rcB : rcO);
 }
 
+// The USB socket's two contacts. Bit 0 = left, bit 1 = right was read.
+extern "C" uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[2]) {
+    uint32_t mask = 0u;
+    if (!adcTryLock()) return 0u;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        uint16_t raw = 0u;
+        if (adcReadChannelLocked(i == 0u ? opd2515_power::kAdc5ChPlugL : opd2515_power::kAdc5ChPlugR, &raw, &outDeciC[i]) == 0) mask |= 1u << i;
+    }
+    if (mask == 3u) gAdc.okCount++; else gAdc.errCount++;
+    adcUnlock();
+    return mask;
+}
+
 extern "C" void opd2515_spmi_dump_thermal_ntc_live(void) {
     if (!adcTryLock()) {
         sm8845_usbcon_printf("\r\n[ntc-live] adc-sdam0 busy\r\n");
@@ -841,6 +854,8 @@ extern "C" void opd2515_spmi_dump_thermal_ntc_live(void) {
         { "sys-therm-3",   opd2515_power::kAdc5ChSysTherm3 },
         { "wlan_ntc_usr",  opd2515_power::kAdc5ChWlanNtc   },
         { "sys-therm-8",   opd2515_power::kAdc5ChSysTherm8 },
+        { "usb plug left", opd2515_power::kAdc5ChPlugL     },
+        { "usb plug right", opd2515_power::kAdc5ChPlugR    },
     };
     for (unsigned i = 0u; i < sizeof(kChs) / sizeof(kChs[0]); ++i) {
         uint16_t raw = 0u;

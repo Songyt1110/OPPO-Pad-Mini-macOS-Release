@@ -193,12 +193,31 @@ static void testThermalProtectionAndShellGears() {
     for (int i = 0; i < 7; ++i) assert(sd.stepDie(1200) == 0u);
     assert(sd.stepDie(1200) == 1u);                             // 8th consecutive tick (96 ms) -> latched die shutdown!
 
-    ThermalShutdownTracker sdBat = {};
-    sdBat.init();
-    assert(sdBat.stepBattery(7000, true) == 0u);                // 1st reading -> not yet
-    assert(sdBat.stepBattery(6900, true) == 0u);                // cooled -> reset
-    assert(sdBat.stepBattery(7050, true) == 0u);
-    assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
+    // A new start of the governor keeps the user's threshold; it used to go back to 120 C while the settings page showed 110.
+    sd.dieThresholdDeciC = dieOffDeciC(110u);
+    sd.init();
+    assert(sd.latchedReason == 0u);
+    for (int i = 0; i < 7; ++i) assert(sd.stepDie(1100) == 0u);
+    assert(sd.stepDie(1100) == 1u);
+
+    // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it.
+    ThermalBlind b = {};
+    assert(b.step(650, 12u) == ThermalBlind::kSees);
+    uint32_t slowAt = 0u, offAt = 0u;
+    for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
+        const uint8_t s = b.step(kTsensInvalidDeciC, 12u);
+        if (s == ThermalBlind::kSlow && slowAt == 0u) slowAt = ms;
+        if (s == ThermalBlind::kOff) offAt = ms;
+    }
+    assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u);
+    assert(b.step(650, 12u) == ThermalBlind::kSees && b.step(kTsensInvalidDeciC, 12u) == ThermalBlind::kSees);
+    assert(b.step(kTsensInvalidDeciC, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
+
+    // 6. The hardware limiter counts as set when the firmware says the same for both groups of cores.
+    const uint32_t both[2] = { 95000u, 95000u }, one[2] = { 95000u, 105000u }, none[2] = { 0u, 0u };
+    assert(wallNext(both, 95u, 1u) == kWallDone && wallNext(both, 90u, 1u) == kWallAgain);
+    assert(wallNext(one, 95u, 1u) == kWallAgain && wallNext(none, 95u, 59u) == kWallAgain && wallNext(none, 95u, 60u) == kWallGiveUp);
 }
 
 static void testCpuGovernorAndBoost() {
@@ -994,6 +1013,13 @@ static void testTunes() {
     assert(p.dieHotDeciC == 1040 && p.dieTripDeciC[0] > p.dieHotDeciC && p.dieTripDeciC[0] < p.dieTripDeciC[1] && p.dieTripDeciC[1] < p.dieTripDeciC[2]);
     assert(p.dieTripDeciC[2] < dieOffDeciC(kDieOffMinC));          // braking always comes before the shutdown, however it is set
     assert(caseOffsetDeciC(b, 0u) == b.shellOffsetDeciC && caseOffsetDeciC(b, 5u) == b.shellOffsetDeciC - 50 && caseOffsetDeciC(b, 6u) == b.shellOffsetDeciC);
+    // Charging: 41 C at the case is the first step down in every profile and with every setting.
+    for (uint8_t prof = 0u; prof <= kThermalProfileFree; ++prof) {
+        const ThermalPolicyParams &any = thermalPolicyParams(prof);
+        assert(shellGearPressure(shellGearStep(-1, 410 + caseChargeOffsetDeciC(any))) == 1u);
+        assert(shellGearPressure(shellGearStep(-1, 450 + caseChargeOffsetDeciC(any))) == 2u);
+    }
+    assert(shellGearPressure(shellGearStep(-1, 450 + caseOffsetDeciC(b, 5u))) == 0u);      // what the processor gets with "case.more 5"
     // Shutdown: 110..125 C, everything else is the stock 120 C, and never as high as the sensors' own power-off at 130 C.
     assert(dieOffDeciC(0u) == 1200 && dieOffDeciC(109u) == 1200 && dieOffDeciC(110u) == 1100 && dieOffDeciC(125u) == 1250);
     assert(dieOffDeciC(126u) == 1200 && dieOffDeciC(150u) == 1200);
@@ -1211,11 +1237,87 @@ static void testPlug() {
     while (b.retryPending) { b.req.cancelTimeout(); b.handleTimeout(); }
     assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
 }
+
+// What fast charging decides by: read often enough, dated, and gone together with the channel.
+static void testFreshness() {
+    using namespace opd2515_watch;
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.clockMs = 1000;
+    b.setChannelUp(true);
+    b.pumpsOn = 0u;
+    int32_t temp = 3800, oem = 3800;
+    int lose = -1;                       // this property gets no answer
+    unsigned asked[kPollCount] = {};
+    auto run = [&] {
+        while (b.inFlight) {
+            const unsigned i = b.cursor;
+            asked[i]++;
+            b.req.cancelTimeout();
+            if (static_cast<int>(i) == lose) { b.clockMs += kReqTimeoutMs; b.handleTimeout(); continue; }
+            b.clockMs += 3;
+            b.inFlight = false;
+            b.storeSample(i, i == kIdxSoc ? 5000 : i == kIdxVolt ? 4000000 : i == kIdxCurr ? -9000000 : i == kIdxTemp ? temp : i == kIdxOemTemp ? oem : 1);
+            b.cursor++;
+            b.pumpNext();
+        }
+    };
+    auto tick = [&] { b.clockMs += b.refreshPeriod(); b.beginCycle(b.refreshMask()); run(); };
+    auto fault = [&] { Opd2515BatteryTelemetry t = {}; b.getTelemetry(&t); return judge(t.watch); };
+    run();
+    assert(fault() == kFine);
+    b.wasOnline = true;
+    b.fcWatch = 1u;                      // a wall charger is there
+    // Every value within a second and a half, in every round for ten minutes: a poll gap never ends a session.
+    for (int i = 0; i < 1200; ++i) {
+        b.clockMs += b.refreshPeriod();
+        Opd2515BatteryTelemetry t = {};
+        b.getTelemetry(&t);
+        for (uint32_t a : t.watch.ageMs) assert(a <= 600u);
+        assert(judge(t.watch) == kFine && t.watch.socPct == 50u && t.watch.vbatMv == 4000 && t.watch.ibatMa == 9000 && t.watch.centiC == 3800);
+        b.beginCycle(b.refreshMask());
+        run();
+    }
+    // One lost answer in every round: old, not wrong; the value stays the last good one.
+    lose = static_cast<int>(kIdxSoc);
+    tick(); tick();
+    Opd2515BatteryTelemetry t = {};
+    b.getTelemetry(&t);
+    assert(t.socPct == 50u && judge(t.watch) == kFine);
+    tick(); tick();
+    assert(fault() == kOldSoc);
+    lose = -1;
+    tick();
+    assert(fault() == kFine);
+    // The thermistor comes loose while the pumps run, seen through the driver's own path.
+    b.pumpsOn = 1u;
+    temp = oem = 3000;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kFine && t.watch.centiC == 3800 && t.batCentiC == 3000);
+    temp = oem = -3000;
+    tick();
+    assert(fault() == kOddTemp);
+    temp = oem = 3800;
+    b.pumpsOn = 0u;
+    tick();
+    assert(fault() == kFine);
+    // The charger's processor restarts: the values from before are nobody's battery.
+    b.setChannelUp(false);
+    b.getTelemetry(&t);
+    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel);
+    b.setChannelUp(true);
+    b.req.cancelTimeout();
+    assert(fault() == kOldSoc);          // up again and nothing read yet
+    run();
+    assert(fault() == kFine);
+}
 } // namespace battery_test
 
 int main() {
     battery_test::testPoll();
     battery_test::testPlug();
+    battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);

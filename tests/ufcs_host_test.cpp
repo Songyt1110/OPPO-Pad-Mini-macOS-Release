@@ -113,27 +113,47 @@ static void testModeAndCable() {
     // measured on 2026-12-24 with a cable the adapter called bad: 9.44 V there, 8.505 V here, 1.917 A = 487 mOhm
     Impedance bad;
     for (int i = 0; i < 9; ++i) assert(!bad.add(9440, 8505, 1917));
-    assert(bad.add(9440, 8505, 1917) && bad.mohm == 487 && !bad.worse() && bad.limitMa() == 1700);
+    assert(bad.add(9440, 8505, 1917) && bad.mohm == 487 && !bad.worse() && bad.limitMa(true) == 1700);
+    assert(bad.limitMa(false) == 0);      // nobody knows how warm the socket is: the stock's step, <480 0> (live.dts:38653)
     // the same cable with a plug that heats up: 1.2 V over 1.6 A = 750 mOhm
     for (int i = 0; i < 9; ++i) assert(!bad.add(9640, 8440, 1600));
-    assert(bad.add(9640, 8440, 1600) && bad.mohm == 750 && bad.worse() && bad.limitMa() == 0);
+    assert(bad.add(9640, 8440, 1600) && bad.mohm == 750 && bad.worse() && bad.limitMa(true) == 0);
     // Averages as measured one after the other with that cable, at the 480 step: the current does not go up and down with them.
     Impedance edge;
     const uint32_t seen[] = {477, 480, 473, 479, 481, 471, 478}, want[] = {2000, 1700, 1700, 1700, 1700, 1700, 1700};
     for (int k = 0; k < 7; ++k) {
         for (int i = 0; i < 10; ++i) (void)edge.add(8400 + seen[k] * 2, 8400, 2000);
-        assert(edge.mohm == seen[k] && edge.limitMa() == want[k]);
+        assert(edge.mohm == seen[k] && edge.limitMa(true) == want[k]);
     }
     for (int i = 0; i < 10; ++i) (void)edge.add(8400 + 455 * 2, 8400, 2000);
-    assert(edge.limitMa() == 2000);
+    assert(edge.limitMa(false) == 2000);
     // a good way that goes from 100 to 200 is still a good way
     Impedance ok;
     for (int i = 0; i < 10; ++i) (void)ok.add(8700, 8500, 2000);
     for (int i = 0; i < 10; ++i) (void)ok.add(8900, 8500, 2000);
-    assert(ok.first == 100 && ok.mohm == 200 && !ok.worse() && ok.limitMa() == 5000);
+    assert(ok.first == 100 && ok.mohm == 200 && !ok.worse() && ok.limitMa(false) == 5000);
+}
+
+// No charging without the adapter's watchdog, no ordinary charging before 5 V is back.
+static void testWatchdogAndBack() {
+    Msg m = {};
+    m.type = kTypeCtrl;
+    m.command = kAccept;
+    assert(watchdogAnswer(m) == 1);
+    m.command = kPing;
+    assert(watchdogAnswer(m) == 0);
+    const uint8_t no[] = {0x42, 0x09, 0x09, 0x04, 0x05, 0x01, 0x02, 0x04};
+    assert(parse(no, sizeof(no), m) && watchdogAnswer(m) == -1);
+
+    assert(backStep(5050, 0, false) == kBackThere && backStep(0, 0, false) == kBackThere && backStep(5599, 9999, true) == kBackThere);
+    // 9 V, and a pump that says nothing, are not 5 V
+    assert(backStep(9000, 999, false) == kBackWait && backStep(kBackUnread, 999, false) == kBackWait);
+    assert(backStep(9000, 1000, false) == kBackReset && backStep(9000, 1050, true) == kBackWait && backStep(kBackUnread, 1000, false) == kBackReset);
+    assert(backStep(9000, 2999, true) == kBackWait && backStep(9000, 3000, true) == kBackGiveUp);
 }
 
 int main() {
+    testWatchdogAndBack();
     assert(flagWord(0x40, 0x01, 0x80) == (kFlagHandshakeOk | kFlagHardReset | kFlagConflict));
     testBuild();
     testParse();

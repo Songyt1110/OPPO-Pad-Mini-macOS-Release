@@ -334,7 +334,8 @@ static void testDualCpAndSafety(void) {
         { 40u, 3600, 4545u, 15u }, { 40u, 3000, 4545u, 10u }, { 40u, 3000, 4555u, 0u },
         { 55u, 3600, 4100u, 61u }, { 56u, 3600, 4100u, 35u }, { 70u, 3000, 4050u, 30u }, { 80u, 3000, 4100u, 30u }, { 80u, 3600, 4100u, 30u },
         { 88u, 3000, 4100u, 20u }, { 88u, 3600, 4100u, 25u }, { 90u, 3000, 4000u, 20u }, { 91u, 3000, 4000u, 0u },
-        { 30u, 4200, 4000u, 61u }, { 30u, 4450, 4000u, 20u }, { 60u, 4450, 4000u, 10u }, { 30u, 4450, 4135u, 0u },
+        { 30u, 4200, 4000u, 61u }, { 30u, 4450, 4000u, 20u }, { 55u, 4450, 4000u, 20u },
+        { 56u, 4450, 4000u, 0u }, { 30u, 4450, 4001u, 0u },   // "oplus_spec,vooc_warm_soc_thr" = 55, "..._vol_thr" = 4000 (live.dts:24414-24415)
         { 30u,  800, 3900u, 29u }, { 45u,  800, 3900u, 25u }, { 60u,  800, 3900u, 15u }, { 30u, 1400, 3900u, 37u }, { 70u, 1400, 3900u, 25u },
         { 30u, 1800, 3900u, 61u }, { 45u, 1800, 3900u, 40u }, { 80u, 1800, 3900u, 25u }, { 30u, 400, 3900u, 0u }, { 30u, 4600, 3900u, 0u },
     };
@@ -420,6 +421,7 @@ static void testThermalCgclTimeCurveAndBuck(void) {
         for (int32_t t = 500; t <= 4500; t += 100)
             for (uint32_t mv = 3300u; mv <= 4560u; mv += 5u) {
                 const uint8_t f = svoocCurveSelect(fast, 50u, t, mv, true), s0 = svoocCurveSelect(stock, 10u, t, mv);
+                if (t >= 4400 && mv > 4000u) { assert(s0 == 0u && f <= 20u); continue; }   // the stock driver does not begin there
                 assert(f == s0);   // what the stock driver gives an empty battery at this voltage
             }
         assert(svoocCurveSelect(fast, 40u, 2500, 4000u, true) == 61u);
@@ -454,18 +456,13 @@ static void testThermalCgclTimeCurveAndBuck(void) {
     auto b3 = computeBuckThermalLimit(4000, true, true);
     assert(!b3.apply && b3.capped); // 39..41 C hold hysteresis
     auto b4 = computeBuckThermalLimit(3900, true, true);
-    assert(b4.apply && !b4.capped && b4.fvMv == 4490 && b4.fccUa == 3300000);
+    assert(b4.apply && !b4.capped && b4.fvMv == 4470 && b4.fccUa == 3300000);
+    // "batt-them-thr" ... 350 450 530, "fv-mv" ... 4490 4470 4130 4130 (live.dts:38283-38288); 2 C back
+    assert(computeBuckThermalLimit(3499, true, false).fvMv == 4490 && computeBuckThermalLimit(3500, true, false).fvMv == 4470);
+    assert(computeBuckThermalLimit(3300, true, false, true).fvMv == 4470 && computeBuckThermalLimit(3299, true, false, true).fvMv == 4490);
+    assert(!computeBuckThermalLimit(3600, true, false).apply && computeBuckThermalLimit(3600, true, false).fvLow);
     auto b5 = computeBuckThermalLimit(5300, true, true);
     assert(b5.apply && b5.capped && b5.fccUa == 0 && b5.fvMv == 4130);
-
-    // CP-on NTC step-drop filter (live Boot finding: 38.0 -> 30.0 C on CHG_EN=1, 30.0 -> 37.0 C on CHG_EN=0)
-    SvoocTempFilter tf = {};
-    assert(svoocFilterTemp(tf, 3800, false) == 3800 && tf.offset == 0);
-    assert(svoocFilterTemp(tf, 3000, true)  == 3800 && tf.offset == 800); // latches -8 C shift
-    assert(svoocFilterTemp(tf, 3100, true)  == 3900 && tf.offset == 800); // tracks +1 C real warming
-    assert(svoocFilterTemp(tf, 3200, true)  == 4000 && tf.offset == 800); // tracks +2 C real warming
-    assert(svoocFilterTemp(tf, 3700, true)  == 4000 && tf.offset == 300); // partial snap-back reduces offset
-    assert(svoocFilterTemp(tf, 3700, false) == 3700 && tf.offset == 0);   // CP off resets offset
 }
 
 static void testUsbPdAndPpsPolicy(void) {
@@ -514,18 +511,18 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
 
     // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
-    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
+    const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, 61u, false);
     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
-           pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
-    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
+           pCool.iclUa == 3000000);
+    const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, 15u, false);
     assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
-    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
-    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u && pWarm.fccUa == 2000000 && pWarm.fvMv == 4470);
-    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, true, 61u, false);
-    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.fccUa == 1000000 && pHot.fvMv == 4130);
-    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, true, 61u, true);
-    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u && pLim.fccUa == 0);
-    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, true, 0u, false);
+    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, 61u, false);
+    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u);
+    const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, 61u, false);
+    assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.iclUa == 2000000);
+    const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, 61u, true);
+    assert(!pLim.enableCharging && pLim.fixedPdMv == 5000u);
+    const PdBuckPlan pOff = computePdBuckPlan(s1, 2300, 0u, false);
     assert(pOff.enableCharging && pOff.fixedPdMv == 5000u);
 
     // 6. PPS pre-positioning & closed-loop voltage-step regulation
@@ -564,6 +561,41 @@ static void testUsbPdAndPpsPolicy(void) {
     assert(!ppsHandoffAllows(hg, 4280u, 82u)); // SOC still >= 80% -> stays latched
     assert(!ppsHandoffAllows(hg, 4350u, 75u)); // VBAT still > 4300mV -> stays latched
     assert(ppsHandoffAllows(hg, 4300u, 79u) && !hg.latched); // real discharge -> re-allows PPS
+}
+
+// oplus_chg_ufcs.c:4512-4570 with this tablet's device tree: over the limit eight times in a row, once a second, ends it.
+static void testDirectOver(void) {
+    assert(directMaxIbatMa(true, false) == 0x24b8);    // live.dts "oplus,ufcs_ibat_over_third"
+    assert(directMaxIbatMa(false, false) == 0x2c88);   // "oplus,pps_ibat_over_third"
+    assert(directMaxIbatMa(true, true) == 13600 && directMaxIbatMa(false, true) == 13600);   // "..._over_oplus"
+
+    // An adapter that keeps 4 A although told 2.
+    DirectOver o = {};
+    unsigned n = 0u;
+    while (directOverStep(o, 4000u, 2000u, 7000, 9400, 250u) == kOverNone) assert(++n < 100u);
+    assert(n == 31u);                                  // the 32nd quarter of a second
+    // The current comes down after a lower target: no reason to end.
+    o = {};
+    for (unsigned i = 0u; i < 400u; ++i) assert(directOverStep(o, i < 20u ? 4800u - i * 200u : 1100u, 1000u, 2000, 9400, 250u) == kOverNone);
+    // Battery current.
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverNone);
+    assert(directOverStep(o, 4000u, 4000u, 9401, 9400, 1000u) == kOverBattery);
+    o = {};
+    for (n = 0u; n < 100u; ++n) assert(directOverStep(o, 4000u, 4000u, n % 8u == 7u ? 9400 : 9500, 9400, 1000u) == kOverNone);
+    // It empties while it should charge (UFCS_IBAT_LOW_MIN_SINGLE).
+    o = {};
+    for (n = 0u; n < 7u; ++n) assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverNone);
+    assert(directOverStep(o, 1000u, 4000u, -3100, 9400, 5000u) == kOverBattery);
+}
+
+static void testBusUser(void) {
+    volatile uint32_t who = kBusFree;
+    assert(busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusConsole) && !busTake(who, kBusSession) && !busTake(who, kBusConsole));
+    busGive(who);
+    assert(busTake(who, kBusSession));
 }
 
 static void testSvoocKeep(void) {
@@ -647,7 +679,125 @@ static void testSvoocDamagedFrames(void) {
     assert(rx(f, 0x82u).abortSession);
 }
 
+// Adapters of other makers: "ufcs_charge_third_strategy" (live.dts:38515-38580), "pps_charge_third_strategy" (38750-38815).
+static void testThirdPartyCurves(void) {
+    SvoocCurveState c;
+    struct { uint32_t soc; int32_t t; uint32_t mv; uint8_t ufcs, pps; } kStart[] = {
+        { 20u,  800, 3900u, 29u, 29u }, { 50u,  800, 3900u, 25u, 25u }, { 60u,  800, 4000u, 15u, 15u },
+        { 50u, 1400, 3900u, 37u, 37u }, { 70u, 1400, 3900u, 25u, 25u }, { 80u, 1400, 4200u, 20u, 20u },
+        { 20u, 1800, 3900u, 40u, 50u }, { 50u, 1800, 3900u, 40u, 40u }, { 60u, 1800, 3900u, 30u, 30u }, { 80u, 1800, 3900u, 25u, 25u },
+        { 20u, 3000, 3900u, 40u, 50u }, { 50u, 3000, 4231u, 40u, 45u }, { 60u, 3000, 3900u, 30u, 30u }, { 80u, 3000, 4481u, 10u, 10u },
+        { 20u, 4000, 3900u, 40u, 50u }, { 50u, 4000, 4231u, 40u, 45u }, { 60u, 4000, 3900u, 35u, 35u }, { 80u, 4000, 4461u, 10u, 10u },
+        { 20u, 4450, 4000u, 20u, 20u }, { 55u, 4450, 4000u, 20u, 20u }, { 56u, 4450, 4000u, 0u, 0u }, { 20u, 4450, 4001u, 0u, 0u },
+        { 20u, 3000, 4501u, 0u, 0u },
+        { 20u,  800, 4081u, 0u, 29u },      // "oplus,ufcs_full_cool_sw_vbat_third" = 4080; PPS has 4490 there
+    };
+    for (const auto &k : kStart) {
+        assert(svoocCurveSelect(c, k.soc, k.t, k.mv, false, kCurveUfcs) == k.ufcs);
+        assert(svoocCurveSelect(c, k.soc, k.t, k.mv, false, kCurvePps) == k.pps);
+    }
+    for (uint8_t b = 0u; b < kSvoocBands; ++b) {
+        for (const SvoocCurveBand *t : { &kUfcsCurves[b], &kPpsCurves[b] }) {
+            assert(t->fromCentiC == kSvoocCurves[b].fromCentiC && t->last < sizeof(kThirdRows) / sizeof(kThirdRows[0]));
+            for (uint8_t i : t->start) assert(t->first + i <= t->last);
+            for (uint8_t r = t->first; r < t->last; ++r) assert(kThirdRows[r].ibusLevel > kThirdRows[r + 1u].ibusLevel && kThirdRows[r].vbatMv <= kThirdRows[r + 1u].vbatMv);
+            assert(t->fullMv <= 4500u);     // "oplus,ufcs_full_normal_hw_vbat_third"
+        }
+    }
+    // A session that gets into the warm band goes on only with an empty battery
+    bool again = false;
+    assert(svoocCurveSelect(c, 50u, 4300, 3950u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 4410, 3950u, 3000u, 500u, false, kCurveUfcs, &again) == 20u && again);
+    assert(svoocCurveSelect(c, 50u, 4300, 4050u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 4410, 4050u, 3000u, 500u, false, kCurveUfcs, &again) == 0u && again);
+    // Never above 4 A over UFCS, whatever happens to the battery
+    for (uint32_t soc = 0u; soc <= 90u; ++soc)
+        for (int32_t t = 500; t <= 4500; t += 50)
+            for (uint32_t mv = 3400u; mv <= 4500u; mv += 20u) assert(svoocCurveSelect(c, soc, t, mv, false, kCurveUfcs) <= 40u);
+    // The last row's voltage passed for more than 2.5 s ends it; six above 4500 mV and one above 4520 mV do so in any row
+    assert(svoocCurveSelect(c, 80u, 4000, 4465u, false, kCurveUfcs) == 10u);
+    for (int i = 0; i < 50; ++i) assert(svoocCurveStep(c, 4470u, 1000u, 500u) == 10u);
+    int n = 0;
+    while (svoocCurveStep(c, 4471u, 1000u, 500u) != 0u) n++;
+    assert(n == 3);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurveUfcs) == 40u);
+    n = 0;
+    while (svoocCurveStep(c, 4501u, 5500u, 500u) != 0u) n++;
+    assert(n == 5);
+    assert(svoocCurveSelect(c, 30u, 3000, 4000u, false, kCurvePps) == 50u && svoocCurveStep(c, 4521u, 5500u, 500u) == 0u);
+    // A cool battery over UFCS: six times above 4080 mV (oplus_chg_ufcs.c:4266)
+    assert(svoocCurveSelect(c, 20u, 800, 4000u, false, kCurveUfcs) == 29u);
+    n = 0;
+    while (svoocCurveStep(c, 4090u, 2900u, 500u) != 0u) n++;
+    assert(n == 5);
+    // "Fast" keeps its currents, not other end voltages
+    assert(svoocCurveSelect(c, 60u, 2500, 4000u, true, kCurveUfcs) == 61u);
+    n = 0;
+    while (svoocCurveStep(c, 4501u, 5500u, 500u, true) != 0u) n++;
+    assert(n == 5 && svoocCurveSelect(c, 60u, 800, 4081u, true, kCurveUfcs) == 0u);
+    // The start: "oplus_spec,ufcs_high_soc_third" = 85
+    assert(directMayStart(85u, false) && !directMayStart(86u, false) && directMayStart(97u, true) && !directMayStart(98u, true));
+}
+
+// A battery that has left its band or a user who has changed the mode counts above 90 %, too.
+static void testCurveFollows(void) {
+    SvoocCurveState c;
+    bool again = false;
+    // 60 % when it began, 92 % now, and it gets warm: 4130 mV is the end above 44 C ("oplus_spec,vooc_warm_full_vol", live.dts)
+    assert(svoocCurveSelect(c, 60u, 4000, 4300u) == 35u);
+    assert(svoocCurveFollow(c, 92u, 4300, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 35u && !again);
+    assert(svoocCurveFollow(c, 92u, 4410, 4400u, 3000u, 500u, false, kCurveOwn, &again) == 0u && again);
+    // From "fast" to stock at 95 %: the rows of a nearly full battery at once
+    assert(svoocCurveSelect(c, 95u, 3000, 4400u, true) == 45u);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, true, kCurveOwn, &again) == 45u && !again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 4000u, 500u, false, kCurveOwn, &again) == 20u && again);
+    assert(svoocCurveFollow(c, 95u, 3000, 4400u, 2000u, 500u, false, kCurveOwn, &again) == 20u && !again);
+    // Out of the cool band above 90 %: chosen again, but not more than now
+    assert(svoocCurveSelect(c, 88u, 800, 4300u) == 10u);
+    assert(svoocCurveFollow(c, 92u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 10u && again && c.band == kBandLittleCool);
+    assert(svoocCurveSelect(c, 80u, 800, 4300u) == 15u);
+    assert(svoocCurveFollow(c, 85u, 1250, 4300u, 1000u, 500u, false, kCurveOwn, &again) == 17u && again);
+    // Every other adapter keeps its own table
+    assert(svoocCurveSelect(c, 50u, 1800, 4000u, false, kCurveUfcs) == 40u);
+    assert(svoocCurveFollow(c, 50u, 1400, 4100u, 3000u, 500u, false, kCurveUfcs, &again) == 37u && again && c.kind == kCurveUfcs);
+}
+
+// "strategy_temp_range_t1..t5" (live.dts:24431-24443), more than six looks of one second (oplus_strategy_low_curr_full.c:584-600).
+static void testLowCurrentFull(void) {
+    const auto full = [](int32_t t, uint32_t mv, int32_t ma) {
+        uint32_t ms = 0u;
+        int n = 1;
+        while (!lowCurrentFull(ms, t, mv, ma, 500u)) if (++n > 100) return 0;
+        return n;
+    };
+    assert(full(3000, 4550u, 1926) == 14 && full(3000, 4550u, 1927) == 0);
+    assert(full(3000, 4510u, 1526) == 14 && full(3000, 4509u, 1526) == 0 && full(3000, 4519u, 1600) == 0);
+    assert(full(4000, 4471u, 1000) == 14 && full(4000, 4471u, 1001) == 0 && full(4000, 4488u, 1454) == 14 && full(4000, 4546u, 2554) == 14);
+    assert(full(1400, 4510u, 609) == 14 && full(1400, 4510u, 610) == 0);
+    assert(full(800, 4470u, 260) == 14 && full(800, 4470u, 261) == 0);
+    assert(full(499, 4600u, 0) == 0 && full(4400, 4600u, 0) == 0);     // no table there
+    uint32_t ms = 0u;                                                   // one look that says otherwise begins the count again
+    for (int i = 0; i < 13; ++i) assert(!lowCurrentFull(ms, 3000, 4550u, 1500, 500u));
+    assert(!lowCurrentFull(ms, 3000, 4550u, 3000, 500u) && ms == 0u);
+    for (int i = 0; i < 6; ++i) assert(!lowCurrentFull(ms, 3000, 4550u, 1500, 60000u));   // a long gap counts as one look
+    assert(lowCurrentFull(ms, 3000, 4550u, 1500, 60000u));
+}
+
+// The master pump's under-current protection: register bits of the stock driver's header (oplus_sc8547.h: 0x05 bit 7 = off, 0x08 bits 7..5 = start
+// time, 7 = 81.92 s), values of this device tree in the others.
+static void testUnderCurrent(void) {
+    assert(ucpReg05(kScDtIbusOcpMaster, false) == 0xafu && ucpReg05(0xafu, true) == kScDtIbusOcpMaster);
+    assert(ucpReg08(0xe5u, false) == 0x05u && ucpReg08(0x05u, true) == 0xe5u);
+    assert(!ucpDue(false, 600u) && ucpDue(false, 601u) && !ucpDue(true, 3000u));
+}
+
 int main(void) {
+    testUnderCurrent();
+    testThirdPartyCurves();
+    testCurveFollows();
+    testLowCurrentFull();
+    testDirectOver();
+    testBusUser();
     testSoccpFramingAndPdo();
     testSvoocKeep();
     testSvoocDamagedFrames();

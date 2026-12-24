@@ -29,14 +29,18 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515AuxProto.h"
 #include "Opd2515FastChgProto.h"
+#include "Opd2515ChargeGuard.h"
+#include "Opd2515PlugTemp.h"
+#include "Opd2515FastChg.h"
 
 extern "C" {
-#include "Opd2515FastChg.h"
 #include "Opd2515Usb.h"
 #include <pexpert/pexpert.h>
 void sm8845_usbcon_printf(const char *fmt, ...);
 void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void opd2515_buttons_show_plug(void);
+int  opd2515_buttons_is_screen_off(void);
+uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[2]);
 void opd2515_battery_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515Battery.cpp");
 }
 
@@ -145,6 +149,7 @@ enum UsbProp : uint32_t {
 
 constexpr uint32_t kPropPlugContact = 16u;   // SOCCP: 1 = the connector's own contact feels a plug
 constexpr uint32_t kPropUsbIn       = 45u;   // SOCCP: 1 = there is VBUS (OPLUS_USB_IN_STATUS)
+constexpr uint32_t kPropOemTemp     = 67u;   // SOCCP: the battery's temperature as the stock driver reads it (oplus_sm8350_get_batt_temp), 0.01 C
 
 struct QuerySpec {
     uint32_t op;
@@ -168,11 +173,14 @@ constexpr QuerySpec kPollList[] = {
     { kOpUsbGet,  kUsbType },        // [13]
     { kOpSoccpGet, kPropPlugContact }, // [14]
     { kOpSoccpGet, kPropUsbIn },       // [15]
+    { kOpSoccpGet, kPropOemTemp },     // [16]
 };
 constexpr unsigned kPollCount = sizeof(kPollList) / sizeof(kPollList[0]);
-constexpr unsigned kIdxStatus = 0u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u;
+constexpr unsigned kIdxStatus = 0u, kIdxSoc = 2u, kIdxVolt = 3u, kIdxCurr = 4u, kIdxTemp = 5u, kIdxOnline = 10u, kIdxContact = 14u, kIdxUsbIn = 15u,
+                   kIdxOemTemp = 16u;
 constexpr uint32_t kPollAll = (1u << kPollCount) - 1u;
-constexpr uint32_t kPollFast = (1u << 3) | (1u << 4) | (1u << 5) | (1u << kIdxOnline);   // voltage, current, temperature, VBUS
+// What fast charging decides by (Opd2515BatteryWatch.h) and VBUS.
+constexpr uint32_t kPollFast = (1u << kIdxSoc) | (1u << kIdxVolt) | (1u << kIdxCurr) | (1u << kIdxTemp) | (1u << kIdxOemTemp) | (1u << kIdxOnline);
 constexpr uint32_t kPollPlug = (1u << kIdxStatus) | (1u << 4) | (1u << kIdxOnline) | (1u << kIdxContact) | (1u << kIdxUsbIn);
 
 // Notifications of the charger side after which the stock driver looks at the plug at once (handle_notification in oplus_hal_adsp.c):
@@ -244,16 +252,26 @@ class Opd2515Battery : public IOPMPowerSource {
     bool soccpSaidOnce[kSaidProps] = {};
     volatile uint32_t lastSoccpProp = 0xffffffffu;
     volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
-    int32_t  oemTempCentiC = 0;
-    volatile uint32_t oemTempValid = 0;
     volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
+    opd2515_guard::Guard guard = {};               // work loop only
+    volatile uint32_t inputHeld = 0, goingToSleep = 0, guardReq = 0;
+    volatile int32_t  iclUa = -1;
+    uint64_t guardSaw[2] = {};                     // the newest temperature and current it has seen
+    opd2515_plug::Plug plug = {};                  // work loop only
+    uint64_t plugReadAt = 0ULL;
+    uint32_t plugFails = 0u;
+    volatile uint64_t plugWord = 0ULL, plugSeenAt = 0ULL;   // for the charging thread
+    uint32_t oddSets = 0;
 #else
 struct Opd2515Battery : BatteryPollFixture {
 #endif
     volatile uint32_t chanUp = 0, chanChanged = 0;
     volatile uint32_t scanReq = 0;
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
+    volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
+    volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off
+    volatile uint32_t pumpsOn = 0;    // the charge pumps run, the thermistor reads less
     bool wasUp = false;
     bool published = false;
 
@@ -273,7 +291,11 @@ struct Opd2515Battery : BatteryPollFixture {
     uint64_t plugNewsAt = 0ULL;       // the first notification since the last change was told to macOS
     uint32_t plugNews = 0u;           // and which one
     int32_t vals[kPollCount];
-    uint32_t validMask = 0;
+    uint32_t validMask = 0;           // answered when last asked
+    uint64_t goodAt[kPollCount] = {}; // when the value in vals came, 0 = none since the channel came up
+    opd2515_watch::TempWatch tempWatch = {};
+    int32_t watchCentiC = 0;
+    bool watchTempOk = false;
 
     // Diagnostic scan state (`rproc bat scan`)
     bool scanning = false;
@@ -350,6 +372,8 @@ struct Opd2515Battery : BatteryPollFixture {
             self->refreshFire++;
             if (self->scanning) self->recoverOverdueRequest();
             else self->beginCycle(self->refreshMask());
+            self->lookAtPlug();
+            self->guardCharger();   // also when no answer comes any more
             self->publishPollSnapshot();
             self->refreshTimer->setTimeoutMS(self->refreshPeriod());
         }
@@ -357,43 +381,132 @@ struct Opd2515Battery : BatteryPollFixture {
 
     static void onSuspTimeout(OSObject *owner, IOTimerEventSource *) {
         if (auto *self = OSDynamicCast(Opd2515Battery, owner)) {
-            self->sendChgSuspendVal(-1, "auto-timeout");
+            self->suspendCharger(false, "auto-timeout");
         }
     }
 
-    void sendChgSuspendVal(int32_t val, const char *reason) {
-        if (!wasUp || !chan) return;
-        uint8_t pkt[24] = {};
-        opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_power::kSoccpPropInputSuspend, val);
-        const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
-        const uint32_t active = (val == 0 && rc == 0) ? 1u : 0u;
-        __atomic_store_n(&chgSuspActive, active, __ATOMIC_RELEASE);
-        if (val != 0 && suspTimer) suspTimer->cancelTimeout();
-        if (refreshTimer) refreshTimer->setTimeoutMS(active ? 2000u : kRefreshMs);
-        sm8845_usbcon_printf("\r\n[bat] INPUT_SUSPEND %s (op=0x300 prop=5 val=%d reason=%s) send_rc=%d\r\n",
-                             (val == 0) ? "ON" : "OFF", val, reason, rc);
+    // Running from the battery on request. The input itself: guardCharger.
+    void suspendCharger(bool on, const char *reason) {
+        const uint32_t was = __atomic_exchange_n(&chgSuspActive, on ? 1u : 0u, __ATOMIC_ACQ_REL);
+        if (!on && suspTimer) suspTimer->cancelTimeout();
+        if (was != (on ? 1u : 0u)) sm8845_usbcon_printf("\r\n[bat] INPUT_SUSPEND %s (%s)\r\n", on ? "ON" : "OFF", reason);
+        guardCharger();
+        if (refreshTimer) refreshTimer->setTimeoutMS(refreshPeriod());
     }
 
-    void sendOutSuspendVal(int32_t val, const char *reason) {
-        if (!wasUp || !chan) return;
+    void sendSetting(uint32_t prop, int32_t val) {
         uint8_t pkt[24] = {};
-        opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_aux::kSoccpPropOutputSuspend, val);
-        const int rc = opd2515_glink_send(chan, pkt, sizeof(pkt));
-        const uint32_t paused = (val == 0 && rc == 0) ? 1u : 0u;
-        __atomic_store_n(&chgLimitPaused, paused, __ATOMIC_RELEASE);
-        sm8845_usbcon_printf("\r\n[bat] CHARGE_LIMIT OUTPUT_SUSPEND %s (op=0x300 prop=70 val=%d reason=%s) send_rc=%d\r\n",
-                             (val == 0) ? "PAUSED" : "RESUMED", val, reason, rc);
+        opd2515_power::buildSoccpPropSetPkt(pkt, prop, val);
+        (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
-    void evalChargeLimitLocked(bool validSoc, bool ext, uint32_t socPct) {
-        const auto act = opd2515_aux::chargeLimitEval(
-            chgLimit, validSoc, ext, socPct,
-            __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u);
-        if (act == opd2515_aux::kChgActionPause) {
-            sendOutSuspendVal(0, "limit-pause");
-        } else if (act == opd2515_aux::kChgActionResume) {
-            sendOutSuspendVal(1, "limit-resume");
+    // The USB socket's temperature, whenever something is plugged in: with a charger every 500 ms, otherwise every few seconds.
+    __attribute__((noinline))
+    void lookAtPlug() {
+        using namespace opd2515_plug;
+        opd2515_plug::Look l = {};
+        l.now = nowMs();
+        if (l.now - plugReadAt < (plugFails >= 10u ? 10000u : 400u)) return;   // waiting for a converter that does not answer costs time
+        plugReadAt = l.now;
+        l.there = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
+        l.battKnown = watchTempOk && sampleAge(kIdxTemp) <= opd2515_guard::kTempAgeMs;
+        l.battDeciC = watchCentiC / 10;
+        l.ibatMa = sampleAge(kIdxCurr) <= opd2515_guard::kTempAgeMs ? -vals[kIdxCurr] / 1000 : 0;
+        if (l.there) {
+            const uint32_t got = opd2515_spmi_adc5_read_plug(l.deciC);
+            l.ok[0] = (got & 1u) != 0u;
+            l.ok[1] = (got & 2u) != 0u;
+            plugFails = got != 0u ? 0u : plugFails + 1u;
+            l.now = nowMs();
         }
+        const uint32_t had = (plug.ok[0] ? 1u : 0u) | (plug.ok[1] ? 2u : 0u);
+        const uint32_t ev = step(plug, l);
+        const uint32_t ok = (plug.ok[0] ? 1u : 0u) | (plug.ok[1] ? 2u : 0u);
+        if (ev != 0u || (l.there && ok != had)) {
+            sm8845_usbcon_printf("\r\n[bat] USB plug %d/%d C/10 (read %u), battery %d, %d mA: %s\r\n", plug.deciC[0], plug.deciC[1], ok, l.battDeciC, l.ibatMa,
+                                 (ev & kEvOff) ? "HOT at 5 V too, input off" : (ev & kEvTrip) ? "HOT, back to 5 V" : (ev & kEvCool) ? "warm, 3 A at most"
+                                 : ev != 0u ? "cool again" : ok == 3u ? "read" : "NOT READ, 3 A at most");
+            if (ev & (kEvTrip | kEvOff)) IOLog("opd2515 battery: the USB plug is hot (%d/%d C/10)\n", plug.deciC[0], plug.deciC[1]);
+        }
+        __atomic_store_n(&plugWord, static_cast<uint64_t>(static_cast<uint16_t>(plug.deciC[0])) | (static_cast<uint64_t>(static_cast<uint16_t>(plug.deciC[1])) << 16) |
+                         (static_cast<uint64_t>(ok) << 32) | (plug.tripped ? 1ULL << 40 : 0ULL) | (plug.cooled ? 1ULL << 41 : 0ULL) | (plug.off ? 1ULL << 42 : 0ULL), __ATOMIC_RELEASE);
+        __atomic_store_n(&plugSeenAt, plug.seenAt, __ATOMIC_RELEASE);
+    }
+
+    // What the battery needs, whoever is awake: Opd2515ChargeGuard.h.
+    __attribute__((noinline))
+    void guardCharger() {
+        using namespace opd2515_guard;
+        Opd2515BatteryTelemetry t = {};
+        getTelemetry(&t);
+        Look l = {};
+        l.now = nowMs();
+        l.plug = (wasOnline || kept) && opd2515_usb_is_own_bus() == 0;
+        l.wall = __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) != 0u;
+        l.screenOn = opd2515_buttons_is_screen_off() == 0;
+        l.session = __atomic_load_n(&inputHeld, __ATOMIC_ACQUIRE) != 0u;
+        l.userOff = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u;
+        l.plugOff = plug.off;
+        l.atLimit = chgLimit.paused;
+        l.sleeping = __atomic_load_n(&goingToSleep, __ATOMIC_ACQUIRE) != 0u;
+        l.newTemp = goodAt[kIdxTemp] != guardSaw[0];
+        l.newCurr = goodAt[kIdxCurr] != guardSaw[1];
+        guardSaw[0] = goodAt[kIdxTemp];
+        guardSaw[1] = goodAt[kIdxCurr];
+        l.iclUa = __atomic_load_n(&iclUa, __ATOMIC_ACQUIRE);
+        if (plug.tripped && (l.iclUa < 0 || l.iclUa > opd2515_plug::kHotIclUa)) l.iclUa = opd2515_plug::kHotIclUa;
+        l.s = t.watch;
+        const uint32_t ev = guardStep(guard, l);
+        const uint32_t near = (l.s.tempOk && l.s.centiC >= kHotNearCentiC) || opd2515_plug::nearHot(plug) ? 1u : 0u;
+        if (near > hotWatch && refreshTimer) refreshTimer->setTimeoutMS(kFastRefreshMs);
+        hotWatch = near;
+        if (ev & kEvPowerOff) opd2515_thermal_battery_off(l.s.centiC);
+        if (ev & kEvNoTemp) {
+            sm8845_usbcon_printf("\r\n[bat] CHARGING STOPPED: no battery temperature (%d/%d raw, %u/%u ms old), input %s\r\n", t.batCentiC, l.s.oemCentiC,
+                                 l.s.ageMs[opd2515_watch::kTemp], l.s.ageMs[opd2515_watch::kOemTemp], guard.k[kInput].want == 0 ? "off" : "on for the tablet");
+            IOLog("opd2515 battery: no temperature reading, charging stopped\n");
+        }
+        if (ev & kEvTempBack) sm8845_usbcon_printf("\r\n[bat] battery temperature is back (%d): charging again\r\n", l.s.centiC);
+        if (ev & kEvOdd) {
+            oddSets++;
+            sm8845_usbcon_printf("\r\n[bat] charged with %d mA against the settings: sent again (#%u)\r\n", l.s.ibatMa, oddSets);
+        }
+        sendSettings(l.session, l.now);
+    }
+
+    __attribute__((noinline))
+    void sendSettings(bool session, uint64_t now) {
+        using namespace opd2515_guard;
+        if (!wasUp || !chan) return;
+        for (unsigned i = 0u; i < kSettings; ++i) {
+            if (!guardDue(guard, i, session, now)) continue;
+            Keep &k = guard.k[i];
+            sendSetting(settingProp(i), k.want);
+            keepSent(k, now);
+            if (k.tries == 1u || k.tries == kKeepTries) sm8845_usbcon_printf("[bat] charger setting %u = %d%s\r\n", settingProp(i), k.want, k.tries == 1u ? "" : ": NOT CONFIRMED, asking on");
+        }
+    }
+
+    // A reply of the short kind does not say for what: then it is for the oldest one that waits.
+    void settingAnswered(uint32_t prop, int32_t res) {
+        using namespace opd2515_guard;
+        Keep *k = nullptr;
+        for (unsigned i = 0u; i < kSettings; ++i) {
+            Keep &c = guard.k[i];
+            if (c.sentAt == 0u || c.known) continue;
+            if (prop == settingProp(i)) { k = &c; break; }
+            if (prop == 0u && (k == nullptr || c.sentAt < k->sentAt)) k = &c;
+        }
+        if (k) keepAnswer(*k, res);
+    }
+
+    // The switch itself: guardCharger.
+    void evalChargeLimitLocked(bool ext, uint32_t socPct) {
+        const bool known = sampleAge(kIdxSoc) <= 3u * kRestRefreshMs;   // one lost answer is no reason to charge on
+        const auto act = opd2515_aux::chargeLimitEval(chgLimit, known, ext, socPct, __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u);
+        __atomic_store_n(&chgLimitPaused, chgLimit.paused ? 1u : 0u, __ATOMIC_RELEASE);
+        if (act != opd2515_aux::kChgActionNone)
+            sm8845_usbcon_printf("\r\n[bat] CHARGE_LIMIT %s at %u%%\r\n", act == opd2515_aux::kChgActionPause ? "PAUSED" : "RESUMED", socPct);
     }
 
 #endif
@@ -456,17 +569,20 @@ struct Opd2515Battery : BatteryPollFixture {
         opd2515_glink_send(chan, pkt, sizeof(pkt));
     }
 
+    bool fastPace() const { return (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) | __atomic_load_n(&fcWatch, __ATOMIC_ACQUIRE) | hotWatch) != 0u; }
+
     // What a refresh reads: everything, only the plug while something about it has just changed, or only what fast charging needs.
     uint32_t refreshMask() {
-        const bool fast = !kept && __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u;
+        const bool fast = !kept && fastPace();
+        const bool plug = !kept && nowMs() < plugWatchUntil;
         fastCycles = fast ? fastCycles + 1u : 0u;
-        if (fast) return fastCycles % kFastFullEvery != 0u ? kPollFast : kPollAll;
-        return !kept && nowMs() < plugWatchUntil ? kPollPlug : kPollAll;
+        if (fast) return fastCycles % kFastFullEvery == 0u ? kPollAll : plug ? (kPollFast | kPollPlug) : kPollFast;
+        return plug ? kPollPlug : kPollAll;
     }
 
     uint32_t refreshPeriod() const {
         if (kept) return kKeptRefreshMs;
-        if (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE)) return kFastRefreshMs;
+        if (fastPace()) return kFastRefreshMs;
         if (nowMs() < plugWatchUntil) return kKeptRefreshMs;
         if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) return 2000u;
         return wasOnline ? kRefreshMs : kRestRefreshMs;
@@ -481,10 +597,82 @@ struct Opd2515Battery : BatteryPollFixture {
         reqStartMs = 0;
     }
 
+    // An answer. The value stays when a later question gets none: how old it is decides what it is still good for.
+    void storeSample(unsigned idx, int32_t val) {
+        vals[idx] = val;
+        validMask |= 1u << idx;
+        goodAt[idx] = nowMs() | 1u;
+        if (idx != kIdxTemp && idx != kIdxOemTemp) return;
+        int32_t raw = 0;
+        watchTempOk = opd2515_watch::tempHotter(goodAt[kIdxTemp] != 0u, vals[kIdxTemp], goodAt[kIdxOemTemp] != 0u, vals[kIdxOemTemp], &raw) &&
+                      opd2515_watch::tempWatchStep(tempWatch, raw, __atomic_load_n(&pumpsOn, __ATOMIC_ACQUIRE) != 0u, nowMs(), &watchCentiC);
+    }
+
+    uint32_t sampleAge(unsigned idx) const {
+        const uint64_t at = goodAt[idx], now = nowMs() | 1u;
+        if (at == 0u) return opd2515_watch::kNever;
+        return now > at ? static_cast<uint32_t>(now - at) : 0u;
+    }
+
+public:
+    void getTelemetry(Opd2515BatteryTelemetry *out) const {
+        if (!out) return;
+        memset(out, 0, sizeof(*out));
+        out->up = wasUp ? 1u : 0u;
+        const uint32_t vm = validMask;
+        const auto has = [&](unsigned idx) -> bool { return ((vm >> idx) & 1u) != 0; };
+        opd2515_watch::BatterySample &w = out->watch;
+        w.up = wasUp;
+        w.plug = vbusThere();
+        w.ageMs[opd2515_watch::kSoc]     = sampleAge(kIdxSoc);
+        w.ageMs[opd2515_watch::kVolt]    = sampleAge(kIdxVolt);
+        w.ageMs[opd2515_watch::kCurr]    = sampleAge(kIdxCurr);
+        w.ageMs[opd2515_watch::kTemp]    = sampleAge(kIdxTemp);
+        w.ageMs[opd2515_watch::kOemTemp] = sampleAge(kIdxOemTemp);
+        if (goodAt[kIdxSoc] != 0u) {
+            const int raw = vals[kIdxSoc];
+            int pct = (raw > 100) ? ((raw + 50) / 100) : raw;
+            w.socPct = (pct < 0 || pct > 100) ? 101u : static_cast<uint32_t>(pct);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            out->socPct = static_cast<uint8_t>(pct);
+        }
+        if (goodAt[kIdxVolt] != 0u && goodAt[kIdxCurr] != 0u) {
+            out->valid = has(kIdxVolt) && has(kIdxCurr) ? 1u : 0u;
+            opd2515_power::computeBatteryPower(vals[kIdxVolt], vals[kIdxCurr], out);
+        } else if (goodAt[kIdxVolt] != 0u) {
+            out->vbatMv = vals[kIdxVolt] / 1000;
+        }
+        if (goodAt[kIdxTemp] != 0u) {
+            out->tempValid = has(kIdxTemp) ? 1u : 0u;
+            out->batCentiC = vals[kIdxTemp];
+        }
+        w.vbatMv = out->vbatMv;
+        w.ibatMa = out->ibatMa;
+        w.tempOk = watchTempOk;
+        w.centiC = watchCentiC;
+        w.oemCentiC = goodAt[kIdxOemTemp] != 0u ? vals[kIdxOemTemp] : 0;
+        w.hidden = tempWatch.hidden;
+        if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
+        if (has(11)) out->vbusMv    = vals[11] / 1000;
+        if (has(12)) out->ibusMa    = vals[12] / 1000;
+        if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
+        out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    }
+
+    // Without the channel nothing is known any more: what was read before must not pass for the battery's state.
+    void forgetSamples() {
+        validMask = 0u;
+        for (unsigned i = 0u; i < kPollCount; ++i) goodAt[i] = 0u;
+        tempWatch = {};
+        watchTempOk = false;
+    }
+
     void setChannelUp(bool up) {
         if (up == wasUp) return;
         wasUp = up;
         resetPoll();
+        if (!up) forgetSamples();
         if (up) {
             chanUpCnt++;
             sendEnableNotif();
@@ -669,8 +857,13 @@ struct Opd2515Battery : BatteryPollFixture {
     }
 
     void processInbox() {
-        pumpFastChgReqs();
+        const bool was = wasUp;
         processPollRequests();
+        if (wasUp != was) {   // a firmware that has started again knows nothing of what was confirmed
+            for (unsigned i = 0u; i < opd2515_guard::kSettings; ++i) opd2515_guard::keepAgain(guard.k[i]);
+        }
+        if (__atomic_exchange_n(&guardReq, 0u, __ATOMIC_ACQ_REL)) guardCharger();   // the input goes off before the pumps are told of
+        pumpFastChgReqs();
         if (__atomic_exchange_n(&refreshReq, 0u, __ATOMIC_ACQ_REL)) {
             if (wasUp && !scanning && !inFlight) beginCycle();
             if (wasUp) refreshTimer->setTimeoutMS(refreshPeriod());
@@ -702,7 +895,7 @@ struct Opd2515Battery : BatteryPollFixture {
             }
         }
         if (__atomic_exchange_n(&chgResumeReq, 0u, __ATOMIC_ACQ_REL)) {
-            sendChgSuspendVal(-1, "cmd-resume");
+            suspendCharger(false, "cmd-resume");
         }
         if (__atomic_exchange_n(&chgLimitSetReq, 0u, __ATOMIC_ACQ_REL)) {
             const bool en = __atomic_load_n(&chgLimitReqEn, __ATOMIC_ACQUIRE) != 0u;
@@ -713,8 +906,7 @@ struct Opd2515Battery : BatteryPollFixture {
             chgLimit.limitPct = static_cast<uint8_t>(pct);
             Opd2515BatteryTelemetry t = {};
             getTelemetry(&t);
-            const bool hasSoc = ((validMask >> 2) & 1u) != 0u;
-            evalChargeLimitLocked(hasSoc, t.usbOnline != 0u, t.socPct);
+            evalChargeLimitLocked(t.watch.plug, t.socPct);
             sm8845_usbcon_printf("\r\n[bat] limit set: en=%u cap=%u%% paused=%u soc=%u%% usb=%u\r\n",
                                  chgLimit.enabled ? 1u : 0u, chgLimit.limitPct,
                                  chgLimit.paused ? 1u : 0u, t.socPct, t.usbOnline);
@@ -729,7 +921,7 @@ struct Opd2515Battery : BatteryPollFixture {
                     sm8845_usbcon_printf("\r\n[bat] INPUT_SUSPEND REFUSED (rc=%d valid=%u soc=%u%% min=20%%)\r\n",
                                          vrc, t.valid, t.socPct);
                 } else {
-                    sendChgSuspendVal(0, "cmd-suspend");
+                    suspendCharger(true, "cmd-suspend");
                     if (suspTimer) suspTimer->setTimeoutMS(clamped * 1000u);
                     sm8845_usbcon_printf("[bat] INPUT_SUSPEND guard timer armed for %us (discard first 10s settle)\r\n", clamped);
                 }
@@ -800,10 +992,6 @@ struct Opd2515Battery : BatteryPollFixture {
             const uint32_t prop = le32(msg + 12);
             const int32_t val   = static_cast<int32_t>(le32(msg + 16));
             const int32_t res   = static_cast<int32_t>(le32(msg + 20));
-            if (prop == 67u && res == 0 && val > -2000 && val < 8000) {
-                __atomic_store_n(&oemTempCentiC, val, __ATOMIC_RELEASE);
-                __atomic_store_n(&oemTempValid, 1u, __ATOMIC_RELEASE);
-            }
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
             const uint32_t wantProp = __atomic_load_n(&oemGetPendingProp, __ATOMIC_ACQUIRE);
             if (prop == wantProp || wantProp == 0xffffffffu) {
@@ -834,6 +1022,7 @@ struct Opd2515Battery : BatteryPollFixture {
             const int32_t  res  = (len >= 24) ? static_cast<int32_t>(le32(msg + 20))
                                               : static_cast<int32_t>(le32(msg + 12));
             opd2515_usb_on_battmgr_soccp(op, prop, val, res);
+            settingAnswered(prop, res);
             __atomic_store_n(&lastSoccpSetRes, res, __ATOMIC_RELEASE);
             __atomic_store_n(&lastSoccpSetLen, len, __ATOMIC_RELEASE);
             __atomic_add_fetch(&oemSetSeq, 1u, __ATOMIC_ACQ_REL);
@@ -870,8 +1059,7 @@ struct Opd2515Battery : BatteryPollFixture {
         lastProgressMs = nowMs();
         if (res == 0) {
             rxOk++;
-            vals[cursor] = val;
-            validMask |= (1u << cursor);
+            storeSample(cursor, val);
         } else {
             rxErr++;
             validMask &= ~(1u << cursor);
@@ -1006,7 +1194,7 @@ struct Opd2515Battery : BatteryPollFixture {
         // Whoever pulls the cable and plugs it in wants to see it charge: that ends a test somebody has left on.
         if (before && !plugged && __atomic_exchange_n(&gPretendBattery, 0u, __ATOMIC_ACQ_REL) != 0u) {
             sm8845_usbcon_printf("[bat] unplugged: the test 's6 pm battery 1' is over\r\n");
-            sendChgSuspendVal(-1, "unplugged");
+            suspendCharger(false, "unplugged");
         }
         const bool pretend  = __atomic_load_n(&gPretendBattery, __ATOMIC_ACQUIRE) != 0u;
         const bool ext      = plugged && !pretend && !weakSupply(plugged, pct, has(4) ? (-vals[4] / 1000) : 0);
@@ -1117,19 +1305,29 @@ struct Opd2515Battery : BatteryPollFixture {
         } else {
             pretendAt = 0;
         }
-        evalChargeLimitLocked(has(2), ext, static_cast<uint32_t>(pct));
+        evalChargeLimitLocked(ext, static_cast<uint32_t>(pct));
+        guardCharger();
         if (!ext) {
             __atomic_store_n(&pdoValid, 0u, __ATOMIC_RELEASE);
-        }
-        if (wasUp && chan) {
-            // Also refresh stock OPPO OEM battery temp (op=0x301 prop=67 = 0x43, oplus_sm8350_get_batt_temp)
-            uint8_t pkt[24] = {};
-            opd2515_fastchg::buildSoccpPropGetPkt(pkt, 67u);
-            (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
         }
     }
 
 public:
+    void plugState(Opd2515PlugState *out) const {
+        const uint64_t w = __atomic_load_n(&plugWord, __ATOMIC_ACQUIRE);
+        opd2515_plug::Plug p = {};
+        p.seenAt = __atomic_load_n(&plugSeenAt, __ATOMIC_ACQUIRE);
+        p.tripped = ((w >> 40) & 1u) != 0u;
+        p.cooled = ((w >> 41) & 1u) != 0u;
+        const uint64_t now = nowMs();
+        out->cap = opd2515_plug::cap(p, now);
+        out->fine = opd2515_plug::fine(p, now) ? 1u : 0u;
+        out->ok = static_cast<uint8_t>((w >> 32) & 3u);
+        out->off = static_cast<uint8_t>((w >> 42) & 1u);
+        out->deciC[0] = static_cast<int16_t>(w & 0xffffu);
+        out->deciC[1] = static_cast<int16_t>((w >> 16) & 0xffffu);
+    }
+
     bool isChannelUp() const {
         return __atomic_load_n(&chanUp, __ATOMIC_ACQUIRE) != 0u;
     }
@@ -1187,36 +1385,6 @@ public:
     void triggerScan() {
         __atomic_store_n(&scanReq, 1u, __ATOMIC_RELEASE);
         if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
-    }
-
-    void getTelemetry(Opd2515BatteryTelemetry *out) {
-        if (!out) return;
-        memset(out, 0, sizeof(*out));
-        out->up = wasUp ? 1u : 0u;
-        const uint32_t vm = validMask;
-        const auto has = [&](unsigned idx) -> bool { return ((vm >> idx) & 1u) != 0; };
-        if (has(2)) {
-            int raw = vals[2];
-            int pct = (raw > 100) ? ((raw + 50) / 100) : raw;
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            out->socPct = static_cast<uint8_t>(pct);
-        }
-        if (has(3) && has(4)) {
-            out->valid = 1u;
-            opd2515_power::computeBatteryPower(vals[3], vals[4], out);
-        } else if (has(3)) {
-            out->vbatMv = vals[3] / 1000;
-        }
-        if (has(5)) {
-            out->tempValid = 1u;
-            out->batCentiC = vals[5];
-        }
-        if (has(10)) out->usbOnline = (vals[10] != 0) ? 1u : 0u;
-        if (has(11)) out->vbusMv    = vals[11] / 1000;
-        if (has(12)) out->ibusMa    = vals[12] / 1000;
-        if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
-        out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
 
     void requestRefresh() {
@@ -1300,30 +1468,72 @@ public:
 
     void emergencyRestoreSync() {
         if (!wasUp || !chan) return;
-        if (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE)) {
-            uint8_t pkt[24] = {};
-            opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_power::kSoccpPropInputSuspend, -1);
-            (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
-            __atomic_store_n(&chgSuspActive, 0u, __ATOMIC_RELEASE);
-        }
-        if (__atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE)) {
-            uint8_t pkt[24] = {};
-            opd2515_power::buildSoccpPropSetPkt(pkt, opd2515_aux::kSoccpPropOutputSuspend, 1);
-            (void)opd2515_glink_send(chan, pkt, sizeof(pkt));
-            __atomic_store_n(&chgLimitPaused, 0u, __ATOMIC_RELEASE);
-        }
+        if (guard.k[opd2515_guard::kInput].want == 0 && guard.k[opd2515_guard::kInput].used) sendSetting(opd2515_power::kSoccpPropInputSuspend, -1);
+        if (guard.k[opd2515_guard::kOutput].want == 0 && guard.k[opd2515_guard::kOutput].used) sendSetting(opd2515_aux::kSoccpPropOutputSuspend, 1);
     }
 
-    /// Bit 0: at the charge limit; bit 1: running from the battery on request. The pumps go past both switches of the charger, so their
+    /// Bit 0: at the charge limit; bit 1: running from the battery on request; bit 2: nobody knows the battery's temperature. The pumps go past both switches of the charger, so their
     /// sessions must end by themselves.
     uint32_t chargingPaused() const {
         return (__atomic_load_n(&chgLimitPaused, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingAtLimit : 0u) |
-               (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingSuspended : 0u);
+               (__atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) != 0u ? kOpdChargingSuspended : 0u) |
+               (guard.noTemp ? kOpdChargingNoTemp : 0u);
     }
 
+    void requestGuard() {
+        __atomic_store_n(&guardReq, 1u, __ATOMIC_RELEASE);
+        if (inbox) inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+
+    void holdInput(uint32_t on) {
+        if (__atomic_exchange_n(&inputHeld, on, __ATOMIC_ACQ_REL) != on) requestGuard();
+    }
+
+    void setIcl(int32_t ua) {
+        if (__atomic_exchange_n(&iclUa, ua, __ATOMIC_ACQ_REL) != ua) requestGuard();
+    }
+
+    bool inputIsOff() const {
+        const opd2515_guard::Keep &k = guard.k[opd2515_guard::kInput];
+        return k.used && k.want == 0 && opd2515_guard::keepDone(k);
+    }
+
+    // Before a sleep, from the power management's thread: all values once more, then until everything set is confirmed; 3 s at most.
+    int beforeSleep() {
+        if (!wasUp) return wasOnline ? 1 : 0;
+        const uint32_t from = cycles;
+        __atomic_store_n(&goingToSleep, 1u, __ATOMIC_RELEASE);
+        requestRefresh();
+        bool done = false, again = false;
+        for (unsigned i = 0u; i < 150u && !done; ++i) {
+            IOSleep(20);
+            if (cycles != from && !again) { again = true; requestRefresh(); }   // the first may have been under way
+            done = cycles - from >= 2u;
+            for (unsigned k = 0u; k < opd2515_guard::kSettings; ++k) done = done && opd2515_guard::keepDone(guard.k[k]);
+        }
+        if (!done) sm8845_usbcon_printf("\r\n[bat] before the sleep: not everything was read or confirmed\r\n");
+        return wasOnline || kept ? 1 : 0;
+    }
+
+    void afterSleep() {
+        __atomic_store_n(&goingToSleep, 0u, __ATOMIC_RELEASE);
+        requestRefresh();
+    }
+
+    int guardLine(char *out, uint32_t size) const {
+        using namespace opd2515_guard;
+        const Keep *k = guard.k;
+        return snprintf(out, size, "fv=%d%s fcc=%d%s out=%d%s in=%d%s capped=%u notemp=%u held=%u odd=%u",
+                        k[kVolt].used ? k[kVolt].want : -1, keepDone(k[kVolt]) ? "" : "?", k[kCurr].used ? k[kCurr].want : -1, keepDone(k[kCurr]) ? "" : "?",
+                        k[kOutput].used ? k[kOutput].want : 1, keepDone(k[kOutput]) ? "" : "?", k[kInput].used ? k[kInput].want : -1,
+                        keepDone(k[kInput]) ? "" : "?", guard.capped ? 1u : 0u, guard.noTemp ? 1u : 0u, inputHeld, oddSets);
+    }
+
+    // Not older than two rounds on battery.
     int getSoccpTemp(int32_t *outCentiC) const {
-        if (!__atomic_load_n(&oemTempValid, __ATOMIC_ACQUIRE)) return -1;
-        if (outCentiC) *outCentiC = __atomic_load_n(&oemTempCentiC, __ATOMIC_ACQUIRE);
+        const int32_t val = vals[kIdxOemTemp];
+        if (sampleAge(kIdxOemTemp) > 2u * kRestRefreshMs + kReqTimeoutMs || !opd2515_watch::tempInRange(val)) return -1;
+        if (outCentiC) *outCentiC = val;
         return 0;
     }
 
@@ -1406,6 +1616,12 @@ public:
         __atomic_store_n(&fcVbusMv, vbusMv, __ATOMIC_RELEASE);
         __atomic_store_n(&fcIbusMa, ibusMa, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&fcActive, active, __ATOMIC_ACQ_REL) != active) requestRefresh();   // another pace
+    }
+
+    void setPumps(uint32_t on) { __atomic_store_n(&pumpsOn, on, __ATOMIC_RELEASE); }
+
+    void setFastWatch(uint32_t on) {
+        if (__atomic_exchange_n(&fcWatch, on, __ATOMIC_ACQ_REL) != on) requestRefresh();
     }
 
     void dump() {
@@ -1496,6 +1712,13 @@ extern "C" void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out) {
         return;
     }
     gBattery->getTelemetry(out);
+}
+
+extern "C" void opd2515_battery_get_plug(Opd2515PlugState *out) {
+    if (!out) return;
+    *out = {};
+    if (!gBattery) return;
+    gBattery->plugState(out);
 }
 
 extern "C" void opd2515_battery_refresh_now(void) {
@@ -1614,6 +1837,27 @@ extern "C" int opd2515_battery_get_pdo_cache(uint32_t outPdos[7], uint32_t *outC
 extern "C" void opd2515_battery_set_fastchg_info(uint32_t active, uint32_t vbusMv, uint32_t ibusMa) {
     if (gBattery) gBattery->setFastChgInfo(active, vbusMv, ibusMa);
 }
+
+extern "C" void opd2515_battery_watch(uint32_t on) {
+    if (gBattery) gBattery->setFastWatch(on != 0u ? 1u : 0u);
+}
+
+extern "C" void opd2515_battery_set_pumps(uint32_t on) {
+    if (gBattery) gBattery->setPumps(on != 0u ? 1u : 0u);
+}
+
+extern "C" void opd2515_battery_hold_input(uint32_t on) {
+    if (gBattery) gBattery->holdInput(on != 0u ? 1u : 0u);
+}
+extern "C" int opd2515_battery_input_is_off(void) { return gBattery && gBattery->inputIsOff() ? 1 : 0; }
+extern "C" void opd2515_battery_set_icl(int32_t ua) {
+    if (gBattery) gBattery->setIcl(ua);
+}
+extern "C" int opd2515_battery_before_sleep(void) { return gBattery ? gBattery->beforeSleep() : 0; }
+extern "C" void opd2515_battery_after_sleep(void) {
+    if (gBattery) gBattery->afterSleep();
+}
+extern "C" int opd2515_battery_guard_line(char *out, uint32_t size) { return gBattery ? gBattery->guardLine(out, size) : 0; }
 
 extern "C" uint32_t opd2515_battery_charging_paused(void) {
     return gBattery ? gBattery->chargingPaused() : 0u;

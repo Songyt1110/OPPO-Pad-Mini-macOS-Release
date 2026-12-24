@@ -267,7 +267,8 @@ struct OPDTuneSettingsView: View {
                 if isHot(.cpuWall, tune[.cpuWall]) || isHot(.cpuTemp, tune[.cpuTemp]) || isHot(.cpuOff, tune[.cpuOff]) || isHot(.caseMore, tune[.caseMore]) {
                     Label("正在使用高于原厂的温度。", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                 }
-                note("始终有效，不能修改：传感器在 130 °C 切断电源，电池到 70 °C 关机。")
+                note("机身温度这一项只管处理器，不会放宽充电的限流。")
+                note("不能修改：芯片传感器在 130 °C 切断电源；电池到 70 °C 时系统关机。电池温度在醒着时检查，睡眠中只有插着充电器才检查（最多隔 5 分钟）。")
             }
             .disabled(!tune.serviceInstalled || !tune.modesAvailable)
             .alert("温度会高于原厂", isPresented: Binding(get: { hotKey != nil }, set: { if !$0 { hotKey = nil } }), presenting: hotKey) { key in
@@ -300,11 +301,11 @@ struct OPDTuneSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 note(tune[.chargeMode] == 0
-                     ? "按 OPPO 的规则：电量越高起步电流越小，大电流有时间限制，90 % 以上不再快充。"
-                     : "只看电芯电压：任何电量都从最大电流起步，不限时，97 % 以下都能快充。更热，长期用会加快电池老化。")
-                note("两档都保留：电池 45 °C 停止快充、最高电压和最大电流限制。")
+                     ? "按 OPPO 的规则：电量越高起步电流越小，大电流有时间限制，高于 90 % 不再开始快充。走 PD（PPS）或 UFCS 时高于 85 % 不再开始，UFCS 最大 4 A。"
+                     : "只看电芯电压：电压允许就用最大电流，不看电量，不限时，到 97 % 为止。电池到 43 °C 才因为热而降流。更热，长期用会加快电池老化。")
+                note("两档都保留：电池高于 45 °C 停止快充；充电口过热时退回普通充电；读不到电池温度时停止充电；最高电压和最大电流限制。")
                 Picker("快充电流上限", selection: number(.chargeCurrent)) {
-                    Text("不限制（6.1 A）").tag(61)
+                    Text("最大（6.1 A，PD / UFCS 最多 5 A）").tag(61)
                     ForEach([50, 40, 30, 20, 15], id: \.self) { Text(String(format: "%.1f A（约 %d W）", Double($0) / 10, $0 * 9 / 10)).tag($0) }
                     Text("关闭快充").tag(0)
                 }

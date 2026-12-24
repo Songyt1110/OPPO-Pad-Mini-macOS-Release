@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "Opd2515BatteryWatch.h"
+
 // Zero-kernel-dependency Stage 7A/7B.1/P2 protocol & telemetry codecs shared by:
 //   - board/opd2515/package/Opd2515ThermalPower.cpp (TSENS-v2 RO, SCMI 0x13 RO, sys snap)
 //   - board/opd2515/package/LegacyDisplayProbe.cpp  (fb perf O(1) histogram)
@@ -27,6 +29,7 @@ struct Opd2515BatteryTelemetry {
     int32_t  batCentiC;    // 0.01 C (e.g. 3300 = 33.00 C)
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
+    opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
 };
 
 struct Opd2515DpuTelemetry {
@@ -383,7 +386,6 @@ constexpr int32_t  kThermalAlertDeciC     = 1050;  // 105.0 C Linux CPU passive 
 constexpr int32_t  kThermalHeavyTripDeciC = 1120;  // 112.0 C state-14 trip
 constexpr int32_t  kThermalFloorTripDeciC = 1140;  // 114.0 C lowest-clock trip
 constexpr int32_t  kThermalShutdownDie    = 1200;  // 120.0 C die hard shutdown (8 consecutive 12 ms ticks = 96 ms)
-constexpr int32_t  kThermalShutdownBatC   = 7000;  // 70.00 C battery hard shutdown (2 consecutive readings, OPPO 25928.xml)
 constexpr int32_t  kThermalRiseGuardDeciC = 800;   // 80.0 C slew-rate cap (+2 levels / 12 ms tick)
 constexpr uint32_t kThermalRiseMaxStep    = 2u;
 // The user may move the die's shutdown. Below it the limiter in hardware (105 C at most) must have room to work, above it the sensors cut the power
@@ -391,7 +393,6 @@ constexpr uint32_t kThermalRiseMaxStep    = 2u;
 constexpr uint32_t kDieOffMinC = 110u, kDieOffMaxC = 125u;
 inline int32_t dieOffDeciC(uint32_t c) { return c >= kDieOffMinC && c <= kDieOffMaxC ? static_cast<int32_t>(c) * 10 : kThermalShutdownDie; }
 constexpr uint32_t kThermalShutdownTicks  = 8u;
-constexpr uint32_t kThermalShutdownBatN   = 2u;
 constexpr uint32_t kThermalCeilFloorKhz   = 1996800u;
 
 // OPD2515 8.8-inch tablet shell-temperature gears (hysteresis 2.0 C, battery + 2.0 C bias fallback):
@@ -552,17 +553,14 @@ inline uint32_t scmiLevelAtMostKhz(const ScmiPerfLevel *levels, uint32_t count, 
 
 struct ThermalShutdownTracker {
     uint8_t  dieHotTicks;
-    uint8_t  batHotReads;
-    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms), 2=bat>=70C x2
+    uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms). The battery's power-off is the battery driver's (Opd2515ChargeGuard.h).
     int32_t  dieThresholdDeciC;
-    int32_t  batThresholdCentiC;
 
-    void init(int32_t dieThr = kThermalShutdownDie, int32_t batThr = kThermalShutdownBatC) {
+    // At every start of the governor. The threshold is the user's choice and stays.
+    void init() {
         dieHotTicks = 0u;
-        batHotReads = 0u;
         latchedReason = 0u;
-        dieThresholdDeciC = dieThr;
-        batThresholdCentiC = batThr;
+        if (dieThresholdDeciC < static_cast<int32_t>(kDieOffMinC) * 10) dieThresholdDeciC = kThermalShutdownDie;
     }
 
     uint8_t stepDie(int32_t hottestDieDeciC) {
@@ -574,17 +572,23 @@ struct ThermalShutdownTracker {
         }
         return latchedReason;
     }
+};
 
-    uint8_t stepBattery(int32_t batCentiC, bool batValid) {
-        if (latchedReason != 0u) return latchedReason;
-        if (batValid && batCentiC >= batThresholdCentiC) {
-            if (++batHotReads >= kThermalShutdownBatN) latchedReason = 2u;
-        } else {
-            batHotReads = 0u;
-        }
-        return latchedReason;
+// Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware (95 C, at most
+// 105) and the sensors' own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt
+// there and cools. A minute of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+struct ThermalBlind {
+    uint32_t ms;
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    uint8_t step(int32_t hottestDieDeciC, uint32_t dtMs) {
+        if (hottestDieDeciC > kTsensInvalidDeciC) { ms = 0u; return kSees; }
+        ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
+        return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
     }
 };
+// The hottest sensor stands in for a group of cores whose own do not answer.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > kTsensInvalidDeciC ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -723,6 +727,15 @@ inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wall
     return wallC == 0u ? 5u : 6u;
 }
 
+// After a try: has the firmware taken the value? It is asked for it each time. While its own limiter of a long load is active it refuses, seen
+// for up to half a minute.
+constexpr uint32_t kWallTries = 60u, kWallAgainMs = 5000u;
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t milliC[2], uint32_t wallC, uint32_t tries) {
+    if (milliC[0] == wallC * 1000u && milliC[1] == wallC * 1000u) return kWallDone;
+    return tries < kWallTries ? kWallAgain : kWallGiveUp;
+}
+
 // ============================================================================
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
@@ -790,6 +803,8 @@ constexpr uint32_t kCaseMoreMaxC = 5u;
 inline int32_t caseOffsetDeciC(const ThermalPolicyParams &p, uint32_t moreC) {
     return p.shellOffsetDeciC - static_cast<int32_t>(moreC <= kCaseMoreMaxC ? moreC : 0u) * 10;
 }
+// Charging goes by the case as it is: neither that setting nor a freer profile lets a warm tablet charge faster.
+inline int32_t caseChargeOffsetDeciC(const ThermalPolicyParams &p) { return p.shellOffsetDeciC > 0 ? p.shellOffsetDeciC : 0; }
 inline uint32_t dieLimitMaxC(uint32_t wallC) { return wallC >= 97u && wallC <= kWallMaxC ? wallC - 4u : 93u; }
 inline ThermalPolicyParams thermalPolicyTuned(const ThermalPolicyParams &base, uint32_t dieC, uint32_t gpuC, uint32_t wallC = 0u) {
     ThermalPolicyParams p = base;
@@ -1463,6 +1478,11 @@ constexpr uint16_t kAdc5ChSysTherm3   = 0x144u; // PM8550  AMUX1_THM_100K_PU (So
 constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (oled_ntc_usr)
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
 constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
+// The two contacts of the USB socket ("usb_temp_adc_l", "usb_temp_adc_r" in live.dts:14535-14549), on two of the PMIC's pins with the same
+// 100 kOhm pull-up, settling time and thermistor as the others. The stock kernel reads them as a voltage and looks it up; as a ratio to
+// the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
+constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA GPIO 18
 
 // Strictly whitelisted writable byte offsets on APPS-owned adc-sdam0 (PPID=0x090).
 // NEVER permits writes to SDAM header (0x40..0x44) or periodic TM regs (0x4c..0x4d, 0x56..0x5b).

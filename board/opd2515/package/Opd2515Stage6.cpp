@@ -35,6 +35,7 @@ extern "C" volatile uint32_t opd2515_sleep_trim;   // Opd2515Sleep.cpp
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
+void opd2515_cmd_refuse(void);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_fw_list_slot_part(const char *part_base, const char *dir_path, const char *filter);
 int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
@@ -3284,7 +3285,7 @@ int cmdS6(const char *line) {
     } else if (opd2515_penchg_handle_s6_cmd(arg)) {
         return 1;
     }
-    else { sm8845_usbcon_printf("\r\n[s6] unknown subcommand; try 's6 help'\r\n"); return 1; }
+    else { sm8845_usbcon_printf("\r\n[s6] unknown subcommand; try 's6 help'\r\n"); opd2515_cmd_refuse(); return 1; }
 
     (void)launchS6Cmd(cmd);
     return 1;

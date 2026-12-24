@@ -196,9 +196,11 @@ inline const Mode *pickMode(const Mode *modes, uint32_t n, uint32_t lowMv, uint3
 // What the adapter measures at its end less what the pump measures here, divided by the current: cable and plugs. The current allowed
 // for it is the stock device tree's (ufcs_input_impedance, current_drop_table): it keeps a bad cable cool now that nobody else looks.
 // One step differs. From 480 mOhm on the stock system leaves for ordinary charging at 5 V, which draws 1.77 A through the same cable.
-// Heat in the cable comes from the current alone, so we stay and take no more than that, for nearly twice the power at the battery.
+// Heat in the cable comes from the current alone, so we stay and take no more than that, for nearly twice the power at the battery, but only
+// while the temperature of the socket is really being read and nothing is unusual about it (Opd2515PlugTemp.h). Otherwise the stock's 0.
 struct ImpedanceStep { uint16_t mohm, ma; };
-constexpr ImpedanceStep kImpedance[] = {{125u, 10000u}, {130u, 8000u}, {190u, 5000u}, {250u, 4000u}, {340u, 3000u}, {380u, 2000u}, {480u, 1700u}, {700u, 0u}};
+constexpr uint16_t kImpedanceOwnMa = 1700u;    // the step that differs
+constexpr ImpedanceStep kImpedance[] = {{125u, 10000u}, {130u, 8000u}, {190u, 5000u}, {250u, 4000u}, {340u, 3000u}, {380u, 2000u}, {480u, kImpedanceOwnMa}, {700u, 0u}};
 constexpr uint32_t kImpedanceFreeMa = 6100u, kImpedanceAvg = 10u, kImpedanceFromMa = 1000u;
 
 inline uint32_t impedanceLimitMa(uint32_t mohm) {
@@ -227,8 +229,30 @@ struct Impedance {
         return true;
     }
     bool worse() const { return mohm >= 250u && mohm > first + first / 2u; }
-    uint32_t limitMa() const { return worse() ? 0u : allowed; }
+    uint32_t limitMa(bool plugFine) const { return worse() || (allowed <= kImpedanceOwnMa && !plugFine) ? 0u : allowed; }
 };
+
+// ---- The adapter's watchdog ----
+// If this driver dies the adapter goes back to 5 V by itself. An adapter that does not promise that is not used (oplus_chg_ufcs.c:3145-3149).
+// 1 = promised, -1 = refused, 0 = another message.
+inline int watchdogAnswer(const Msg &m) {
+    Refusal r;
+    if (m.type == kTypeCtrl && m.command == kAccept) return 1;
+    return parseRefusal(m, r) ? -1 : 0;
+}
+
+// ---- After the end ----
+// The ordinary charger's input is off while the pumps work. It must not get 9 V when it comes back: wait for 5 V, ask again with a hard reset,
+// and only after three seconds without success do what the stock driver does after 300 ms, go on (oplus_chg_ufcs.c:2565; its input has its own
+// limit against too much voltage).
+constexpr uint32_t kBackMv = 5600u, kBackResetMs = 1000u, kBackMs = 3000u;
+enum Back : uint8_t { kBackWait = 0, kBackReset, kBackThere, kBackGiveUp };
+constexpr uint32_t kBackUnread = ~0u;       // no measurement in this round
+inline Back backStep(uint32_t mv, uint32_t waitedMs, bool resetSent) {
+    if (mv < kBackMv) return kBackThere;
+    if (waitedMs >= kBackMs) return kBackGiveUp;
+    return !resetSent && waitedMs >= kBackResetMs ? kBackReset : kBackWait;
+}
 
 }  // namespace opd2515_ufcs
 

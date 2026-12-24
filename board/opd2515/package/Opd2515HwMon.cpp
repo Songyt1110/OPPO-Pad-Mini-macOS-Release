@@ -1015,13 +1015,17 @@ extern "C" void opd2515_cmd_note(int (*fn)(const char *line)) {
     const uint32_t i = __atomic_fetch_add(&gCmdFnCount, 1u, __ATOMIC_ACQ_REL);
     if (i < 16u) gCmdFns[i] = fn;
 }
+// A command that was understood and not carried out: whoever wrote it gets an error, not only a line on the console.
+static thread_t volatile gCmdRefusedFor;
+extern "C" void opd2515_cmd_refuse(void) { __atomic_store_n(&gCmdRefusedFor, current_thread(), __ATOMIC_RELEASE); }
 static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     char line[96] = {};
     if (req->newptr == USER_ADDR_NULL) return SYSCTL_OUT(req, line, 1u);
     if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
     const int err = SYSCTL_IN(req, line, req->newlen);
     if (err != 0) return err;
-    for (uint32_t i = 0; i < 16u; ++i) if (gCmdFns[i] && gCmdFns[i](line) != 0) return 0;
+    __atomic_store_n(&gCmdRefusedFor, static_cast<thread_t>(nullptr), __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < 16u; ++i) if (gCmdFns[i] && gCmdFns[i](line) != 0) return __atomic_load_n(&gCmdRefusedFor, __ATOMIC_ACQUIRE) == current_thread() ? EINVAL : 0;
     return ENOENT;
 }
 
@@ -1210,13 +1214,14 @@ static void registerSysctls() {
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");
     regChild(&gOidAlsEnable,   "als_enable",   kRwInt,    sysctlAlsEnable,   "I", "tcs3720 auto-brightness enable (0/1)");
+    // The control centre writes the limit as the user; it can only make charging stop earlier. Modes and profile come from root's opd-tuned.
     regChild(&gOidChargeLimit, "charge_limit", kRwInt,    sysctlChargeLimit, "I", "Battery charge limit (0=off, 60..95)");
     regChild(&gOidHallEnable,  "hall_enable",  kRwInt,    sysctlHallEnable,  "I", "Hall magnetic cover enable (0/1)");
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
-    regChild(&gOidPowerMode,   "power_mode",   kRwInt,    sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only)");
-    regChild(&gOidChargeMode,  "charge_mode",  kRwInt,    sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
-    regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only)");
+    regChild(&gOidChargeMode,  "charge_mode",  kRwIntRoot, sysctlChargeMode,  "I", "Charging: 0 = as the stock system, 1 = fast (by cell voltage alone)");
+    regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
