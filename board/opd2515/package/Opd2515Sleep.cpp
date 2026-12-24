@@ -26,6 +26,8 @@
 #include "Opd2515Sleep.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515UfsPark.h"
+extern "C" int sm8845_ufs_reset_now(void);
+extern "C" void sm8845_ufs_link_lost(void);
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 // drivers/ArmCpu/ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
@@ -796,6 +798,14 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (a[0]) { gUfsGroups = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & kUfsParkAll; gUfsHold = strcmp(b, "hold") == 0 ? 1u : 0u; }
         sm8845_usbcon_printf("\r\n[slp] ufs groups=0x%x hold=%u last park=%d unpark=%d link=0x%x now=0x%x\r\n", gUfsGroups, gUfsHold, gUfsRc[0], gUfsRc[1], gUfsLink,
                              opd2515_ufs_link());
+    } else if (strcmp(what, "disk") == 0) {   // slp disk reset | lost: the storage controller's error path, tried on purpose
+        const uint64_t t0 = mach_absolute_time();
+        int rc = 1;
+        if (strcmp(a, "reset") == 0) rc = sm8845_ufs_reset_now();
+        else if (strcmp(a, "lost") == 0) { sm8845_ufs_link_lost(); rc = 0; }
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        sm8845_usbcon_printf("\r\n[slp] disk %s rc=%d, %llu ms, link=0x%x\r\n", a, rc, ns / 1000000ULL, opd2515_ufs_link());
     } else if (strcmp(what, "crash") == 0) {
         uint32_t p[3] = {};
         opd2515_crash_plan(p);

@@ -13,6 +13,7 @@
 #include "Opd2515UfsPark.h"
 
 extern "C" void sm8845_ufs_coherent_check(void);   // kernel patch 0054
+extern "C" void sm8845_ufs_link_lost(void);        // kernel patch 0066: the next request resets the controller first
 
 namespace {
 
@@ -156,5 +157,6 @@ extern "C" int opd2515_ufs_unpark(void) {
     if ((rd(gHc, kHcs) & 0xbu) != 0xbu) rc = rc ? rc : -6;
     wr(gHc, kAhit, gAhit);
     wr(gHc, kIe, gIe);
+    if (rc) sm8845_ufs_link_lost();
     return rc ? rc : bad;
 }
