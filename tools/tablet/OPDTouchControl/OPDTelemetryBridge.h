@@ -145,6 +145,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on
 - (BOOL)readHallEnable;
 - (BOOL)setHallEnable:(BOOL)enable;
+- (int32_t)readPowerMode;             // kern.opd2515.power_mode in force: -1 unavailable, 0=stock, 1=saver, 2=free
+- (BOOL)readOnAdapter;
+- (int32_t)readEnergyModeForAdapter:(BOOL)adapter;   // macOS's choice: 0=automatic, 1=low power, 2=high power
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
 - (int32_t)readUsbOtgMode;            // -1 unavailable, 0=off, 1=USB 2.0, 2=USB 3.x exp

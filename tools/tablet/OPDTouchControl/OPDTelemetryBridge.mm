@@ -7,6 +7,8 @@
 
 #include "Opd2515TelemetryProto.h"
 
+#include <IOKit/ps/IOPSKeys.h>
+#include <IOKit/ps/IOPowerSources.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
@@ -14,6 +16,8 @@
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
 #include <time.h>
+
+extern "C" CFDictionaryRef IOPMCopyActivePMPreferences(void);   // IOKit; what pmset -g custom prints
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
@@ -497,6 +501,21 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable { return readSysctlInt("kern.opd2515.hall_enable", 0) != 0; }
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
+- (int32_t)readPowerMode { return readSysctlInt("kern.opd2515.power_mode", -1); }
+- (BOOL)readOnAdapter {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return NO;
+    CFStringRef type = IOPSGetProvidingPowerSourceType(info);
+    const BOOL ac = type && CFEqual(type, CFSTR(kIOPMACPowerKey));
+    CFRelease(info);
+    return ac;
+}
+- (int32_t)readEnergyModeForAdapter:(BOOL)adapter {
+    NSDictionary *all = CFBridgingRelease(IOPMCopyActivePMPreferences());
+    NSDictionary *one = [all isKindOfClass:NSDictionary.class] ? all[adapter ? @kIOPMACPowerKey : @kIOPMBatteryPowerKey] : nil;
+    NSNumber *mode = [one isKindOfClass:NSDictionary.class] ? one[@"LowPowerMode"] : nil;
+    return [mode isKindOfClass:NSNumber.class] ? mode.intValue : 0;
+}
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 - (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }

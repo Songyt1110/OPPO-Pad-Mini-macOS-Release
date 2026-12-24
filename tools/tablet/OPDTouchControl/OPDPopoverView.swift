@@ -365,6 +365,7 @@ final class OPDTelemetryStore: ObservableObject {
     func setAlsEnable(_ on: Bool) {
         if bridge.setAlsEnable(on) {
             alsEnable = on
+            OPDTuneStore.shared.set(.screenAuto, on ? 1 : 0)   // kept over a restart
             onControlSwitchesChanged?()
         }
     }
@@ -375,6 +376,7 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setChargeLimit(val) {
             chargeLimitOn = enabled
             chargeLimitPct = targetPct
+            OPDTuneStore.shared.set(.chargeLimit, Int(val))
             onControlSwitchesChanged?()
         }
     }
@@ -382,6 +384,7 @@ final class OPDTelemetryStore: ObservableObject {
     func setHallEnable(_ on: Bool) {
         if bridge.setHallEnable(on) {
             hallEnable = on
+            OPDTuneStore.shared.set(.cover, on ? 1 : 0)
             onControlSwitchesChanged?()
         }
     }
@@ -600,6 +603,8 @@ struct OPDPopoverView: View {
                 powerCard
                 // 2. SoC Clocks & Thermal
                 socCard
+                // 2.5. Performance, charging, refresh rate (OPDTuneView.swift)
+                OPDTuneQuickCard(tint: kCCGlassTint)
                 // 3. Frame Pacing & Wi-Fi
                 frameAndWifiCard
                 // 3.5. USB-C OTG Quick Toggle (ColorOS-style on-demand peripheral switch)

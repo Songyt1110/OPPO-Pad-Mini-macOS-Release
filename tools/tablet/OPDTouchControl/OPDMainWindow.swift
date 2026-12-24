@@ -13,6 +13,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case touch
     case keyboard
     case display
+    case tune
     case power
     case update
 
@@ -23,6 +24,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "触控与手势"
         case .keyboard: return "虚拟键盘"
         case .display:  return "显示与传感"
+        case .tune:     return "性能与硬件"
         case .power:    return "电源与系统"
         case .update:   return "系统更新"
         }
@@ -33,6 +35,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "hand.point.up.left.and.text"
         case .keyboard: return "keyboard"
         case .display:  return "display"
+        case .tune:     return "slider.horizontal.3"
         case .power:    return "battery.75percent"
         case .update:   return "arrow.triangle.2.circlepath.circle"
         }
@@ -239,6 +242,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(store: store, kbd: kbd)))
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
+        case .tune:
+            return NSHostingController(rootView: AnyView(OPDTuneSettingsView()))
         case .power:
             return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
         case .update:
