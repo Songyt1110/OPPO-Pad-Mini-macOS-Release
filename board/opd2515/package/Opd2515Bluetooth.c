@@ -856,6 +856,16 @@ static bool bt_hw_bringup_with_retry(void) {
     }
 }
 
+extern volatile uint32_t opd2515_sleep_trim;    /* Opd2515Sleep.cpp */
+
+/* The controller is off: its share of the supplies goes back too; bt_hw_bringup asks for all of them again. Android has no such case, there the
+   controller stays on. S3D has no other user on this board; the other five keep what the Wi-Fi driver asks for. */
+__attribute__((noinline))
+static void bt_supplies_release(void) {
+    static const char *const kSupplies[6] = { "S3D_E0", "S4F_E0", "S4D_E0", "S2D_E0", "L2D_E0", "L3D_E0" };
+    for (unsigned i = 0u; i < 6u; ++i) (void)opd2515_rpmh_vrm_vote_client(kSupplies[i], OPD_VRM_CLIENT_BT, 0u, 0u, 0);
+}
+
 __attribute__((noinline))
 static void bt_hw_shutdown(void) {
     gHwReady = false;
@@ -864,6 +874,7 @@ static void bt_hw_shutdown(void) {
     if (gBtApid >= 0) (void)spmi_wr8(gBtApid, 0x44, 0x00); /* bt_en LOW */
     if (gSe) bt_wr32(gSe, 0x634u, 1u << 1);
     (void)opd2515_rpmh_clk_vote_client("rfclka1", OPD_CLK_CLIENT_BT, 0);
+    if ((opd2515_sleep_trim & 1u) != 0u) bt_supplies_release();
     sm8845_usbcon_printf("[bt] controller powered DOWN\r\n");
 }
 

@@ -28,6 +28,10 @@
 #include "Opd2515UfsPark.h"
 extern "C" int sm8845_ufs_reset_now(void);
 extern "C" void sm8845_ufs_link_lost(void);
+// slp trim: supplies that are given back for a deep sleep, one bit per step, off until each is measured and shown to come back. Android's board holds
+// none of them asleep: 1 = Bluetooth's, 2 = the microphone's (BOB1, after a recording), 4 = Bluetooth rests before the votes are written.
+extern "C" volatile uint32_t opd2515_sleep_trim;
+volatile uint32_t opd2515_sleep_trim;
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 // drivers/ArmCpu/ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
@@ -514,6 +518,7 @@ int gDispRc[2] = {1, 1};   // stored before the last sleep, rebuilt after it
 // C1A_E0 is rfclka1, the reference clock of the Bluetooth and Wi-Fi chip. Without it for a minute the Bluetooth controller never answers
 // again and bluetoothd restarts for good, so it stays while that controller is up.
 uint32_t gBtClock = 1u;    // slp btclk
+bool gBtFirst;             // this sleep: Bluetooth went first
 volatile uint32_t gVotesByHand;   // the console changed the table
 bool btUp(void) {
     uint8_t up = 0u;
@@ -584,6 +589,9 @@ void goDown(void) {
     gEntriesBefore = armcpu_sleep_stats.entries;
     gDispRc[0] = gDispOff && gDepth == 3u && !gVotesByHand ? opd2515_dpu_power_save() : 1;
     if (gLongestS != 0u && armcpu_sleep_wake_after(0, 0u) == 0u) { (void)armcpu_sleep_wake_after(1, gLongestS); gLongestOurs = 1u; }
+    // Bluetooth first, then the table: with its controller off the clock buffer of its chip can rest as well.
+    gBtFirst = (opd2515_sleep_trim & 4u) != 0u;
+    if (gBtFirst) gBtRc = opd2515_bt_sleep(1);
     fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     (void)armcpu_sleep_register_poll(poll, gPollMs);
@@ -593,7 +601,7 @@ void goDown(void) {
     __atomic_store_n(&gSleeping, 1u, __ATOMIC_RELEASE);
     opd2515_wifi_net_sleep(1);   // the access point is told, so it accepts a new join at once after the wake
     gAudioRc = opd2515_audio_sleep(1);
-    gBtRc = opd2515_bt_sleep(1);
+    if (!gBtFirst) gBtRc = opd2515_bt_sleep(1);
     IOLog("opd2515 sleep: going to sleep, wake-after %u s\n", armcpu_sleep_wake_after(0, 0u));
     gParkRc = gGpuPark && gDepth >= 3u ? opd2515_gpu_park(1, 600u) : 1;
     gUsbRc[0] = gUsbRest ? opd2515_usb_console_sleep(1) : 1;
@@ -844,6 +852,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
     } else if (strcmp(what, "btclk") == 0) {
         if (a[0]) gBtClock = a[0] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[slp] bluetooth clock stays in sleep: %u, pins held rc=%d\r\n", gBtClock, gBtRc);
+    } else if (strcmp(what, "trim") == 0) {   // slp trim [sum of 1 Bluetooth supplies back, 2 microphone supply back after a recording, 4 Bluetooth before the votes]
+        if (a[0]) opd2515_sleep_trim = static_cast<uint32_t>(strtoul(a, nullptr, 0)) & 7u;
+        sm8845_usbcon_printf("\r\n[slp] trim=%u, bluetooth first in the last sleep=%u rc=%d\r\n", opd2515_sleep_trim, gBtFirst, gBtRc);
     } else if (strcmp(what, "usb") == 0) {
         if (a[0]) gUsbRest = a[0] == '1' ? 1u : 0u;
         sm8845_usbcon_printf("\r\n[slp] usb console rests in sleep: %u, last stop=%d start=%d\r\n", gUsbRest, gUsbRc[0], gUsbRc[1]);

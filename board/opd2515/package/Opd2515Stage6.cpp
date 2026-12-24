@@ -31,6 +31,7 @@ extern "C" {
 #include "qcom/ShengGpr.h"
 #include "qcom/ShengAudioReach.h"
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
+extern "C" volatile uint32_t opd2515_sleep_trim;   // Opd2515Sleep.cpp
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
@@ -2671,6 +2672,7 @@ void runMicCapture(bool liveContinuous) {
                          gMicCap.peakCh0, gMicCap.peakCh1,
                          (unsigned long long)mean, (unsigned long long)gMicCap.nonZero);
     if (liveContinuous) mmioWr32(rstW.va, 0x04u, 0u);   // the codec waits in reset; every start pulses it anyway
+    if (liveContinuous && (opd2515_sleep_trim & 2u) != 0u) (void)opd2515_rpmh_vrm_vote("B1B_E0", 0u, 7u, 0);   // every start asks for it again
     rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
 }
 
