@@ -14,6 +14,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include "Opd2515WpssProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <string.h>
@@ -136,7 +137,7 @@ constexpr uint32_t kWifiClientPort = 0x100u;
 
 constexpr uint32_t kQmiRingCap = 32u;
 struct QmiRxSlot {
-    uint32_t srcNode, srcPort, len;
+    uint32_t generation, srcNode, srcPort, len;
     uint8_t  data[512];
 };
 IOSimpleLock *gQmiLock = nullptr;
@@ -148,21 +149,46 @@ volatile uint32_t gQmiDropCnt = 0;
 volatile uint32_t gQmiTruncCnt = 0;
 volatile uint32_t gQmiStaleTxnCnt = 0;
 
-void wifiClearQmiRing() {
-    if (!gQmiLock) return;
-    IOSimpleLockLock(gQmiLock);
-    gQmiHead = 0u;
-    gQmiCount = 0u;
-    IOSimpleLockUnlock(gQmiLock);
-}
-
 extern volatile bool gWifiFwMemReady;
 extern volatile bool gWifiFwInitDone;
 extern volatile bool gWifiFwReadyInd;
 extern volatile bool gWifiCalDoneInd;
+uint32_t gQmiGeneration = 0;
+
+uint32_t wifiQmiGeneration() {
+    return __atomic_load_n(&gQmiGeneration, __ATOMIC_ACQUIRE);
+}
+
+// Bind the complete mission sequence, including the early indication latches,
+// to one restart. A manual step may also start a new sequence after a restart.
+void wifiBindQmi(bool reset) {
+    if (!gQmiLock) return;
+    IOSimpleLockLock(gQmiLock);
+    const uint32_t generation = opd2515_wpss_generation();
+    if (reset || generation != wifiQmiGeneration()) {
+        gQmiHead = gQmiCount = 0;
+        gWifiCalDoneInd = false;
+        gWifiFwReadyInd = false;
+        gWifiFwInitDone = false;
+        gWifiFwMemReady = false;
+        __atomic_store_n(&gQmiGeneration, generation, __ATOMIC_RELEASE);
+    }
+    IOSimpleLockUnlock(gQmiLock);
+}
+
+bool wifiWlfwHealthy(const OpdWlfwEndpoint &peer) {
+    return peer.generation == wifiQmiGeneration() &&
+           opd2515_wpss_wlfw_current(peer.generation, peer.node, peer.port);
+}
 
 void wifiQrtrRxCb(uint32_t srcNode, uint32_t srcPort, const uint8_t *data, uint32_t len) {
     if (!gQmiLock || !data || len < 7u) return;
+    IOSimpleLockLock(gQmiLock);
+    const uint32_t generation = wifiQmiGeneration();
+    if (!opd2515_wpss_wlfw_current(generation, srcNode, srcPort)) {
+        IOSimpleLockUnlock(gQmiLock);
+        return;
+    }
     // Latch critical WLFW indications immediately so even a ring burst cannot lose them.
     if (data[0] == 0x04u) {
         uint16_t mid = static_cast<uint16_t>(data[3] | (static_cast<uint16_t>(data[4]) << 8));
@@ -171,9 +197,9 @@ void wifiQrtrRxCb(uint32_t srcNode, uint32_t srcPort, const uint8_t *data, uint3
         if (mid == 0x003eu) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiCalDoneInd), 1u, __ATOMIC_RELEASE);
         if (mid == 0x0021u) __atomic_store_n(reinterpret_cast<volatile uint8_t *>(&gWifiFwReadyInd), 1u, __ATOMIC_RELEASE);
     }
-    IOSimpleLockLock(gQmiLock);
     if (gQmiCount < kQmiRingCap) {
         QmiRxSlot &s = gQmiRing[(gQmiHead + gQmiCount) & (kQmiRingCap - 1u)];
+        s.generation = generation;
         s.srcNode = srcNode; s.srcPort = srcPort;
         if (len > sizeof(s.data)) {
             s.len = static_cast<uint32_t>(sizeof(s.data));
@@ -235,12 +261,6 @@ void dumpQmiTlvs(const char *tag, uint16_t msgId, const uint8_t *msg, uint32_t l
     uint16_t txn = rdLe16(msg + 1);
     uint16_t mid = rdLe16(msg + 3);
     uint16_t tlvLen = rdLe16(msg + 5);
-    if (ctrl == 0x04u) {
-        if (mid == 0x0037u) gWifiFwMemReady = true;
-        if (mid == 0x0038u) gWifiFwInitDone = true;
-        if (mid == 0x003eu) gWifiCalDoneInd = true;
-        if (mid == 0x0021u) gWifiFwReadyInd = true;
-    }
     if (tag) {
         sm8845_usbcon_printf("[s6] QMI %s rx: ctrl=0x%02x txn=%u msg=0x%04x len=%u (raw=%u)\r\n",
                              tag, ctrl, txn, mid, tlvLen, len);
@@ -296,9 +316,36 @@ void dumpQmiTlvs(const char *tag, uint16_t msgId, const uint8_t *msg, uint32_t l
     }
 }
 
+// Keep the 512-byte receive payload off the kernel stack. Each synchronous
+// consumer owns its copy and never formats TLVs while holding the spin lock.
+struct QmiReader {
+    QmiRxSlot *slot = static_cast<QmiRxSlot *>(IOMallocData(sizeof(QmiRxSlot)));
+    ~QmiReader() { if (slot) IOFreeData(slot, sizeof(QmiRxSlot)); }
+
+    bool pop(const OpdWlfwEndpoint &peer) {
+        IOSimpleLockLock(gQmiLock);
+        const bool has = gQmiCount != 0;
+        if (has) {
+            *slot = gQmiRing[gQmiHead];
+            gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u);
+            --gQmiCount;
+        }
+        IOSimpleLockUnlock(gQmiLock);
+        if (!has) { IOSleep(10); return false; }
+        return peer.matches(slot->generation, slot->srcNode, slot->srcPort) && wifiWlfwHealthy(peer);
+    }
+};
+
 bool sendQmiWlfwSync(uint32_t node, uint32_t port, uint16_t txn, uint16_t msgId,
                      const uint8_t *tlvs, uint16_t tlvLen, const char *label,
                      uint16_t *outRes = nullptr, uint16_t *outErr = nullptr) {
+    const OpdWlfwEndpoint peer{wifiQmiGeneration(), node, port};
+    if (outRes) *outRes = 0xffffu;
+    if (outErr) *outErr = 0xffffu;
+    if (!gQmiLock || !wifiWlfwHealthy(peer)) return false;
+    QmiReader reader;
+    if (!reader.slot) return false;
+    if (tlvLen && !tlvs) return false;
     uint32_t total = 7u + tlvLen;
     if (total + 36u > OPD2515_WPSS_QRTR_MAX_MSG) return false;
     uint8_t *pkt = static_cast<uint8_t *>(IOMallocData(total));
@@ -307,52 +354,43 @@ bool sendQmiWlfwSync(uint32_t node, uint32_t port, uint16_t txn, uint16_t msgId,
     pkt[1] = static_cast<uint8_t>(txn); pkt[2] = static_cast<uint8_t>(txn >> 8);
     pkt[3] = static_cast<uint8_t>(msgId); pkt[4] = static_cast<uint8_t>(msgId >> 8);
     pkt[5] = static_cast<uint8_t>(tlvLen); pkt[6] = static_cast<uint8_t>(tlvLen >> 8);
-    if (tlvLen && tlvs) memcpy(pkt + 7u, tlvs, tlvLen);
+    if (tlvLen) memcpy(pkt + 7u, tlvs, tlvLen);
 
+    opd_wifi_fault_note(WF_QMI, msgId, txn);
     int rc = opd2515_wpss_qrtr_send(node, port, kWifiClientPort, pkt, total);
     IOFreeData(pkt, total);
     if (rc != 0) {
+        opd_wifi_fault_note(WF_QMI_FAILED, msgId, txn, UINT32_MAX, rc);
         if (label) sm8845_usbcon_printf("[s6] QMI %s send failed rc=%d\r\n", label, rc);
         return false;
     }
-    bool gotResp = false;
     uint16_t res = 0xffffu, err = 0xffffu;
-    for (unsigned idle = 0; idle < 350u; ) {
-        QmiRxSlot slot = {};
-        bool has = false;
-        IOSimpleLockLock(gQmiLock);
-        if (gQmiCount > 0u) {
-            slot = gQmiRing[gQmiHead];
-            gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u);
-            gQmiCount--;
-            has = true;
+    uint64_t deadline;
+    clock_interval_to_deadline(3500u, kMillisecondScale, &deadline);
+    const auto wait = opdWlfwWait([&]() { return wifiWlfwHealthy(peer); },
+                                  [&]() { return mach_absolute_time() >= deadline; }, [&]() {
+        if (!reader.pop(peer)) return false;
+        const QmiRxSlot &slot = *reader.slot;
+        const uint8_t ctrl = slot.data[0];
+        const uint16_t rxTxn = rdLe16(slot.data + 1u), rxMid = rdLe16(slot.data + 3u);
+        if (opdWlfwReply(ctrl, rxMid, rxTxn, msgId, txn)) {
+            dumpQmiTlvs(label, rxMid, slot.data, slot.len, &res, &err);
+            return true;
         }
-        IOSimpleLockUnlock(gQmiLock);
-        if (has) {
-            uint8_t ctrl = slot.data[0];
-            uint16_t rxTxn = rdLe16(slot.data + 1u);
-            uint16_t rxMid = rdLe16(slot.data + 3u);
-            const bool isMatch = (ctrl == 0x02u && rxMid == msgId && rxTxn == txn);
-            dumpQmiTlvs(ctrl == 0x04u ? "IND" : label, rxMid, slot.data, slot.len,
-                        isMatch ? &res : nullptr,
-                        isMatch ? &err : nullptr);
-            if (isMatch) {
-                gotResp = true;
-                break;
-            }
-            if (ctrl == 0x02u && rxMid == msgId && rxTxn != txn) {
-                __atomic_fetch_add(&gQmiStaleTxnCnt, 1u, __ATOMIC_RELAXED);
-                sm8845_usbcon_printf("[s6] QMI %s ignoring stale txn=%u (want=%u)\r\n",
-                                     label ? label : "?", rxTxn, txn);
-            }
-        } else {
-            IOSleep(10);
-            idle++;
-        }
+        if (ctrl == 0x04u) dumpQmiTlvs("IND", rxMid, slot.data, slot.len);
+        if (ctrl == 0x02u && rxMid == msgId)
+            __atomic_fetch_add(&gQmiStaleTxnCnt, 1u, __ATOMIC_RELAXED);
+        return false;
+    });
+    const bool gotResp = wait == OpdWlfwResult::Done;
+    if (wait == OpdWlfwResult::Aborted) {
+        res = err = 0xffffu;
+        if (label) sm8845_usbcon_printf("[s6] QMI %s aborted (WPSS generation %u lost)\r\n", label, peer.generation);
     }
+    opd_wifi_fault_note(gotResp && !res ? WF_QMI_DONE : WF_QMI_FAILED, msgId, txn, res, err);
     if (outRes) *outRes = res;
     if (outErr) *outErr = err;
-    if (!gotResp && label) sm8845_usbcon_printf("[s6] QMI %s (0x%04x): TIMEOUT\r\n", label, msgId);
+    if (wait == OpdWlfwResult::Timeout && label) sm8845_usbcon_printf("[s6] QMI %s (0x%04x): TIMEOUT\r\n", label, msgId);
     return gotResp && res == 0u;
 }
 
@@ -387,7 +425,27 @@ void runWifiSurveyReadOnly() {
     opd2515_fw_list_part("modem_a", "image", "regdb");
 }
 
+bool drainWifiInds(unsigned loops, volatile bool *stopFlag = nullptr) {
+    OpdWlfwEndpoint peer{wifiQmiGeneration(), 0, 0};
+    if (!gQmiLock || opd2515_wpss_get_wlfw(&peer.node, &peer.port, nullptr)) return false;
+    QmiReader reader;
+    if (!reader.slot) return false;
+    uint64_t deadline;
+    clock_interval_to_deadline(loops * 10u, kMillisecondScale, &deadline);
+    const auto wait = opdWlfwWait([&]() { return wifiWlfwHealthy(peer); },
+                                  [&]() { return mach_absolute_time() >= deadline; }, [&]() {
+        if (stopFlag && __atomic_load_n(stopFlag, __ATOMIC_ACQUIRE)) return true;
+        if (reader.pop(peer) && reader.slot->data[0] == 0x04u) {
+            const auto &slot = *reader.slot;
+            dumpQmiTlvs("IND", rdLe16(slot.data + 3u), slot.data, slot.len);
+        }
+        return false;
+    });
+    return wait != OpdWlfwResult::Aborted;
+}
+
 void runWifiQmiProbe() {
+    wifiBindQmi(false);
     sm8845_usbcon_printf("\r\n[s6] === Stage-1 WCN7750 QMI WLFW Handshake Probe (icnss2 power + exact ath12k QMI order, 0 radio MMIO) ===\r\n");
     // 1. Power the 5 WCN7750 RPMh rails (exact stock PMIC5 modes & voltages from live.dts + regulator_summary.txt)
     //    + rfclka1 + assert wlan_en (GPIO 16) BEFORE WPSS QMI!
@@ -415,6 +473,7 @@ void runWifiQmiProbe() {
         sm8845_usbcon_printf("[s6] WPSS boot failed or QMI_WLFW not ready\r\n");
         return;
     }
+    wifiBindQmi(false); // A cold boot issues a new WPSS ticket too.
     uint32_t node = 0, port = 0, inst = 0;
     if (opd2515_wpss_get_wlfw(&node, &port, &inst) != 0) {
         sm8845_usbcon_printf("[s6] QMI_WLFW (svc=0x45) endpoint not discovered yet\r\n");
@@ -449,18 +508,7 @@ void runWifiQmiProbe() {
     (void)sendQmiWlfwSync(node, port, txn++, 0x0034u, tlvs, static_cast<uint16_t>(p - tlvs), "HOST_CAP(0x34)");
 
     // 4. Drain any immediate firmware indications (REQUEST_MEM 0x35 / FW_READY 0x21|0x38 / MSA_READY)
-    IOSleep(400);
-    for (;;) {
-        QmiRxSlot slot = {};
-        bool has = false;
-        IOSimpleLockLock(gQmiLock);
-        if (gQmiCount > 0u) {
-            slot = gQmiRing[gQmiHead]; gQmiHead = (gQmiHead + 1u) & 7u; gQmiCount--; has = true;
-        }
-        IOSimpleLockUnlock(gQmiLock);
-        if (!has) break;
-        dumpQmiTlvs("IND", rdLe16(slot.data + 3u), slot.data, slot.len);
-    }
+    if (!drainWifiInds(40u)) return;
 
     // 5. CAP_REQ (0x0024) + DEVICE_INFO_REQ (0x004C) (0 radio MMIO!)
     (void)sendQmiWlfwSync(node, port, txn++, 0x0024u, nullptr, 0u, "CAP_REQ(0x24)");
@@ -529,22 +577,8 @@ bool wifiDownloadBdfFile(uint32_t node, uint32_t port, uint16_t &txn, const char
     return ok;
 }
 
-void drainWifiInds(unsigned loops, volatile bool *stopFlag = nullptr) {
-    for (unsigned idle = 0; idle < loops; ) {
-        if (stopFlag && __atomic_load_n(stopFlag, __ATOMIC_ACQUIRE)) break;
-        QmiRxSlot slot = {};
-        bool has = false;
-        IOSimpleLockLock(gQmiLock);
-        if (gQmiCount > 0u) {
-            slot = gQmiRing[gQmiHead]; gQmiHead = (gQmiHead + 1u) & (kQmiRingCap - 1u); gQmiCount--; has = true;
-        }
-        IOSimpleLockUnlock(gQmiLock);
-        if (has) dumpQmiTlvs("IND", rdLe16(slot.data + 3u), slot.data, slot.len);
-        else     { IOSleep(10); idle++; }
-    }
-}
-
 void runWifiM3Only() {
+    wifiBindQmi(false);
     uint32_t node = 0, port = 0, inst = 0;
     if (opd2515_wpss_get_wlfw(&node, &port, &inst) != 0) {
         sm8845_usbcon_printf("[s6] Wi-Fi M3: WPSS/QMI_WLFW not active\r\n");
@@ -562,6 +596,7 @@ void runWifiM3Only() {
 }
 
 void runWifiModeOnly() {
+    wifiBindQmi(false);
     uint32_t node = 0, port = 0, inst = 0;
     if (opd2515_wpss_get_wlfw(&node, &port, &inst) != 0) {
         sm8845_usbcon_printf("[s6] Wi-Fi MODE: WPSS/QMI_WLFW not active\r\n");
@@ -841,6 +876,7 @@ bool wifiStepPower(bool on) {
         sm8845_usbcon_printf("[s6] Wi-Fi power: WPSS boot failed\r\n");
         return false;
     }
+    wifiBindQmi(false); // A cold boot issues a new WPSS ticket too.
     return true;
 }
 
@@ -997,8 +1033,8 @@ bool wifiStepCal(uint32_t node, uint32_t port, uint16_t &txn) {
     // Exact stock Android ipc-logging-initial.txt:308: SUBSYS_RESTART_LEVEL(1) right after MODE(7) ACK!
     (void)wifiStepSsr(node, port, txn, 1u);
     // Stock Android calibration takes ~8.1s before PIN_CONNECT_RESULT + CAL_DONE(0x3E) + FW_READY(0x21).
-    // Allow 16s of idle wait (draining queued indications does not burn idle budget).
-    drainWifiInds(1600u, &gWifiFwReadyInd);
+    // Bound elapsed time even while receiving unrelated indications.
+    if (!drainWifiInds(1600u, &gWifiFwReadyInd)) return false;
     sm8845_usbcon_printf("[s6] Wi-Fi post-CAL: calDone=%u fwReadyInd=%u\r\n",
                          gWifiCalDoneInd ? 1u : 0u, gWifiFwReadyInd ? 1u : 0u);
     return gWifiFwReadyInd && gWifiCalDoneInd;
@@ -1110,7 +1146,9 @@ bool wifiStepCfg(uint32_t node, uint32_t port, uint16_t &txn, bool directLink = 
     const uint32_t *shd = directLink ? kShadowV3Dl : kShadowV3NoDl;
     const uint32_t nShd = directLink ? 38u : 36u;
 
-    uint8_t tlvs[768];
+    constexpr size_t capacity = 768;
+    auto *tlvs = static_cast<uint8_t *>(IOMallocData(capacity));
+    if (!tlvs) return false;
     uint8_t *p = tlvs;
     // TLV 0x10: host_version "5.2.1.144V" (10 chars, stock Android icnss2)
     static const char kVer[] = "5.2.1.144V";
@@ -1138,7 +1176,9 @@ bool wifiStepCfg(uint32_t node, uint32_t port, uint16_t &txn, bool directLink = 
     }
     const char *lbl = directLink ? (includeShadowV3 ? "WLAN_CFG(dl+38)" : "WLAN_CFG(dl/nov3)")
                                  : (includeShadowV3 ? "WLAN_CFG(nodl+36)" : "WLAN_CFG(nodl/nov3)");
-    return sendQmiWlfwSync(node, port, txn++, 0x0023u, tlvs, static_cast<uint16_t>(p - tlvs), lbl);
+    bool ok = sendQmiWlfwSync(node, port, txn++, 0x0023u, tlvs, static_cast<uint16_t>(p - tlvs), lbl);
+    IOFreeData(tlvs, capacity);
+    return ok;
 }
 
 bool wifiStepMode(uint32_t node, uint32_t port, uint16_t &txn, uint32_t mode) {
@@ -1208,8 +1248,7 @@ void runWifiMissionProbe() {
     gWifiBarAddr = 0; gWifiBarSize = 0; gWifiInMission = false;
     memset(&gWifiS6Diag, 0, sizeof(gWifiS6Diag));
     opd2515_wifi_reset_state();
-    gWifiFwMemReady = false; gWifiFwInitDone = false; gWifiFwReadyInd = false; gWifiCalDoneInd = false;
-    wifiClearQmiRing();
+    wifiBindQmi(true);
 
     if (!ensureWifiSmmu()) return;
     if (!wifiStepPower(true)) return;
@@ -1228,7 +1267,7 @@ void runWifiMissionProbe() {
     if (qmpOk) gWifiS6Diag.healthBits |= OPD_WHEALTH_QMP_OK;
     else       sm8845_usbcon_printf("[s6] WARNING: Wi-Fi QMP voltage update failed after retry\r\n");
     if (!sendQmiWlfwSync(node, port, txn++, 0x004cu, nullptr, 0u, "DEVICE_INFO(0x4c)")) return;
-    drainWifiInds(50u, &gWifiFwMemReady);
+    if (!drainWifiInds(50u, &gWifiFwMemReady)) return;
 
     // Exact stock Android OPD2515 download order:
     //   /odm/etc/wifi/wcn7750/regdb.bin (type=4) -> /odm/etc/wifi/wcn7750/bdwlan.elf (type=1)
@@ -1256,7 +1295,7 @@ void runWifiMissionProbe() {
     if (!wifiStepAux(node, port, txn))  sm8845_usbcon_printf("[s6] WARNING: Wi-Fi AUX_UC_INFO failed\r\n");
     if (!wifiStepQdss(node, port, txn)) sm8845_usbcon_printf("[s6] WARNING: Wi-Fi QDSS_DNLD failed\r\n");
 
-    drainWifiInds(800u, &gWifiFwInitDone);
+    if (!drainWifiInds(800u, &gWifiFwInitDone)) return;
     gWifiS6Diag.fwInitDone = gWifiFwInitDone ? 1u : 0u;
     if (gWifiFwInitDone) gWifiS6Diag.healthBits |= OPD_WHEALTH_FW_INIT_DONE;
     wifiSmmuDumpFsr("post-ucode");
@@ -1304,9 +1343,9 @@ void runWifiMissionProbe() {
         IOSleep(100);
         wifiSmmuDumpFsr("post-mode0");
         opd2515_wpss_smp2p_dump();
-        if (opd2515_wpss_is_fatal()) {
+        if (!wifiWlfwHealthy({wifiQmiGeneration(), node, port})) {
             gWifiInMission = false;
-            sm8845_usbcon_printf("[s6] WPSS fatal detected post-MODE(0) (without QMI 0x4f!)\r\n");
+            sm8845_usbcon_printf("[s6] WPSS lost post-MODE(0) (without QMI 0x4f!)\r\n");
             opd2515_wpss_dump_crash_reason();
             return;
         }
@@ -1329,6 +1368,7 @@ static bool parseDecStep(const char **pp, uint32_t *out) {
 }
 
 void runWifiStepCmd() {
+    wifiBindQmi(false);
     const char *s = gWifiStepArg;
     while (*s == ' ') s++;
     sm8845_usbcon_printf("\r\n[s6] wifi step: '%s'\r\n", s);
@@ -1342,9 +1382,9 @@ void runWifiStepCmd() {
     if (strcmp(s, "restart") == 0) {
         opd2515_wifi_reset_state();
         IOSleep(60); // let wifiWorkerLoop observe ceReady=false before WPSS reset
-        gWifiInMission = false; gWifiFwMemReady = false; gWifiFwInitDone = false;
-        gWifiFwReadyInd = false; gWifiCalDoneInd = false;
+        gWifiInMission = false;
         int rc = opd2515_wpss_restart();
+        wifiBindQmi(true);
         sm8845_usbcon_printf("[s6] wifi step restart -> rc=%d\r\n", rc);
         return;
     }

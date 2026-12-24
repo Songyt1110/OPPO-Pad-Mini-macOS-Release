@@ -72,6 +72,8 @@ int  opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint32_t src_p
 int  opd2515_wpss_trigger_boot(void);
 int  opd2515_wpss_trigger_stop(void);
 int  opd2515_wpss_restart(void);
+uint32_t opd2515_wpss_generation(void);
+int  opd2515_wpss_wlfw_current(uint32_t generation, uint32_t node, uint32_t port);
 void opd2515_wpss_dump_crash_reason(void);
 int  opd2515_wpss_is_fatal(void);
 int  opd2515_wpss_smp2p_soc_wake(int wake);

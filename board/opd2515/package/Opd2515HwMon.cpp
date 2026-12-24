@@ -33,6 +33,7 @@ extern "C" {
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
 #include "Opd2515Wifi.h"
+#include "Opd2515WifiDiagProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 
 extern "C" {
@@ -149,6 +150,7 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
+static struct sysctl_oid       gOidWifiFault = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -679,6 +681,16 @@ static int sysctlWifiDiag(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return err;
 }
 
+static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    constexpr uint32_t cap = 8192u;
+    auto *buf = static_cast<char *>(IOMallocData(cap));
+    if (!buf) return ENOMEM;
+    int err = opd_wifi_format_fault(buf, cap);
+    if (!err) err = SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    IOFreeData(buf, cap);
+    return err;
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -988,6 +1000,7 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
+    regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

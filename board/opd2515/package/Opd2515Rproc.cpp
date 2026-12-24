@@ -24,6 +24,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
+#include "Opd2515WpssProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -292,12 +293,18 @@ char     gQmpArgMsg[96]          = {};
 volatile int32_t  gQmpArgRc      = 0;
 volatile uint32_t gQmpDoneSeq    = 0;
 
-bool enqueueCmd(uint32_t cmd) {
+OpdWpssTickets gWpssTickets;
+
+bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
     if (!gCmdLock || cmd == kCmdNone) return false;
     bool ok = false;
     IOSimpleLockLock(gCmdLock);
     if (gCmdCount < kCmdRingCap) {
         gCmdRing[(gCmdHead + gCmdCount) % kCmdRingCap] = cmd;
+        if (cmd == kCmdWpss || cmd == kCmdWpssRestart) {
+            const uint32_t next = gWpssTickets.issue();
+            if (ticket) *ticket = next;
+        }
         gCmdCount++;
         ok = true;
     } else {
@@ -516,20 +523,15 @@ void dumpCrashReason(const char *tag, uint16_t itemId, const QcomSmemPartition *
     for (uint32_t i = 0; i < copyLen; ++i) raw[i] = gSmemW.va[at + i];
 
     char text[129];
-    size_t out = 0;
-    uint32_t lastPrint = 0;
-    for (uint32_t i = 0; i < copyLen; ++i) {
-        if (raw[i] >= 32u && raw[i] < 127u) lastPrint = i + 1u;
-    }
-    for (uint32_t i = 0; i < lastPrint && out < sizeof(text) - 1u; ++i) {
-        const uint8_t b = raw[i];
-        if (b >= 32u && b < 127u) text[out++] = static_cast<char>(b);
-        else if (out > 0u && text[out - 1u] != ' ') text[out++] = ' ';
-    }
-    text[out] = 0;
+    const size_t out = opd_crash_text(text, sizeof(text), raw, copyLen, itemId == kWpssCrashItem);
     sm8845_usbcon_printf("[rproc] %s crash reason (item %u %s sz=%u): '%s'\r\n",
                          tag, itemId, where, sz, out ? text : "<empty>");
     uint32_t hexLen = copyLen < 64u ? copyLen : 64u;
+    if (itemId == kWpssCrashItem) {
+        for (uint32_t i = 0; i < hexLen; ++i) {
+            if (raw[i] == 0) { hexLen = i + 1u; break; }
+        }
+    }
     sm8845_usbcon_printf("[rproc] %s item %u hex(%uB):", tag, itemId, hexLen);
     for (uint32_t i = 0; i < hexLen; ++i) {
         sm8845_usbcon_printf(" %02x", raw[i]);
@@ -916,10 +918,13 @@ void serviceEdgeSmp2p(EdgeState &e) {
     if (qcom_smp2p_service(&e.p2p, "slave-kernel", &val, &changed)) {
         kickEdgeSmp2p(e);
     }
+    __atomic_store_n(&e.slaveBits, val, __ATOMIC_RELEASE);
     if (changed) {
         sm8845_usbcon_printf("[rproc] %s SMP2P slave-kernel=0x%x (chg=0x%x)\r\n", e.label, val, changed);
+        if (e.id == OPD_EDGE_WPSS) {
+            opd_wifi_fault_note((val & kSmp2pFatal) ? WF_FATAL : WF_SLAVE, val, gWpssInWlanLast);
+        }
     }
-    e.slaveBits = val;
     if ((changed & val & kSmp2pFatal)) {
         const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
                             (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
@@ -936,6 +941,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
             const uint32_t wChg = wVal ^ gWpssInWlanLast;
             if (wChg) {
                 gWpssInWlanLast = wVal;
+                opd_wifi_fault_note(WF_WLAN, wVal, val);
                 sm8845_usbcon_printf("[rproc] wpss SMP2P in 'wlan'=0x%x (chg=0x%x)\r\n", wVal, wChg);
             }
         }
@@ -1214,7 +1220,7 @@ void shutdownAdsp(bool dtb, bool mainImg) {
 
 // Forward declarations for GLINK clients pre-registered before edge bring-up
 void ensureGprChannelRegistered();
-void ensureWpssIpcrtrRegistered();
+bool ensureWpssIpcrtrRegistered();
 
 void runAdspBringup() {
     sm8845_usbcon_printf("\r\n[rproc] === ADSP PAS Bring-Up (PAS 36+1, 0x9f080000/0x9f100000, IPCC client 3) ===\r\n");
@@ -1385,34 +1391,34 @@ void runAdspBringup() {
 // ---- WCN7750 WPSS PAS Bring-Up + GLINK (`rproc wpss`, PAS 6, 0x99f00000, IPCC client 17) ----
 FwImg gWpssImg;
 
-void runWpssBringup() {
+bool startWpssFirmware() {
     sm8845_usbcon_printf("\r\n[rproc] === WCN7750 WPSS PAS Bring-Up (PAS 6, 0x99f00000, IPCC client 17) ===\r\n");
-    if (!ensureMapped() || !ensureIrqs()) return;
+    if (!ensureMapped() || !ensureIrqs()) return false;
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
     if (e.glinkStarted) {
         sm8845_usbcon_printf("[rproc] WPSS already started (ver=%u rxMsg=%u txMsg=%u opens='%s')\r\n",
                              e.glink.version_agreed, e.glink.rx_messages, e.glink.tx_messages, e.glink.unknown_names);
-        return;
+        return !(e.slaveBits & kSmp2pFatal);
     }
     ScmResult sup = callScm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), kPasWpss, 0, 0);
     sm8845_usbcon_printf("[rproc] PAS_IS_SUPPORTED(wpss=6): x0=%lld x1=0x%llx\r\n",
                          (long long)sup.x0, (unsigned long long)sup.x1);
     if (sup.x0 != 0 || sup.x1 == 0) {
         sm8845_usbcon_printf("[rproc] WPSS PAS 6 not supported by TZ, aborting safely\r\n");
-        return;
+        return false;
     }
     if (!e.partValid) {
         int rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, e.remotePid, &e.part);
         if (rc != QcomSmemOk) {
             sm8845_usbcon_printf("[rproc] WPSS SMEM partition (0,13) missing rc=%d\r\n", rc);
-            return;
+            return false;
         }
         e.partValid = true;
     }
     int rc = openFwImg(gWpssImg, "modem:wcn7750/wpss");
     if (rc) {
         sm8845_usbcon_printf("[rproc] open modem:wcn7750/wpss failed rc=%d\r\n", rc);
-        return;
+        return false;
     }
     sm8845_usbcon_printf("[rproc] firmware opened: wcn7750/wpss=%llu KiB (reloc=%u min=0x%llx span=0x%llx)\r\n",
                          (unsigned long long)(gWpssImg.size >> 10), gWpssImg.mdt.relocatable,
@@ -1444,9 +1450,7 @@ void runWpssBringup() {
                 }
             }
             releaseFwImg(gWpssImg);
-            ensureWpssIpcrtrRegistered();
-            startEdgeGlink(e);
-            return;
+            return ensureWpssIpcrtrRegistered() && startEdgeGlink(e);
         }
     }
     gWpssForceColdBoot = false;
@@ -1456,7 +1460,7 @@ void runWpssBringup() {
     if (rc) {
         sm8845_usbcon_printf("[rproc] WPSS SMP2P out alloc failed rc=%d\r\n", rc);
         releaseFwImg(gWpssImg);
-        return;
+        return false;
     }
     qcom_smp2p_init_out(&e.p2p, reinterpret_cast<volatile uint32_t *>(findSmemItem(e.part, e.smp2pOutId, nullptr)),
                         0, e.remotePid);
@@ -1484,7 +1488,7 @@ void runWpssBringup() {
         if (!ok) {
             sm8845_usbcon_printf("[rproc] cmd-db lookup cx.lvl/mx.lvl failed\r\n");
             releaseFwImg(gWpssImg);
-            return;
+            return false;
         }
         gWpssRailsResolved = true;
     }
@@ -1498,7 +1502,7 @@ void runWpssBringup() {
     if (!ensureAossOpen()) {
         voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
         releaseFwImg(gWpssImg);
-        return;
+        return false;
     }
     qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: wpss, val: on}");
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
@@ -1506,7 +1510,7 @@ void runWpssBringup() {
         sm8845_usbcon_printf("[rproc] AOSS QMP load_state wpss timeout\r\n");
         voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
         releaseFwImg(gWpssImg);
-        return;
+        return false;
     }
     sm8845_usbcon_printf("[rproc] AOSS load_state wpss=on OK\r\n");
 
@@ -1516,13 +1520,13 @@ void runWpssBringup() {
         sm8845_usbcon_printf("[rproc] wpss auth/load failed rc=%d\r\n", rc);
         voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
         releaseFwImg(gWpssImg);
-        return;
+        return false;
     }
     // Snapshot any stale SMEM slave-kernel bits (e.g. 0x107 from crash or 0x10e from warm restart) BEFORE
     // PAS_AUTH_AND_RESET so the boot wait loop only reacts to fresh SMP2P transitions from the newly started WPSS!
     serviceEdgeSmp2p(e);
     const uint32_t preResetSlave = e.slaveBits;
-    e.slaveBits = 0;
+    __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
     e.handedOver = false;
     bool sawResetClear = (preResetSlave & (kSmp2pReady | kSmp2pFatal)) == 0;
 
@@ -1533,7 +1537,7 @@ void runWpssBringup() {
                              (long long)r.x0, (unsigned long long)r.x1);
         voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
         releaseFwImg(gWpssImg);
-        return;
+        return false;
     }
     sm8845_usbcon_printf("[rproc] wpss PAS 6 started, waiting for SMP2P ready...\r\n");
     const bool ready = waitUntil(8000, [&] {
@@ -1557,17 +1561,17 @@ void runWpssBringup() {
         sm8845_usbcon_printf("[rproc] WPSS boot FAILED ready=%u slave=0x%x (%llu ms) smpIn=%uB ipccIrqs=%u wpssP2p=%u unk=0x%x\r\n",
                              ready ? 1u : 0u, e.slaveBits, (unsigned long long)(ns / 1000000ULL),
                              inSz, gIpccIrqCount, e.smp2pIrqs, gIpccUnknownId);
-        return;
+        return false;
     }
     sm8845_usbcon_printf("[rproc] WPSS READY in %llu ms! slave=0x%x handover=%u\r\n",
                          (unsigned long long)(ns / 1000000ULL), e.slaveBits, e.handedOver ? 1u : 0u);
-    ensureWpssIpcrtrRegistered();
-    if (!startEdgeGlink(e)) return;
-    waitUntil(1500, [&] { return e.glink.version_agreed != 0 && e.glink.rx.data != nullptr; });
+    if (!ensureWpssIpcrtrRegistered() || !startEdgeGlink(e)) return false;
+    const bool linked = waitUntil(1500, [&] { return e.glink.version_agreed != 0 && e.glink.rx.data != nullptr; });
     serviceEdgeGlink(e);
     sm8845_usbcon_printf("[rproc] WPSS GLINK: ver=%u rxFifo=%uB rxMsg=%u txMsg=%u opens='%s'\r\n",
                          e.glink.version_agreed, e.glink.rx.length,
                          e.glink.rx_messages, e.glink.tx_messages, e.glink.unknown_names);
+    return linked;
 }
 
 // ---- AudioReach GPR + LPASS Audio SMMU + MI2S1 Playback Pipeline + Live macOS Audio Sink ----
@@ -2646,7 +2650,13 @@ typedef void (*WpssQrtrDataCb)(uint32_t src_node, uint32_t src_port, const uint8
 WpssQrtrDataCb volatile gWpssQrtrDataCb = nullptr;
 
 void wpssIpcrtrStateCb(void *, int up) {
-    gWpssIpcrtrUp = (up != 0);
+    __atomic_store_n(&gWpssIpcrtrUp, up != 0, __ATOMIC_RELEASE);
+    if (!up) {
+        gWpssHelloSent = false;
+        __atomic_store_n(&gWpssWlfwPort, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWpssWlfwNode, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWpssWlfwInst, 0u, __ATOMIC_RELEASE);
+    }
 }
 
 void wpssIpcrtrRecvCb(void *, const uint8_t *data, uint32_t len) {
@@ -2719,7 +2729,7 @@ void runWpssStop() {
     }
     e.glinkStarted = false;
     e.handedOver = false;
-    e.slaveBits = 0;
+    __atomic_store_n(&e.slaveBits, 0u, __ATOMIC_RELEASE);
     bzero(&e.p2p, sizeof(e.p2p));
     e.stopEntry = -1;
     gWpssWlanEntry = -1;
@@ -2738,11 +2748,7 @@ void runWpssStop() {
         gWpssBigTxLen = 0;
         IOLockUnlock(gClientLock);
     }
-    gWpssIpcrtrUp = false;
-    gWpssHelloSent = false;
-    __atomic_store_n(&gWpssWlfwNode, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gWpssWlfwPort, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gWpssWlfwInst, 0u, __ATOMIC_RELEASE);
+    wpssIpcrtrStateCb(nullptr, 0);
 }
 
 void runQmpSendCmd() {
@@ -2761,7 +2767,13 @@ void runQmpSendCmd() {
     __atomic_fetch_add(&gQmpDoneSeq, 1u, __ATOMIC_ACQ_REL);
 }
 
-volatile uint32_t gWpssRestartDoneSeq = 0;
+// Both FIFO commands finish here, including early firmware failures.
+__attribute__((noinline))
+bool runWpssBringup() {
+    const bool ok = startWpssFirmware();
+    gWpssTickets.complete(ok);
+    return ok;
+}
 
 void runWpssRestart() {
     runWpssStop();
@@ -2769,7 +2781,6 @@ void runWpssRestart() {
     IOSleep(250);
     gWpssForceColdBoot = true;
     runWpssBringup();
-    __atomic_fetch_add(&gWpssRestartDoneSeq, 1u, __ATOMIC_ACQ_REL);
 }
 
 void runWpssSocWakeCmd() {
@@ -2812,11 +2823,12 @@ void runWpssSocWakeCmd() {
     __atomic_fetch_add(&gWpssSocWakeDoneSeq, 1u, __ATOMIC_ACQ_REL);
 }
 
-void ensureWpssIpcrtrRegistered() {
+bool ensureWpssIpcrtrRegistered() {
     if (!gWpssIpcrtrChan) {
         const OpdGlinkClient cb = { wpssIpcrtrStateCb, wpssIpcrtrRecvCb };
         gWpssIpcrtrChan = opd2515_glink_register(OPD_EDGE_WPSS, "IPCRTR", 4096u, 4u, 0, &cb, nullptr);
     }
+    return gWpssIpcrtrChan != nullptr;
 }
 
 void runGprProbe() {
@@ -3946,6 +3958,24 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     return done ? 0 : -60;
 }
 
+extern "C" uint32_t opd2515_wpss_generation(void) {
+    return gWpssTickets.generation();
+}
+
+static OpdWpssState wpssState(uint32_t ticket, OpdWlfwEndpoint &endpoint) {
+    const uint32_t done = gWpssTickets.completed();
+    const bool up = __atomic_load_n(&gWpssIpcrtrUp, __ATOMIC_ACQUIRE);
+    endpoint = {done, __atomic_load_n(&gWpssWlfwNode, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE)};
+    const bool fatal = opd2515_wpss_is_fatal();
+    return gWpssTickets.state(ticket, done, up, endpoint.node, endpoint.port, fatal);
+}
+
+extern "C" int opd2515_wpss_wlfw_current(uint32_t generation, uint32_t node, uint32_t port) {
+    OpdWlfwEndpoint endpoint;
+    return wpssState(generation, endpoint) == OpdWpssState::Ready && endpoint.matches(generation, node, port);
+}
+
 extern "C" int opd2515_wpss_get_wlfw(uint32_t *node, uint32_t *port, uint32_t *inst) {
     uint32_t n = __atomic_load_n(&gWpssWlfwNode, __ATOMIC_ACQUIRE);
     uint32_t p = __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE);
@@ -3962,20 +3992,29 @@ extern "C" void opd2515_wpss_qrtr_set_cb(void (*cb)(uint32_t, uint32_t, const ui
 
 extern "C" int opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint32_t src_port,
                                       const void *payload, uint32_t len) {
-    if (!gWpssIpcrtrChan || !gWpssIpcrtrUp || !payload || len == 0) return -22;
+    if (!gWpssIpcrtrChan || !payload || !len || len > OPD2515_WPSS_QRTR_MAX_MSG - 32u) return -22;
+    const uint32_t generation = opd2515_wpss_generation();
+    if (!opd2515_wpss_wlfw_current(generation, dst_node, dst_port)) return -5;
     uint32_t aligned = (len + 3u) & ~3u;
     uint32_t total = 32u + aligned;
     if (total > OPD2515_WPSS_QRTR_MAX_MSG) return -22;
     uint32_t hdr[8] = { 1u, 1u, 1u, src_port, 0u, len, dst_node, dst_port };
     if (total <= OPD2515_GLINK_MAX_MSG) {
-        uint8_t buf[OPD2515_GLINK_MAX_MSG];
+        uint8_t *buf = static_cast<uint8_t *>(IOMallocData(total));
+        if (!buf) return -12;
         bzero(buf, total);
         memcpy(buf, hdr, 32u);
         memcpy(buf + 32u, payload, len);
-        return opd2515_glink_send(gWpssIpcrtrChan, buf, total);
+        const int rc = opd2515_glink_send(gWpssIpcrtrChan, buf, total);
+        IOFreeData(buf, total);
+        return rc;
     }
     for (unsigned tries = 0; tries < 200u; ++tries) {
         IOLockLock(gClientLock);
+        if (!opd2515_wpss_wlfw_current(generation, dst_node, dst_port)) {
+            IOLockUnlock(gClientLock);
+            return -5;
+        }
         if (!gWpssBigTxBuf) {
             gWpssBigTxBuf = static_cast<uint8_t *>(IOMallocData(OPD2515_WPSS_QRTR_MAX_MSG));
         }
@@ -3998,17 +4037,24 @@ extern "C" int opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint
     return -35;
 }
 
-extern "C" int opd2515_wpss_trigger_boot(void) {
-    if (!gWpssIpcrtrUp || __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) == 0u) {
-        if (!enqueueCmd(kCmdWpss)) return -35;
-        wakeWorker(kEvCmd);
-        for (unsigned i = 0; i < 100u; ++i) {
-            if (gWpssIpcrtrUp && __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) != 0u) return 0;
-            IOSleep(100);
-        }
-        return gWpssIpcrtrUp ? 0 : -60;
+static int queueWpssAndWait(uint32_t cmd, unsigned limit) {
+    uint32_t ticket = 0;
+    if (!enqueueCmd(cmd, &ticket)) return -35;
+    wakeWorker(kEvCmd);
+    for (unsigned i = 0; ; ++i) {
+        OpdWlfwEndpoint endpoint;
+        const auto state = wpssState(ticket, endpoint);
+        if (state == OpdWpssState::Ready) return 0;
+        if (state == OpdWpssState::Failed) return -5;
+        if (i == limit) return -60;
+        IOSleep(100);
     }
-    return 0;
+}
+
+extern "C" int opd2515_wpss_trigger_boot(void) {
+    OpdWlfwEndpoint endpoint;
+    if (wpssState(opd2515_wpss_generation(), endpoint) == OpdWpssState::Ready) return 0;
+    return queueWpssAndWait(kCmdWpss, 100u);
 }
 
 extern "C" int opd2515_wpss_trigger_stop(void) {
@@ -4022,17 +4068,7 @@ extern "C" int opd2515_wpss_trigger_stop(void) {
 }
 
 extern "C" int opd2515_wpss_restart(void) {
-    uint32_t seq0 = __atomic_load_n(&gWpssRestartDoneSeq, __ATOMIC_ACQUIRE);
-    if (!enqueueCmd(kCmdWpssRestart)) return -35;
-    wakeWorker(kEvCmd);
-    for (unsigned i = 0; i < 120u; ++i) {
-        if (__atomic_load_n(&gWpssRestartDoneSeq, __ATOMIC_ACQUIRE) != seq0 &&
-            gWpssIpcrtrUp && __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) != 0u) {
-            return 0;
-        }
-        IOSleep(100);
-    }
-    return (gWpssIpcrtrUp && __atomic_load_n(&gWpssWlfwPort, __ATOMIC_ACQUIRE) != 0u) ? 0 : -60;
+    return queueWpssAndWait(kCmdWpssRestart, 120u);
 }
 
 extern "C" void opd2515_wpss_dump_crash_reason(void) {
@@ -4051,7 +4087,7 @@ extern "C" void opd2515_wpss_dump_crash_reason(void) {
 }
 
 extern "C" int opd2515_wpss_is_fatal(void) {
-    return (gEdges[OPD_EDGE_WPSS].slaveBits & kSmp2pFatal) ? 1 : 0;
+    return (__atomic_load_n(&gEdges[OPD_EDGE_WPSS].slaveBits, __ATOMIC_ACQUIRE) & kSmp2pFatal) ? 1 : 0;
 }
 
 extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
@@ -4227,6 +4263,7 @@ extern "C" void opd2515_rproc_init(void) {
     static bool sStarted = false;
     if (sStarted) return;
     sStarted = true;
+    opd_wifi_fault_init();
     gClientLock = IOLockAlloc();
     gRpmhLock = IOLockAlloc();
     gCmdLock = IOSimpleLockAlloc();
