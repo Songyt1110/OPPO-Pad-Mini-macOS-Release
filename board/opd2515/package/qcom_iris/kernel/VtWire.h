@@ -559,6 +559,54 @@ inline uint32_t autoHevcLevel(uint32_t width, uint32_t height, uint32_t fps) {
     return 12u;                                                      // Level 6.2
 }
 
+// A CMTime of a 'para' (value, timescale, flags, epoch; big endian) in microseconds: false for one that is not a number.
+inline bool cmTimeUs(const uint8_t *big, int64_t &us) {
+    const int64_t value = int64_t(be64(big)), scale = int32_t(be32(big + 8));
+    const uint32_t flags = be32(big + 12);
+    if (!(flags & 1) || (flags & 0x1c) || scale <= 0) return false;   // kCMTimeFlags_Valid; the infinities and indefinite
+    const int64_t seconds = value / scale;
+    if (seconds > 4000000000000ll || seconds < -4000000000000ll) return false;
+    us = seconds * 1000000 + value % scale * 1000000 / scale;
+    return true;
+}
+
+// The rate of the pictures given to an encoder (16.16 a second), from their presentation times: the mean of the last steps, eight at
+// most. OPPO's driver measures it too (msm_vidc_set_auto_framerate). A step backwards or of more than a second is a break in the
+// stream, not its rate: the count starts anew there.
+class FrameRateMeter {
+public:
+    uint32_t q16 = 0;   // 0: not known yet
+    void add(int64_t us) {
+        const int64_t step = count ? us - times[(count - 1) % Kept] : 0;
+        if (count && (step <= 0 || step > 1000000)) count = 0;
+        times[count++ % Kept] = us;
+        const unsigned steps = count - 1 < Kept - 1 ? count - 1 : Kept - 1;
+        if (steps < 2) return;
+        const uint64_t span = uint64_t(us - times[(count - 1 - steps) % Kept]);
+        const uint64_t rate = ((uint64_t(steps) * 1000000 << 16) + span / 2) / span;
+        q16 = rate < Most ? uint32_t(rate) : Most;
+    }
+private:
+    static constexpr unsigned Kept = 9;
+    static constexpr uint32_t Most = 480u << 16;
+    int64_t times[Kept] = {};
+    unsigned count = 0;
+};
+
+// The rate the firmware's rate control is told (16.16): `expected` the app's ExpectedFrameRate, 0 without one, `measured` the
+// meter's. The measured one is the clip's own. A live encoder is never told less than the app expects (30 without a word): a screen
+// that stood still would leave one picture a second's bits, and the next ones as much, just when it moves again.
+inline uint32_t encoderFrameRate(uint32_t expected, uint32_t measured, bool realTime) {
+    const uint32_t start = expected ? expected : 30u << 16;
+    if (!measured) return start;
+    return realTime && measured < start ? start : measured;
+}
+// Whether `rate` is far enough (a 32nd) from the one told last to tell the firmware: times in milliseconds make a steady rate waver.
+inline bool frameRateMoved(uint32_t told, uint32_t rate) {
+    const uint32_t apart = told > rate ? told - rate : rate - told;
+    return !told || apart > told / 32;
+}
+
 __attribute__((noinline)) inline int buildProfileLevelArray(Plist &p, bool hevc) {
     const ProfileLevelSpec *table = hevc ? kHevcProfileLevels : kH264ProfileLevels;
     const uint32_t count = hevc ? uint32_t(sizeof(kHevcProfileLevels) / sizeof(kHevcProfileLevels[0]))

@@ -128,7 +128,7 @@ struct qcom_iris_session {
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
-    uint32_t frame_rate, operating_rate;
+    uint32_t frame_rate_q16, operating_rate;   /* pictures a second: 16.16, and whole */
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
@@ -161,9 +161,12 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *, uint32_t output_w
 int qcom_iris_decoder_drain(struct qcom_iris_session *);
 int qcom_iris_decoder_resume(struct qcom_iris_session *);
 
-/* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
+/* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate (0: as it is). */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
+/* Pictures a second, 16.16: what the firmware's rate control shares the bit rate out over. Also while the session streams. */
+enum {QcomIrisMaxFrameRate = 480};
+int qcom_iris_encoder_set_frame_rate(struct qcom_iris_session *, uint32_t q16);
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
 int qcom_iris_encoder_drain(struct qcom_iris_session *);

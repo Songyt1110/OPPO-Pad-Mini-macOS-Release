@@ -24,7 +24,17 @@ struct mock_ctx {
     uint32_t out_done_cnt;
     bool last_out_err;
     uint32_t last_out_size;
+    /* every property and command sent, in order */
+    struct {uint32_t type, port, payload_type, value[2];} log[512];
+    unsigned logged;
 };
+
+/* The last packet of `type` sent since `from`, or NULL. */
+static const uint32_t *mock_last(const struct mock_ctx *m, uint32_t type, unsigned from) {
+    for (unsigned i = m->logged; i > from; --i)
+        if (m->log[i - 1].type == type) return &m->log[i - 1].type;
+    return NULL;
+}
 
 static void mock_out_done(void *c, struct qcom_iris_session *s, const struct qcom_iris_frame *f) {
     (void)s;
@@ -40,6 +50,12 @@ static int mock_send(void *c, const void *msg, uint32_t size) {
     m->sent_pkts++;
     for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(msg, NULL); p;
          p = qcom_iris_hfi_next(msg, p)) {
+        assert(m->logged < 512);
+        m->log[m->logged].type = p->type;
+        m->log[m->logged].port = p->port;
+        m->log[m->logged].payload_type = p->payload_info;
+        for (unsigned i = 0; i < 2; ++i) m->log[m->logged].value[i] = p->size >= sizeof(*p) + 4 * (i + 1) ? p->payload[i] : 0;
+        m->logged++;
         if (p->type == HFI_PROP_CODEC && p->size >= sizeof(*p) + 4) {
             m->saw_codec = p->payload[0];
         } else if (p->type == HFI_PROP_AV1_FILM_GRAIN_PRESENT) {
@@ -186,6 +202,37 @@ static void test_encoder_sessions(void) {
     }
 }
 
+/* The frame rate the firmware shares the bit rate out over. The packet is OPPO's (msm_venc_s_param, msm_vidc_alor.c: FRAME_RATE is
+ * 16.16, HFI_PAYLOAD_Q16, on the bitstream port); 59.94 pictures a second are 60000/1001 x 65536 = 3928228.0. */
+static void test_encoder_frame_rate(void) {
+    struct mock_ctx mc = { .next_iova = 0x30000000ULL };
+    struct qcom_iris_session_ops ops = {
+        .context = &mc, .send = mock_send, .allocate = mock_alloc, .release = mock_release, .wait = mock_wait,
+    };
+    uint32_t hid = 1, pid = 1;
+    struct qcom_iris_session s;
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 30, true, QcomIrisCodecHevc, 1);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 0) == 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 0) != 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 481u << 16) != 0);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 60u << 16) == 0);
+    assert(!mock_last(&mc, HFI_PROP_FRAME_RATE, 0));       /* nothing streams yet: kept for the start */
+    assert(qcom_iris_encoder_set_format(&s, 1920, 1080, 1920, 1088, 0) == 0);   /* the raw format, set after it, leaves it */
+    assert(qcom_iris_encoder_start_input(&s) == 0);
+    assert(qcom_iris_encoder_start_output(&s) == 0);
+    const uint32_t *p = mock_last(&mc, HFI_PROP_FRAME_RATE, 0);
+    assert(p && p[1] == HFI_PORT_BITSTREAM && p[2] == HFI_PAYLOAD_Q16 && p[3] == 60u << 16);
+    const unsigned streaming = mc.logged;
+    assert(qcom_iris_encoder_set_frame_rate(&s, 3928228u) == 0);   /* sent at once while it streams */
+    p = mock_last(&mc, HFI_PROP_FRAME_RATE, streaming);
+    assert(p && p[1] == HFI_PORT_BITSTREAM && p[2] == HFI_PAYLOAD_Q16 && p[3] == 3928228u);
+    assert(qcom_iris_session_close(&s) == 0);
+    assert(mc.alloc_cnt == mc.release_cnt);
+    qcom_iris_session_init(&s, &ops, &hid, &pid, 31, false, QcomIrisCodecHevc, 1);
+    assert(qcom_iris_encoder_set_frame_rate(&s, 60u << 16) != 0);   /* a decoder has none */
+}
+
 static void test_av1_noshow_handling(void) {
     /* Verify AV1 hidden reference frames (HFI_GEN2_PICTURE_NOSHOW, data_size=0) do NOT set f.error,
      * while real DATA_CORRUPT errors on AV1 and empty output buffers on H.264 STILL set f.error. */
@@ -280,6 +327,7 @@ int main(void) {
     test_iris4_buffers();
     test_av1_and_vp9_sessions();
     test_encoder_sessions();
+    test_encoder_frame_rate();
     test_av1_noshow_handling();
     test_hdr_color_metadata();
     printf("PASS: iris_session_host_test (Iris4 VPU4x AV1/VP9 dec + NOSHOW + HDR color metadata + H264/HEVC enc + ASan/UBSan)\n");

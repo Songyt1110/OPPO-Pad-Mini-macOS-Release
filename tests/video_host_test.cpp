@@ -341,6 +341,66 @@ static void testVtWireBplistAndEncoderProps() {
     }
 }
 
+// The frame rate an encoder's rate control is told. The times are CMTimes as CoreMedia defines them (value / timescale seconds);
+// the rates expected are the clips' own.
+static void testEncoderFrameRate() {
+    using namespace vtwire;
+    auto time = [](int64_t value, int32_t scale, uint32_t flags, uint8_t *big) {
+        put64(big, uint64_t(value));
+        put32(big + 8, uint32_t(scale));
+        put32(big + 12, flags);
+        put64(big + 16, 0);
+    };
+    uint8_t t[24];
+    int64_t us = 0;
+    time(1001, 30000, 1, t);
+    assert(cmTimeUs(t, us) && us == 33366);
+    time(123456789012345678ll, 1000000000, 1, t);   // a host time in nanoseconds
+    assert(cmTimeUs(t, us) && us == 123456789012345ll);
+    time(-3, 600, 3, t);
+    assert(cmTimeUs(t, us) && us == -5000);
+    time(1, 60, 0, t);              assert(!cmTimeUs(t, us));   // invalid
+    time(0, 0, 1, t);               assert(!cmTimeUs(t, us));
+    time(0, 0, 0x11, t);            assert(!cmTimeUs(t, us));   // indefinite
+    time(0, 0, 5, t);               assert(!cmTimeUs(t, us));   // plus infinity
+    time(INT64_MAX, 1, 1, t);       assert(!cmTimeUs(t, us));
+
+    const struct { int64_t numerator; int32_t scale; double fps; } clips[] = {
+        {1, 60, 60}, {1001, 60000, 60000.0 / 1001}, {1001, 24000, 24000.0 / 1001}, {20, 600, 30}, {1, 120, 120}, {1, 240, 240}, {1, 1, 1}};
+    for (const auto &c : clips) {
+        FrameRateMeter m;
+        for (int i = 0; i < 300; ++i) {
+            time(i * c.numerator, c.scale, 1, t);
+            assert(cmTimeUs(t, us));
+            m.add(us);
+            if (i < 2) assert(!m.q16);
+            else assert(m.q16 > c.fps * 65536 * 0.999 && m.q16 < c.fps * 65536 * 1.001);
+        }
+    }
+    // Milliseconds: 60 a second as 0 17 33 50 67 ...; near enough to 60 not to be told again.
+    FrameRateMeter m;
+    for (int i = 0; i < 100; ++i) {
+        m.add((i * 1000 + 30) / 60 * 1000);
+        if (i > 8) assert(!frameRateMoved(60u << 16, m.q16));
+    }
+    // A pause, then a jump back: neither is a rate, and the steady rate before is kept until the new one is known.
+    const uint32_t before = m.q16;
+    m.add(1000000000);             assert(m.q16 == before);
+    m.add(1000033333);             assert(m.q16 == before);
+    m.add(1000066667);             assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+    m.add(5);                      assert(m.q16 > 29u << 16 && m.q16 < 31u << 16);
+
+    // 60 expected, before the first pictures; a clip of 60 in an app that said 30, or nothing; a screen that stands still.
+    assert(encoderFrameRate(60u << 16, 0, false) == 60u << 16);
+    assert(encoderFrameRate(0, 0, false) == 30u << 16);
+    assert(encoderFrameRate(30u << 16, 60u << 16, false) == 60u << 16);
+    assert(encoderFrameRate(0, 60u << 16, true) == 60u << 16);
+    assert(encoderFrameRate(60u << 16, 24u << 16, false) == 24u << 16);
+    assert(encoderFrameRate(60u << 16, 1u << 16, true) == 60u << 16);
+    assert(frameRateMoved(0, 30u << 16) && frameRateMoved(30u << 16, 60u << 16) && frameRateMoved(60u << 16, 50u << 16));
+    assert(!frameRateMoved(60u << 16, 3928228u));   // 59.94
+}
+
 // Interlaced H.264 is not the hardware's: the avcC tells. The parameter sets are x264's and ffmpeg's bit stream filter's; the
 // values expected are the encoder's own settings (--tff, --bff, progressive).
 static void testAvcInterlaced() {
@@ -406,6 +466,7 @@ int main() {
     testUcRegionAndQueueWrap();
     testParseSysResponse();
     testVtWireBplistAndEncoderProps();
+    testEncoderFrameRate();
     testAvcInterlaced();
     testDeviceRoom();
     std::printf("PASS: video_host_test (Iris4 alor regs + HFI Gen2 queues/wrap + SysInit/ImgVer + VtWire bplist00 ASan+UBSan 100%% OK)\n");

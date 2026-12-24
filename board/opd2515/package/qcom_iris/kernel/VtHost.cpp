@@ -137,7 +137,7 @@ bool av1Offered() {
 
 // --- V4L2 over iris media (64-bit Linux layouts) ----------------------------------------------------------------------------
 enum : uint32_t {
-    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocGCtrl = 27,
+    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocSParm = 22, IocGCtrl = 27,
     IocSCtrl = 28,
     IocSubscribeEvent = 90, IocDecoderCmd = 96, IocEnumFramesizes = 74,
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryMmap = 1, MemoryUserPtr = 2,
@@ -513,7 +513,10 @@ struct Session {
     uint32_t encPeakBitrate = 0;     // bits/s (VBVMaxBitRate; 0 = unset)
     uint32_t encDataRateBps = 0;     // bits/s derived from DataRateLimits
     uint32_t encBitrateMode = 0;     // 0 = VBR, 1 = CBR
-    uint32_t encFps = 30;            // ExpectedFrameRate
+    uint32_t encFps = 30;            // ExpectedFrameRate, whole
+    uint32_t encExpectedRate = 0;    // ExpectedFrameRate, 16.16 (0 = unset)
+    uint32_t encToldRate = 0;        // the rate the firmware has, 16.16 (applyEncoderFrameRate)
+    FrameRateMeter encMeter;         // the rate of the frames given (the worker's)
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
     uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
@@ -2048,8 +2051,8 @@ void applyEncoderGop(Session *s) {
     if (!s || !s->open) return;
     uint32_t interval = s->encGopFrames;
     if (s->encGopDurationMs) {
-        const uint64_t fps = s->encFps ? s->encFps : 30u;
-        const uint64_t fromDur = (uint64_t(s->encGopDurationMs) * fps + 500ull) / 1000ull;
+        const uint64_t fps = s->encToldRate ? s->encToldRate : uint64_t(s->encFps ? s->encFps : 30u) << 16;
+        const uint64_t fromDur = (((uint64_t(s->encGopDurationMs) * fps) >> 16) + 500ull) / 1000ull;
         const uint32_t durFrames = fromDur ? (fromDur > 0x7fffffffu ? 0x7fffffffu : uint32_t(fromDur)) : 1u;
         if (!interval || durFrames < interval) interval = durFrames;
     }
@@ -2057,6 +2060,18 @@ void applyEncoderGop(Session *s) {
         const uint32_t gop = interval > 1 ? interval - 1 : 0;
         (void)setEncControl(s, CidGopSize, gop);
     }
+}
+
+// The pictures a second the firmware shares the bit rate out over, at the start and whenever it moves: with 30 told to it for a clip
+// of 60, every picture got two pictures' bits and the stream nearly twice the rate asked for.
+void applyEncoderFrameRate(Session *s) {
+    if (!s->open) return;
+    const uint32_t rate = encoderFrameRate(s->encExpectedRate, s->encMeter.q16, s->encRealTime);
+    if (!frameRateMoved(s->encToldRate, rate)) return;
+    uint32_t parm[51] = {TypeCaptureMplane, 0, 0, 1u << 16, rate};   // struct v4l2_streamparm: one picture lasts 65536 / rate
+    if (const int r = ioctl(s, IocSParm, parm, sizeof parm, sizeof parm)) { failed(100, r); return; }
+    s->encToldRate = rate;
+    if (s->encGopDurationMs) applyEncoderGop(s);
 }
 
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
@@ -2092,9 +2107,12 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
         }
     } else if (!strcmp(key, "ExpectedFrameRate")) {
         int64_t v = 0;
-        if (bp.readInt64(valIdx, v) && v > 0) {
-            if (v > 240) v = 240;
-            s->encFps = uint32_t(v);
+        if (bp.readScaledNumber(valIdx, 65536, v) && v > 0) {
+            if (v > 240 << 16) v = 240 << 16;
+            if (v < 1 << 16) v = 1 << 16;
+            s->encExpectedRate = uint32_t(v);
+            s->encFps = uint32_t(v + 32768) >> 16;
+            applyEncoderFrameRate(s);
             applyEncoderGop(s);
         }
     } else if (!strcmp(key, "MaxKeyFrameInterval")) {
@@ -2148,6 +2166,7 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
     } else if (!strcmp(key, "RealTime")) {
         bool b = false;
         if (bp.readBool(valIdx, b)) s->encRealTime = b;
+        applyEncoderFrameRate(s);
     }
 }
 
@@ -2166,7 +2185,10 @@ bool feedFrame(Session *s) {
     s->output[index].queued = true;
     const SurfaceView view = f->view;
     const int64_t frame = f->frame;
+    int64_t us = 0;
+    if (cmTimeUs(f->pts, us)) s->encMeter.add(us);
     IOLockUnlock(s->lock);
+    applyEncoderFrameRate(s);
     Mapped &out = s->output[index];
     const uint32_t w = s->width, h = s->height;
     const uint32_t stride = s->encStride ? s->encStride : ((w + 127u) & ~127u);
@@ -2429,6 +2451,8 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     s->spsSize = s->ppsSize = s->vpsSize = 0;
     s->describedToGuest = false;
     s->frameHead = s->frameTail = 0;
+    s->encToldRate = 0;
+    s->encMeter = {};
     s->device = encoderDevice();
     if (s->device == ~0u) return -12908;
     int r = iris_media_open(s->device, &s->v4l2);
@@ -2463,6 +2487,7 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     (void)setEncControl(s, CidBFrames, 0);
     (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
+    applyEncoderFrameRate(s);
     applyEncoderGop(s);
     uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
     r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);

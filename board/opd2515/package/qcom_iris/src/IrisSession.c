@@ -371,7 +371,7 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
     s->codec = codec;
     s->num_vpp_pipe = num_vpp_pipe;
     s->state = QcomIrisDeinit;
-    s->frame_rate = 30;
+    s->frame_rate_q16 = 30u << 16;
     s->operating_rate = 30;
     const struct cap_def *defs = encoder ? enc_caps : dec_caps;
     const unsigned count = encoder ? sizeof enc_caps / sizeof enc_caps[0] : sizeof dec_caps / sizeof dec_caps[0];
@@ -658,7 +658,7 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);
     }
     case HFI_PROP_UBWC_STRIDE_SCANLINE: return 0;   /* AV1 only */
-    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate << 16);
+    case HFI_PROP_FRAME_RATE: return property_u32(s, type, port_of(s, false), HFI_PAYLOAD_Q16, s->frame_rate_q16);
     default: return 0;
     }
 }
@@ -950,8 +950,16 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     s->src_width = ALIGN_UP(w, 128u); s->src_height = ALIGN_UP(h, 32u);
     s->crop_left = s->crop_top = 0; s->crop_width = w; s->crop_height = h;
     s->dst_width = ALIGN_UP(w, codec_align(s)); s->dst_height = ALIGN_UP(h, codec_align(s));
-    if (frame_rate) s->frame_rate = frame_rate;
+    if (frame_rate) s->frame_rate_q16 = frame_rate << 16;
     return 0;
+}
+/* msm_venc_s_param (OPPO's video-driver, msm_venc.c): the rate the bit rate is divided by to get a picture's share; kept for the
+ * start, and sent at once on the bitstream port while that side streams. */
+int qcom_iris_encoder_set_frame_rate(struct qcom_iris_session *s, uint32_t q16)
+{
+    if (!s->encoder || q16 < 1u << 16 || q16 > QcomIrisMaxFrameRate << 16) return -EINVAL_;
+    s->frame_rate_q16 = q16;
+    return output_streaming(s) ? property_u32(s, HFI_PROP_FRAME_RATE, port_of(s, false), HFI_PAYLOAD_Q16, q16) : 0;
 }
 
 /* iris_venc_streamon_input */

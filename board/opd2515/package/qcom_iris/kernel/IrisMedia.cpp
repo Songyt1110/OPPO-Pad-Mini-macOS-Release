@@ -28,7 +28,7 @@ volatile uint64_t iris_media_work[4];
 
 namespace {
 enum : uint32_t {
-    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocGCtrl = 27,
+    IocGFmt = 4, IocSFmt = 5, IocReqbufs = 8, IocQuerybuf = 9, IocQbuf = 15, IocStreamon = 18, IocStreamoff = 19, IocSParm = 22, IocGCtrl = 27,
     IocSCtrl = 28, IocEnumFramesizes = 74, IocEncoderCmd = 77, IocSubscribeEvent = 90, IocDecoderCmd = 96,
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
@@ -322,7 +322,7 @@ int setFormat(Media *m, V4l2Format *f) {
             m->encStride = alignUp(m->width, 128);
             m->encScanline = alignUp(m->height, 32);
             int r = openIris(m);
-            if (!r && qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 30)) r = Einval;
+            if (!r && qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 0)) r = Einval;
             if (r) { closeIris(m); m->codecSet = false; return r; }
             const struct qcom_iris_buffer_query q = {.encoder = true, .codec = m->codec, .src_width = m->encStride, .src_height = m->encScanline,
                                                      .dst_width = m->width, .dst_height = m->height, .num_vpp_pipe = m->iris.num_vpp_pipe,
@@ -342,7 +342,7 @@ int setFormat(Media *m, V4l2Format *f) {
             m->height = f->height;
             m->encStride = alignUp(m->width, 128);
             m->encScanline = alignUp(m->height, 32);
-            if (qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 30)) return Einval;
+            if (qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, 0)) return Einval;
             const struct qcom_iris_buffer_query q = {.encoder = true, .codec = m->codec, .src_width = m->encStride, .src_height = m->encScanline,
                                                      .dst_width = m->width, .dst_height = m->height, .num_vpp_pipe = m->iris.num_vpp_pipe,
                                                      .bitrate_mode = 0, .frame_rc = 1};
@@ -417,6 +417,17 @@ int getFormat(Media *m, V4l2Format *f) {
         f->quantization = ci.quantization;
         f->xfer         = ci.xfer;
     }
+    return 0;
+}
+/* struct v4l2_streamparm of the CAPTURE queue: type, capability, mode, then the time of one picture (numerator, denominator). For an
+ * encoder that is the coded stream's frame rate, as in mainline's iris_venc_s_param; also while it streams. */
+int setStreamParameters(Media *m, uint32_t *parm) {
+    if (!m->encoder || !m->opened || parm[0] != TypeCaptureMplane || !parm[3] || !parm[4]) return Einval;
+    const uint64_t q16 = ((uint64_t(parm[4]) << 16) + parm[3] / 2) / parm[3];
+    if (q16 > UINT32_MAX) return Einval;
+    const int r = qcom_iris_encoder_set_frame_rate(&m->iris, uint32_t(q16));
+    if (r) return r < 0 ? -r : Eio;
+    parm[1] = 0x1000;   /* V4L2_CAP_TIMEPERFRAME */
     return 0;
 }
 int requestBuffers(Media *m, uint32_t *request) {   /* struct v4l2_requestbuffers: count, type, memory, capabilities, flags */
@@ -656,6 +667,7 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
     case IocQuerybuf: r = size >= sizeof(V4l2Buffer) ? queryBuffer(m, static_cast<V4l2Buffer *>(payload)) : Einval; break;
     case IocStreamon: r = size >= 4 ? streamOn(m, *static_cast<uint32_t *>(payload)) : Einval; break;
     case IocStreamoff: r = size >= 4 ? streamOff(m, *static_cast<uint32_t *>(payload)) : Einval; break;
+    case IocSParm: r = size >= 204 ? setStreamParameters(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocGCtrl: r = size >= 8 ? getControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocSCtrl: r = size >= 8 ? setControl(m, static_cast<uint32_t *>(payload)) : Einval; break;
     case IocEnumFramesizes: r = size >= 44 ? enumFramesizes(device, static_cast<uint32_t *>(payload)) : Einval; break;
