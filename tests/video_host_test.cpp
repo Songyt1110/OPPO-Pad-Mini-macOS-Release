@@ -7,6 +7,7 @@
 
 #include "../board/opd2515/package/Opd2515VideoProto.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtRoom.h"
+#include "../board/opd2515/package/qcom_iris/kernel/VtSurface.h"
 #include "../board/opd2515/package/qcom_iris/kernel/VtWire.h"
 
 using namespace opd2515_video;
@@ -557,7 +558,38 @@ static void testDeviceRoom() {
     assert(deviceRoom(1, hd, k8) == DeviceRoom::None);
 }
 
+// The pixel buffers the guest is asked for must hold the device's whole buffer, or every picture is copied. 645120 and 647168 bytes for
+// 854x480: measured on a tablet with the same video unit (OnePlus Pad 2 Pro port, d49f153ec, 116 of 116 pictures copied).
+static void testSurfaceAllocation() {
+    using namespace vtwire;
+    assert(pictureAllocation(854, 480, false) == 647168u);
+    assert(pictureAllocation(1920, 1080, false) == 1920u * 1088u * 3u / 2u);        // whole pages as it is
+    assert(pictureAllocation(3840, 2160, true) == 7680u * 2176u * 3u / 2u);
+    assert(pictureAllocation(854, 480, true) == 1792u * 480u * 3u / 2u);
+    for (uint32_t w = 96; w <= 4096; w += 2) {
+        const uint64_t bytes = pictureAllocation(w, 480, false);
+        assert(bytes % 4096u == 0u && bytes >= uint64_t(w) * 480u * 3u / 2u && bytes < uint64_t(w + 127u) * 480u * 3u / 2u + 4096u);
+    }
+
+    // What goes to the guest names that size; CoreVideo takes the larger of it and the end of the planes.
+    Plist *p = new Plist();
+    const int top = surfaceProperties(*p, "ITU_R_709_2", nullptr, "ITU_R_709_2", pictureAllocation(854, 480, false));
+    uint8_t out[512] = {};
+    const uint32_t n = p->write(top, out, sizeof out);
+    assert(top >= 0 && n > 8 && memcmp(out, "bplist00", 8) == 0);
+    const std::vector<uint8_t> plist(out, out + n);
+    const auto has = [&plist](const void *what, size_t size) {
+        for (size_t i = 0; i + size <= plist.size(); ++i) if (memcmp(plist.data() + i, what, size) == 0) return true;
+        return false;
+    };
+    const uint8_t size[4] = {0x00, 0x09, 0xe0, 0x00};   // 647168, big-endian as in every bplist00
+    assert(has("IOSurfaceAllocSize", 18) && has(size, 4));
+    assert(has("IOSurfaceYCbCrMatrix", 20) && has("IOSurfaceTransferFunction", 25) && !has("IOSurfaceColorPrimaries", 23));
+    delete p;
+}
+
 int main() {
+    testSurfaceAllocation();
     testHardwareConstants();
     testUcRegionAndQueueWrap();
     testParseSysResponse();
