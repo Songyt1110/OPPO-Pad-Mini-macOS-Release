@@ -43,7 +43,7 @@ constexpr uint64_t kVerifyOtherDomain = 1u << 1;   // needs com.apple.keystore.d
 constexpr size_t kUuidBytes = 16, kKeyBytes = 32, kMacBytes = 16;
 constexpr size_t kAtType = 4, kAtFlags = 8, kAtVersion = 12, kAtId = 16, kAtKid = 32, kAtSalt = 48, kAtKey = 64, kAtMac = 96;
 constexpr size_t kAtDeviceMac = 112, kBlobBytes = 128;
-constexpr size_t kMaxParams = 24;         // sizeof(aks_fv_param_s), a volume UUID first
+constexpr size_t kMaxParams = 24;         // sizeof(aks_fv_param_s): options, 8 bytes, key class, 4 (_encode_fv_params_internal), ...
 constexpr size_t kMaxTokenDer = 4096;     // what AppleKeyStore.framework uses for these calls
 constexpr size_t kMaxPassword = 1024;
 constexpr uint32_t kPasswordRounds = 100000;
@@ -193,9 +193,9 @@ OPD_AKS_CALL static int32_t openBlob(TokenWork<E> &w, TokenCounts &n, Slice b, u
 // scope. Type 1, "passcode validated", is what a policy asks for that wants the owner of the device; type 10 carries the bits for a
 // SecureToken and for BootPolicy. _DeserializeCredential of 26C5035r takes 28 and 52 bytes of data for these types.
 // Type 10 holds three UUIDs. AppleCredentialManager calls them userUuid, tokenUuid and kekGroupUuid (_Exec_ACMContextCredential-
-// GetProperty_Impl, properties 0x1f5 and 0x1f7) and compares the first two when a policy names a user (__findValidCredential). PR #415
-// put the volume first, which such a policy would refuse; here the user comes first. What belongs in the third is not known: the user,
-// as in PR #415.
+// GetProperty_Impl, properties 0x1f5 and 0x1f7) and compares the first two when a policy names a user (__findValidCredential); the port
+// that this comes from has them in this order since its commit 129013f8. A group of KEKs does not exist here, so the third stays zero.
+// That port fills it from the first 16 bytes of the call's params, taken for the UUID of a volume; in 26C5035r these are options and class.
 static inline size_t proofFrame(uint8_t f[kTokenProof], bool token, const uint8_t *context, const uint8_t *user, const uint8_t *tokenId) {
     wipe(f, kTokenProof);
     const uint32_t data = token ? 52 : 28;
@@ -211,7 +211,6 @@ static inline size_t proofFrame(uint8_t f[kTokenProof], bool token, const uint8_
         putLe32(f + 56, 1u << 4 | 1u << 3);   // BootPolicy, SecureToken
         __builtin_memcpy(f + 60, user, kUuidBytes);
         __builtin_memcpy(f + 76, tokenId, kUuidBytes);
-        __builtin_memcpy(f + 92, user, kUuidBytes);
     } else {
         putLe32(f + 56, 1u << 1);             // validated against the device's key bag
         __builtin_memcpy(f + 68, user, kUuidBytes);
