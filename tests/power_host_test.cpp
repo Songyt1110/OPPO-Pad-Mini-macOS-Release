@@ -193,6 +193,31 @@ static void testThermalProtectionAndShellGears() {
     for (int i = 0; i < 7; ++i) assert(sd.stepDie(1200) == 0u);
     assert(sd.stepDie(1200) == 1u);                             // 8th consecutive tick (96 ms) -> latched die shutdown!
 
+    // A new start of the governor keeps the user's threshold; it used to go back to 120 C while the settings page showed 110.
+    sd.dieThresholdDeciC = dieOffDeciC(110u);
+    sd.init();
+    assert(sd.latchedReason == 0u);
+    for (int i = 0; i < 7; ++i) assert(sd.stepDie(1100) == 0u);
+    assert(sd.stepDie(1100) == 1u);
+
+    // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it.
+    ThermalBlind b = {};
+    assert(b.step(650, 12u) == ThermalBlind::kSees);
+    uint32_t slowAt = 0u, offAt = 0u;
+    for (uint32_t ms = 12u; ms <= 70000u && offAt == 0u; ms += 12u) {
+        const uint8_t s = b.step(kTsensInvalidDeciC, 12u);
+        if (s == ThermalBlind::kSlow && slowAt == 0u) slowAt = ms;
+        if (s == ThermalBlind::kOff) offAt = ms;
+    }
+    assert(slowAt >= 1000u && slowAt < 1100u && offAt >= 60000u && offAt < 60100u);
+    assert(b.step(650, 12u) == ThermalBlind::kSees && b.step(kTsensInvalidDeciC, 12u) == ThermalBlind::kSees);
+    assert(b.step(kTsensInvalidDeciC, 7200000u) == ThermalBlind::kSees);   // a sleep in between
+    assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
+
+    // 6. The hardware limiter counts as set when the firmware says the same for both groups of cores.
+    const uint32_t both[2] = { 95000u, 95000u }, one[2] = { 95000u, 105000u }, none[2] = { 0u, 0u };
+    assert(wallNext(both, 95u, 1u) == kWallDone && wallNext(both, 90u, 1u) == kWallAgain);
+    assert(wallNext(one, 95u, 1u) == kWallAgain && wallNext(none, 95u, 59u) == kWallAgain && wallNext(none, 95u, 60u) == kWallGiveUp);
 }
 
 static void testCpuGovernorAndBoost() {

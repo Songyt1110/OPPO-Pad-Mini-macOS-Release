@@ -186,7 +186,11 @@ static bool tsensEnsureMapped() {
 
 __attribute__((noinline))
 static void tsensReadAll() {
-    if (!tsensEnsureMapped()) return;
+    if (!tsensEnsureMapped()) {
+        gTsens.last = {};
+        gTsens.last.perfMaxDeciC = gTsens.last.primeMaxDeciC = gTsens.last.gpuMaxDeciC = gTsens.last.overallMaxDeciC = kTsensInvalidDeciC;   // not 0 C
+        return;
+    }
     for (uint32_t c = 0; c < kTsensCtrlCount; ++c) {
         volatile uint8_t *base = gTsens.va[c];
         const uint32_t n = kTsensCtrls[c].numSensors;
@@ -357,18 +361,28 @@ static void wallExchange(bool set, uint32_t wallC) {
     IOLockUnlock(gScmi.lock);
     sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
 }
-// The user's wall, or Android's. Called at the start, after a choice and after a deep sleep, which may have cost the setting. While the firmware's
-// own limiter of a long load is active it refuses (-3, seen for up to half a minute): then again every 5 s.
+// The user's wall, or Android's. Called at the start, after a choice and after a deep sleep, which may have cost the setting. Until the firmware
+// says the same value.
 static thread_call_t gWallCall;
+static volatile uint32_t gWallTries;
 static void wallApply(thread_call_param_t, thread_call_param_t) {
-    wallExchange(true, gTuneWallC != 0u ? gTuneWallC : kWallStockC);
-    if ((gWallRc[0] != -3 && gWallRc[1] != -3) || !gWallCall) return;
+    const uint32_t want = gTuneWallC != 0u ? gTuneWallC : kWallStockC;
+    wallExchange(true, want);
+    const uint32_t said[2] = { gWallMilliC[0], gWallMilliC[1] };
+    const uint32_t tries = __atomic_add_fetch(&gWallTries, 1u, __ATOMIC_ACQ_REL);
+    const WallNext next = wallNext(said, want, tries);
+    if (next == kWallGiveUp) {
+        sm8845_usbcon_printf("\r\n[wall] NOT SET to %u C after %u tries, the firmware has %u / %u mC\r\n", want, tries, said[0], said[1]);
+        IOLog("opd2515 thermal: the hardware limiter did not take %u C\n", want);
+    }
+    if (next != kWallAgain || !gWallCall) return;
     uint64_t when = 0u;
-    clock_interval_to_deadline(5000u, kMillisecondScale, &when);
+    clock_interval_to_deadline(kWallAgainMs, kMillisecondScale, &when);
     thread_call_enter_delayed(gWallCall, when);
 }
 extern "C" void opd2515_wall_apply(void) {
     if (!gWallCall) gWallCall = thread_call_allocate(wallApply, nullptr);
+    __atomic_store_n(&gWallTries, 0u, __ATOMIC_RELEASE);
     if (gWallCall) (void)thread_call_enter(gWallCall);
 }
 
@@ -1064,16 +1078,25 @@ static void govTickOnce() {
     }
     const bool thermOn = (__atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u);
     const bool isBase100ms = ((gGov.ticks % 8u) == 0u);
-    const int32_t domTemp[kScmiMaxDomains] = { ts.perfMaxDeciC, ts.primeMaxDeciC };
+    const int32_t domTemp[kScmiMaxDomains] = { groupTempDeciC(ts.perfMaxDeciC, ts.overallMaxDeciC), groupTempDeciC(ts.primeMaxDeciC, ts.overallMaxDeciC) };
+    static ThermalBlind blind;
+    static uint8_t blindWas = ThermalBlind::kSees;
+    uint8_t blindNow = ThermalBlind::kSees;
     uint32_t shellCapIdx[kScmiMaxDomains]  = { gScmi.dom[0].topSustainedIdx, gScmi.dom[1].topSustainedIdx };
 
     if (thermOn) {
+        blindNow = blind.step(ts.overallMaxDeciC, absDeltaMs(nowAbs, nowAbs - spanAbs) < 200ULL ? static_cast<uint32_t>(absDeltaMs(nowAbs, nowAbs - spanAbs)) : 200u);
+        if (blindNow != blindWas) {
+            sm8845_usbcon_printf("\r\n[thermal] %s\r\n", blindNow != ThermalBlind::kSees ? "NO DIE TEMPERATURE: lowest clocks, off after a minute" : "the die's temperature is back");
+            blindWas = blindNow;
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+            if (blindNow != ThermalBlind::kSees) gGov.tcap[d].capIdx = 0u;   // rises again by one step a second
             gGov.tcap[d].step20ms(domTemp[d], isBase100ms || profileSwitched, ms,
                                   pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC, gTuneAhead != 0u);
         }
         if (isBase100ms || profileSwitched) {
-            const uint8_t dp = diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
+            const uint8_t dp = blindNow != ThermalBlind::kSees ? 3u : diePressureStepProfile(ts.overallMaxDeciC, gGov.diePressure, pol);
             __atomic_store_n(&gGov.diePressure, dp, __ATOMIC_RELEASE);
             // Update 8.8" chassis shell gear every ~5 seconds (400 x 12 ms), on first base tick, or on profile switch.
             // Wave 3B T3.1: prefers physical board/OLED NTCs via APPS-exclusive adc-sdam0 (PPID=0x090) with
@@ -1124,6 +1147,10 @@ static void govTickOnce() {
         }
 
         // Check hard die shutdown every 12 ms (8 consecutive ticks = 96 ms >= 120.0 C)
+        if (blindNow == ThermalBlind::kOff) {
+            govHandleEmergencyShutdown(3u, ts.overallMaxDeciC, 0);
+            return;
+        }
         const uint8_t dieSd = gGov.shutdown.stepDie(ts.overallMaxDeciC);
         if (dieSd != 0u) {
             govHandleEmergencyShutdown(dieSd, ts.overallMaxDeciC, 0);
@@ -1198,6 +1225,7 @@ static void govTickOnce() {
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const uint64_t spanMs = absDeltaMs(nowAbs, nowAbs - spanAbs);
         const uint32_t tickMs = spanMs < 200ULL ? static_cast<uint32_t>(spanMs) : 200u;
+        const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1233,20 +1261,20 @@ static void govTickOnce() {
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],
                                         busiest[d], domTemp[d], tceil, effShellCap,
-                                        p, uiActive, gGov.shutdown.latchedReason != 0u);
-            if (ioActive && gIoFloorKhz != 0u && p < 2u && gGov.shutdown.latchedReason == 0u) {
+                                        p, uiActive, lowest);
+            if (ioActive && gIoFloorKhz != 0u && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, ioFloorKhz);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
-            if (gTuneCpuMin != 0u && !off && p < 2u && gGov.shutdown.latchedReason == 0u) {
+            if (gTuneCpuMin != 0u && !off && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gTuneCpuMin * 1000u);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
             // Pictures in motion: the compositor's thread lives on the prime cores. Below 1.5 GHz there it misses frames (measured: 1.0 GHz 45,
             // 1.15 GHz 8, 1.9 GHz 3, 2.7 GHz 1.5 late frames a second); the other cluster's clock does not matter.
-            if (d == 1u && fastSwapActive && !off && gFrameFloorKhz != 0u && p < 2u && gGov.shutdown.latchedReason == 0u) {
+            if (d == 1u && fastSwapActive && !off && gFrameFloorKhz != 0u && p < 2u && !lowest) {
                 uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gFrameFloorKhz);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
@@ -2564,6 +2592,7 @@ extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
     if (outDdrKbps)  *outDdrKbps  = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
 }
 
+extern "C" void opd2515_cmd_refuse(void);   // Opd2515HwMon.cpp
 extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
@@ -2587,7 +2616,10 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     }
     if (strcmp(arg, "wall") == 0) { wallExchange(false, 0u); return 1; }
     if (strncmp(arg, "tune ", 5) == 0) {
-        if (!tuneCmd(arg + 5)) sm8845_usbcon_printf("\r\n[tune] refused: %s\r\n", arg + 5);
+        if (!tuneCmd(arg + 5)) {
+            sm8845_usbcon_printf("\r\n[tune] refused: %s\r\n", arg + 5);
+            opd2515_cmd_refuse();
+        }
         return 1;
     }
     if (strcmp(arg, "pm chg_resume") == 0) {

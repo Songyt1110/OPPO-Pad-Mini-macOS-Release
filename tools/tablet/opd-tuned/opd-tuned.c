@@ -4,7 +4,8 @@
 //  - Energy mode. macOS keeps it (System Settings > Battery: Automatic, Low Power, High Power, for the battery and for the adapter); this passes the
 //    one in force on to the driver as kern.opd2515.power_mode: 0 = the stock system's clocks, 1 = saver, 2 = free. The control centre may ask for
 //    another mode (OPD_ENERGY_NOTE); that is handed to pmset, so there is only one place that remembers it.
-//  - Everything in the table below: read from the settings file, set after a start and whenever the control centre has changed the file.
+//  - Everything in the table below: read from the settings file, set after a start and whenever the control centre has changed the file. A start of
+//    this program sends all of it once, also the stock values: the driver may still have what an earlier run has set.
 //
 // Build on the tablet: clang -O2 -Wall -o opd-tuned opd-tuned.c -framework CoreFoundation -framework IOKit
 #include "opd-settings.h"
@@ -69,6 +70,16 @@ static const Knob knobs[] = {
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static long now[kKnobs];
+static bool sent[kKnobs];   // the driver has it: it was sent since this program began, and taken
+
+// The driver starts with the stock values and its parts come up during the first minute and a half. After that it may have anything, for example
+// what an earlier run of this program has set: then everything is sent, stock or not.
+enum { kSettledS = 120 };
+static long settlesIn(void) {
+    struct timespec up;
+    if (clock_gettime(CLOCK_MONOTONIC, &up) != 0) return 0;   // counts since the start of the system, also while it sleeps
+    return up.tv_sec >= kSettledS ? 0 : kSettledS - (long)up.tv_sec;
+}
 
 static void say(const char *what, long value, const char *result) {
     char at[32];
@@ -117,6 +128,7 @@ static long nightShiftK(void) {
 
 static void colour(void) {
     static long shown = kNeutralK;
+    static bool sure = false;   // sent since this program began
     const long other = nightShiftK();
     static bool looking = false;
     if (nightLook && looking != (other != 0)) {
@@ -125,14 +137,15 @@ static void colour(void) {
     }
     long want = ownK ? ownK : kNeutralK;
     if (other && other < want) want = other;
-    if (want == shown) return;
+    if (!opdMustSend(want, shown, sure, settlesIn() == 0, kNeutralK)) return;
     const long from = shown;
-    for (int i = 1; i <= 25; ++i) {   // about a second, without a jump
+    sure = true;
+    for (int i = want == shown ? 25 : 1; i <= 25; ++i) {   // about a second, without a jump
         const long k = from + (want - from) * i / 25;
-        if (setOne("s6 tune screen.kelvin %ld", k >= kNeutralK ? 0 : k) != 0) { say("screen.kelvin", want, ": refused"); break; }
+        if (setOne("s6 tune screen.kelvin %ld", k >= kNeutralK ? 0 : k) != 0) { say("screen.kelvin", want, ": REFUSED, not in force"); shown = want; return; }
         usleep(40000);
     }
-    say(other && want == other ? "Night Shift, screen.kelvin" : "screen.kelvin", want == kNeutralK ? 0 : want, "");
+    if (want != shown) say(other && want == other ? "Night Shift, screen.kelvin" : "screen.kelvin", want == kNeutralK ? 0 : want, "");
     shown = want;
 }
 
@@ -155,12 +168,15 @@ static void settings(void) {
     ownK = opdSetting(text, "screen.kelvin", 0, kNeutralK, 0);
     if (ownK && ownK < kWarmestK) ownK = kWarmestK;
     colour();
+    const bool settled = settlesIn() == 0;
     for (int i = 0; i < kKnobs; ++i) {
         const long want = opdSetting(text, knobs[i].key, knobs[i].lo, knobs[i].hi, knobs[i].stock);
-        if (want == now[i]) continue;
+        if (!opdMustSend(want, now[i], sent[i], settled, knobs[i].stock)) continue;
+        const bool again = want == now[i];
         const int rc = setAll(&knobs[i], want);
-        say(knobs[i].key, want, rc == 0 ? "" : ": refused");
-        now[i] = want;   // a refused value is not tried again before it changes
+        if (rc != 0 || !again || want != knobs[i].stock) say(knobs[i].key, want, rc == 0 ? "" : ": REFUSED, not in force");
+        now[i] = want;
+        sent[i] = rc == 0;   // a refused value is tried again at the next change of any setting
     }
     // opd-chime reads this preference, in the user's session and on the login window
     const long sound = opdSetting(text, "charge.sound", 0, 1, 1);
@@ -217,5 +233,7 @@ int main(void) {
     static const char *const kEnergy[3] = { "com.apple.system.lowpowermode", "com.apple.system.highpowermode", "com.apple.system.powersources.source" };
     for (int i = 0; i < 3; ++i) notify_register_dispatch(kEnergy[i], &t[2 + i], q, ^(int x) { (void)x; energy(); });
     dispatch_async(q, ^{ followNightShift(q); settings(); energy(); });
+    const long wait = settlesIn();
+    if (wait > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (wait + 1) * (int64_t)NSEC_PER_SEC), q, ^{ settings(); });
     dispatch_main();
 }

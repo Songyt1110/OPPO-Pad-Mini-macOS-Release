@@ -1010,13 +1010,17 @@ extern "C" void opd2515_cmd_note(int (*fn)(const char *line)) {
     const uint32_t i = __atomic_fetch_add(&gCmdFnCount, 1u, __ATOMIC_ACQ_REL);
     if (i < 16u) gCmdFns[i] = fn;
 }
+// A command that was understood and not carried out: whoever wrote it gets an error, not only a line on the console.
+static thread_t volatile gCmdRefusedFor;
+extern "C" void opd2515_cmd_refuse(void) { __atomic_store_n(&gCmdRefusedFor, current_thread(), __ATOMIC_RELEASE); }
 static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     char line[96] = {};
     if (req->newptr == USER_ADDR_NULL) return SYSCTL_OUT(req, line, 1u);
     if (req->newlen == 0u || req->newlen >= sizeof(line)) return EINVAL;
     const int err = SYSCTL_IN(req, line, req->newlen);
     if (err != 0) return err;
-    for (uint32_t i = 0; i < 16u; ++i) if (gCmdFns[i] && gCmdFns[i](line) != 0) return 0;
+    __atomic_store_n(&gCmdRefusedFor, static_cast<thread_t>(nullptr), __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < 16u; ++i) if (gCmdFns[i] && gCmdFns[i](line) != 0) return __atomic_load_n(&gCmdRefusedFor, __ATOMIC_ACQUIRE) == current_thread() ? EINVAL : 0;
     return ENOENT;
 }
 

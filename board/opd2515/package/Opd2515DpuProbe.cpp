@@ -35,6 +35,7 @@
 #include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
+extern "C" void opd2515_cmd_refuse(void);
 extern "C" void opd2515_cmd_note(int (*fn)(const char *line));   // Opd2515HwMon.cpp: also reachable through kern.opd2515.cmd
 
 extern "C" void opd2515_backlight_publish(int pct);
@@ -1318,6 +1319,7 @@ int opd2515DpuUsbconCmd(const char *line) {
         }
         if (bad) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu idle [off|rate <0|60|90>|refresh <0|1..60>]\r\n");
+            opd2515_cmd_refuse();
             return 1;
         }
         if (__atomic_load_n(&gIdleRefreshHz, __ATOMIC_ACQUIRE) == 0u) arefSet(false);

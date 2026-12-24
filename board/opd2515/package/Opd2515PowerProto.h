@@ -556,10 +556,11 @@ struct ThermalShutdownTracker {
     uint8_t  latchedReason; // 0=none, 1=die>=120C x8 (96 ms). The battery's power-off is the battery driver's (Opd2515ChargeGuard.h).
     int32_t  dieThresholdDeciC;
 
-    void init(int32_t dieThr = kThermalShutdownDie) {
+    // At every start of the governor. The threshold is the user's choice and stays.
+    void init() {
         dieHotTicks = 0u;
         latchedReason = 0u;
-        dieThresholdDeciC = dieThr;
+        if (dieThresholdDeciC < static_cast<int32_t>(kDieOffMinC) * 10) dieThresholdDeciC = kThermalShutdownDie;
     }
 
     uint8_t stepDie(int32_t hottestDieDeciC) {
@@ -572,6 +573,22 @@ struct ThermalShutdownTracker {
         return latchedReason;
     }
 };
+
+// Not one of the die's sensors answers. Then there is no throttling and no power-off by temperature, only the limiter in hardware (95 C, at most
+// 105) and the sensors' own cut-off at 130 C, if those still see anything. After a second the lowest clocks: the chip makes well below a watt
+// there and cools. A minute of that is more than any restart of the sensors needs, and what is still blind then stays so: switch off.
+constexpr uint32_t kBlindSlowMs = 1000u, kBlindOffMs = 60000u;
+struct ThermalBlind {
+    uint32_t ms;
+    enum : uint8_t { kSees = 0u, kSlow = 1u, kOff = 2u };
+    uint8_t step(int32_t hottestDieDeciC, uint32_t dtMs) {
+        if (hottestDieDeciC > kTsensInvalidDeciC) { ms = 0u; return kSees; }
+        ms += dtMs < 200u ? dtMs : 200u;   // a sleep in between is not counted
+        return ms >= kBlindOffMs ? kOff : ms >= kBlindSlowMs ? kSlow : kSees;
+    }
+};
+// The hottest sensor stands in for a group of cores whose own do not answer.
+inline int32_t groupTempDeciC(int32_t group, int32_t overall) { return group > kTsensInvalidDeciC ? group : overall; }
 
 struct ThermalDomainCap {
     uint32_t topSustainedIdx;
@@ -708,6 +725,15 @@ inline uint32_t buildWallMsg(uint32_t (&out)[6], uint32_t cluster, uint32_t wall
     if (cluster > 1u || (wallC != 0u && (wallC < kWallMinC || wallC > kWallMaxC))) return 0u;
     out[0] = 0u; out[1] = 0x746e7964u; out[2] = 0x6au; out[3] = 1u; out[4] = cluster; out[5] = wallC * 1000u;
     return wallC == 0u ? 5u : 6u;
+}
+
+// After a try: has the firmware taken the value? It is asked for it each time. While its own limiter of a long load is active it refuses, seen
+// for up to half a minute.
+constexpr uint32_t kWallTries = 60u, kWallAgainMs = 5000u;
+enum WallNext : uint8_t { kWallDone, kWallAgain, kWallGiveUp };
+inline WallNext wallNext(const uint32_t milliC[2], uint32_t wallC, uint32_t tries) {
+    if (milliC[0] == wallC * 1000u && milliC[1] == wallC * 1000u) return kWallDone;
+    return tries < kWallTries ? kWallAgain : kWallGiveUp;
 }
 
 // ============================================================================
