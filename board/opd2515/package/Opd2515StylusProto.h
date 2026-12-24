@@ -93,12 +93,39 @@ struct ParsedFrame {
     uint16_t       compLen   = 0;
 };
 
+// Why a frame gives no position, or why a line ended.
+enum PenLoss : uint8_t {
+    kLossNone = 0u,
+    kLossWeak,      // the tip's signal is below kTipDetectThresh
+    kLossNoTip,     // no tip in the frame, or the controller's own flags say that it sees none
+    kLossState,     // the frame's state byte is not 0
+    kLossBadFrame,  // header, length or trailer wrong
+    kLossQuiet,     // no pen frame at all
+    kLossPressure,  // the position is there, the pressure is gone: the pen was lifted
+    kLossReset,     // controller restarted or switched off
+    kLossKinds,
+};
+
+static inline const char *penLossName(uint32_t k) {
+    switch (k) {
+        case kLossWeak:     return "weak";
+        case kLossNoTip:    return "notip";
+        case kLossState:    return "state";
+        case kLossBadFrame: return "bad";
+        case kLossQuiet:    return "quiet";
+        case kLossPressure: return "pressure";
+        case kLossReset:    return "reset";
+        default:            return "?";
+    }
+}
+
 struct StylusSample {
     bool     valid    = false;
     bool     inRange  = false;
     bool     tipDown  = false;
     uint8_t  buttons  = 0;
     uint8_t  penType  = 0;
+    uint8_t  loss     = kLossNone; // without a position: why
     uint16_t x        = 0;
     uint16_t y        = 0;
     uint16_t pressure = 0;
@@ -111,7 +138,6 @@ struct StylusSample {
 
 struct StylusFilter {
     bool     active    = false;
-    uint8_t  missCount = 0;
     int32_t  fx        = 0; // Q4 fixed-point
     int32_t  fy        = 0; // Q4 fixed-point
     int32_t  ftx       = 0; // Q4 tiltX
@@ -119,7 +145,6 @@ struct StylusFilter {
 
     void reset() {
         active = false;
-        missCount = 0;
         fx = fy = ftx = fty = 0;
     }
 };
@@ -309,6 +334,7 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     out = StylusSample{};
     out.frameIdx = pf.frameIndex;
     out.penType = pf.penType;
+    out.loss = !pf.hasTip ? kLossNoTip : kLossState;
     if (!pf.hasTip || (pf.hasInfo && pf.forceState != 0u)) return;
 
     int32_t tipX16 = 0, tipY16 = 0;
@@ -318,10 +344,12 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     out.tipPeakY = pkY;
 
     const bool infoOk = !pf.hasInfo || (pf.tipValid != 0u || pf.ringValid != 0u);
+    out.loss = infoOk ? kLossWeak : kLossNoTip;
     if (!infoOk || pkX < kTipDetectThresh || pkY < kTipDetectThresh) {
         return;
     }
 
+    out.loss = kLossNone;
     out.valid = true;
     out.inRange = true;
     out.x = static_cast<uint16_t>((static_cast<uint32_t>(tipX16) * kStylusMaxX) / ((kTxNum - 1u) * 16u));
@@ -347,28 +375,8 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     }
 }
 
-// Adaptive integer EMA smoother + 3-frame lift hysteresis.
-// Returns true if a HID report should be emitted.
-static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
-    if (!raw.inRange) {
-        if (!st.active) return false;
-        if (++st.missCount < 3u) return false;
-        int32_t lx = (st.fx + 8) / 16;
-        int32_t ly = (st.fy + 8) / 16;
-        if (lx < 0) lx = 0; else if (lx > kStylusMaxX) lx = kStylusMaxX;
-        if (ly < 0) ly = 0; else if (ly > kStylusMaxY) ly = kStylusMaxY;
-        st.reset();
-        out = StylusSample{};
-        out.valid = true;
-        out.inRange = false;
-        out.tipDown = false;
-        out.x = static_cast<uint16_t>(lx);
-        out.y = static_cast<uint16_t>(ly);
-        out.frameIdx = raw.frameIdx;
-        return true; // emit InRange=0 lift report at last valid (x, y)
-    }
-
-    st.missCount = 0;
+// Adaptive integer EMA smoother for a sample that has a position. When a line begins and ends is StylusContact's business.
+static inline void smoothStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
     const int32_t rx = static_cast<int32_t>(raw.x) * 16;
     const int32_t ry = static_cast<int32_t>(raw.y) * 16;
     const int32_t rtx = static_cast<int32_t>(raw.tiltX) * 16;
@@ -403,8 +411,213 @@ static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw,
     out.y = static_cast<uint16_t>(oy);
     out.tiltX = clampTilt((st.ftx >= 0 ? (st.ftx + 8) : (st.ftx - 8)) / 16);
     out.tiltY = clampTilt((st.fty >= 0 ? (st.fty + 8) : (st.fty - 8)) / 16);
-    return true;
 }
+
+// ---- when a line begins and when it ends -------------------------------------------------------------------------------------------
+//
+// The position comes from the touch controller, the pressure over Bluetooth: two ways that fail independently, and a gap in either used to end
+// the line at once (issue #99). All waiting is in milliseconds, because neither side has a fixed rate. While a gap is waited out nothing is
+// reported: the tip stays where it was, so a line that really ends has no tail, and one that goes on is joined.
+//
+// Where the times come from:
+//   light    OPPO's touch driver (oppo-source, sm8845 pad_mini, touch_pen_algo.c, touch_pen_press_debounce) lets the last pressure stand for three
+//            more values when it was below 200 of 4095 and the last change below 200: hesitating at the end of a soft stroke, not lifting. The pen
+//            sends about 120 values a second, three are 25 ms.
+//   firm     from a firm or quickly falling pressure OPPO takes a 0 for a lift at once. Here one single value (8 ms) is bridged as well.
+//   lost     what three frames were at 120 Hz.
+//   pressed  no position, but the pen itself keeps saying that its tip is pressed: it is on the glass. Long enough for a change of the radio
+//            frequency, which goes chip -> Bluetooth -> pen -> Bluetooth -> chip.
+//   quiet    no pen frames at all. As before; 40 ms is also what the port for the Lenovo tablet (juniorWee) waits.
+struct PenHold {
+    uint16_t lightMs   = 25u;
+    uint16_t firmMs    = 12u;
+    uint16_t lostMs    = 25u;
+    uint16_t pressedMs = 60u;
+    uint16_t quietMs   = 40u;
+};
+
+static constexpr uint32_t kPenLightPress = 200u * 4u; // OPPO's 200 of 4095 in our 0..16383
+static constexpr uint32_t kPenSlowStep   = 200u * 4u;
+static constexpr uint32_t kPenFreshMs    = 40u;       // a pressure older than this says nothing about now
+static constexpr uint32_t kPenDipMs      = 60u;       // gone and back within this: no hand lifts and lands so fast
+static constexpr uint32_t kPenLookMs     = 10u;       // the driver looks at the controller at least this often, unless it was busy
+static constexpr uint32_t kPenGapMs      = 20u;       // a pause between two pen frames worth counting
+
+// Two threads read the clock: a time that seems to lie ahead is now.
+static inline uint32_t penAge(uint32_t nowMs, uint32_t thenMs) {
+    const int32_t d = static_cast<int32_t>(nowMs - thenMs);
+    return d > 0 ? static_cast<uint32_t>(d) : 0u;
+}
+
+// The pressure as it comes from the pen. Written by whoever brings it, read by the touch thread.
+struct PenPressure {
+    uint16_t value  = 0;    // the newest
+    uint16_t firm   = 0;    // the last one that was a contact
+    uint16_t step   = 0;    // its distance to the one before
+    uint32_t atMs   = 0;    // when the newest came
+    uint32_t lowMs  = 0;    // since when there is none
+    uint32_t downMs = 0;    // since when there is some
+    uint32_t dips[2] = {};  // gone and back within kPenDipMs: from firm, from light pressure
+    uint32_t dipMaxMs = 0;
+    uint32_t gapMaxMs = 0;  // longest time without a value while pressed
+
+    bool pressed() const { return value >= kTipPressDeadzone; }
+    bool light() const { return firm < kPenLightPress && step < kPenSlowStep; }
+
+    void came(uint32_t v, uint32_t nowMs) {
+        if (v > kStylusMaxPress) v = kStylusMaxPress;
+        const bool was = pressed(), is = v >= kTipPressDeadzone;
+        if (was && penAge(nowMs, atMs) > gapMaxMs) gapMaxMs = penAge(nowMs, atMs);
+        if (was && !is) lowMs = nowMs;
+        if (!was && is) {
+            const uint32_t away = penAge(nowMs, lowMs);
+            if (firm != 0u && away < kPenDipMs) {
+                ++dips[light() ? 1 : 0];
+                if (away > dipMaxMs) dipMaxMs = away;
+            }
+            downMs = nowMs;
+        }
+        if (is) {
+            step = static_cast<uint16_t>(!was ? 0u : v > firm ? v - firm : firm - v);
+            firm = static_cast<uint16_t>(v);
+        }
+        value = static_cast<uint16_t>(v);
+        atMs = nowMs;
+    }
+};
+
+struct StylusContact {
+    PenHold      hold;
+    StylusFilter flt;
+    StylusSample last;              // as reported
+    bool     near    = false;       // the pen is in range, as far as macOS knows
+    bool     down    = false;       // its tip is down, as far as macOS knows
+    bool     lost    = false;       // the last frames had no position ...
+    uint8_t  lostWhy = kLossNone;   // ... and why the first of them had none
+    bool     waiting = false;       // the pressure is gone and the hold runs
+    uint8_t  upWhy   = kLossNone;
+    uint32_t upMs    = 0;
+    uint32_t seenMs  = 0;           // last position
+    uint32_t lookMs  = 0;           // last look at the controller
+
+    uint32_t frames[kLossKinds]  = {};  // pen frames without a position, while the pen was near
+    uint32_t bridged[kLossKinds] = {};  // gaps in a line that did not end it
+    uint32_t ups[kLossKinds]     = {};  // lines that ended
+    uint32_t cuts[kLossKinds]    = {};  // of these: the pen had not been lifted, or was back too soon for a hand
+    uint32_t downs      = 0;
+    uint32_t bridgeMaxMs = 0;
+    uint32_t stalls     = 0;            // the driver was busy (a command to the controller) and did not look
+    uint32_t stallMaxMs = 0;
+
+    // A pen frame. True: `out` is to be reported.
+    bool frame(const StylusSample &raw, const PenPressure &p, uint32_t nowMs, StylusSample &out) {
+        look(nowMs);
+        if (!raw.inRange) {
+            if (!near) return false;
+            const uint8_t why = raw.loss != kLossNone ? raw.loss : static_cast<uint8_t>(kLossNoTip);
+            ++frames[why];
+            if (!lost) { lost = true; lostWhy = why; }
+            return gap(p, nowMs, out);
+        }
+        const uint32_t away = penAge(nowMs, seenMs);
+        if (down && (lost || away > kPenGapMs)) bridge(lost ? lostWhy : static_cast<uint8_t>(kLossQuiet), away);
+        lost = false;
+        seenMs = nowMs;
+        near = true;
+        StylusSample s;
+        smoothStylusSample(flt, raw, s);
+        if (p.pressed()) {
+            if (waiting) bridge(kLossPressure, penAge(nowMs, p.lowMs));
+            waiting = false;
+            if (!down) begin(p, nowMs);
+            s.tipDown = true;
+            s.pressure = p.value;
+        } else {
+            if (down) {
+                waiting = true;
+                if (!liftDue(p, nowMs)) return false;
+                lift(kLossPressure, nowMs, out);
+                return true;
+            }
+            s.tipDown = false;
+            s.pressure = 0u;
+        }
+        last = s;
+        out = s;
+        return true;
+    }
+
+    // The driver looked and there was no new pen frame.
+    bool quiet(const PenPressure &p, uint32_t nowMs, StylusSample &out) {
+        look(nowMs);
+        return near && gap(p, nowMs, out);
+    }
+
+    // Controller restarted, or off.
+    bool end(uint8_t why, uint32_t nowMs, StylusSample &out) {
+        if (!near) return false;
+        leave(why, nowMs, out);
+        return true;
+    }
+
+private:
+    // While the driver did not look at the controller, nothing was lost: that time does not count.
+    void look(uint32_t nowMs) {
+        const uint32_t since = penAge(nowMs, lookMs);
+        if (near && since > kPenLookMs) {
+            seenMs += since - kPenLookMs;
+            ++stalls;
+            if (since > stallMaxMs) stallMaxMs = since;
+        }
+        lookMs = nowMs;
+    }
+    bool liftDue(const PenPressure &p, uint32_t nowMs) const {
+        return penAge(nowMs, p.lowMs) >= (p.light() ? hold.lightMs : hold.firmMs);
+    }
+    bool gap(const PenPressure &p, uint32_t nowMs, StylusSample &out) {
+        if (down && !p.pressed()) {
+            waiting = true;
+            if (liftDue(p, nowMs)) {
+                lift(kLossPressure, nowMs, out);
+                return true;
+            }
+        }
+        const bool onGlass = down && p.pressed() && penAge(nowMs, p.atMs) <= kPenFreshMs;
+        const uint32_t limit = onGlass ? hold.pressedMs : lost ? hold.lostMs : hold.quietMs;
+        if (penAge(nowMs, seenMs) < limit) return false;
+        leave(lost ? lostWhy : static_cast<uint8_t>(kLossQuiet), nowMs, out);
+        return true;
+    }
+    void bridge(uint8_t why, uint32_t ms) {
+        ++bridged[why];
+        if (ms > bridgeMaxMs) bridgeMaxMs = ms;
+    }
+    void begin(const PenPressure &p, uint32_t nowMs) {
+        down = true;
+        ++downs;
+        if (upWhy == kLossNone) return;
+        // After a lost position the pen itself knows better than any clock: pressed all the time means that the line was cut.
+        const bool cut = upWhy == kLossPressure ? penAge(nowMs, upMs) < kPenDipMs : static_cast<int32_t>(upMs - p.downMs) >= 0;
+        if (cut) ++cuts[upWhy];
+        upWhy = kLossNone;
+    }
+    void lift(uint8_t why, uint32_t nowMs, StylusSample &out) {
+        if (down) { ++ups[why]; upWhy = why; upMs = nowMs; }
+        down = waiting = false;
+        last.tipDown = false;
+        last.pressure = 0u;
+        out = last;
+    }
+    void leave(uint8_t why, uint32_t nowMs, StylusSample &out) {
+        lift(why, nowMs, out);
+        near = lost = false;
+        flt.reset();
+        last.inRange = false;
+        last.buttons = 0u;
+        last.tiltX = last.tiltY = 0;
+        out = last;
+    }
+};
 
 static inline void encodeStylusReport(const StylusSample &s, uint8_t out[kStylusReportLen]) {
     uint8_t flags = 0u;
