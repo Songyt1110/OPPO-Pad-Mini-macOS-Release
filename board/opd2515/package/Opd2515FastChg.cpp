@@ -576,6 +576,18 @@ bool fetchSoccpPropRo(uint32_t prop, int32_t *outVal) {
     return fetchSoccpPropRoEx(prop, outVal, nullptr);
 }
 
+uint32_t armedNow() { return __atomic_load_n(&gFc.asleep, __ATOMIC_ACQUIRE) != 0u ? 0u : __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE); }
+
+// How long the firmware may take for an answer. The stock driver gives it 2.5 s (BC_WAIT_TIME_MS, oplus_hal_adsp.h:128). Not here:
+//   - Under running pumps nobody may be away for long: after a second without a look at their registers their own watchdog stops them, and a new
+//     PPS voltage is two settings in a round that takes 200 ms anyway.
+//   - A sleep waits 5 s for this thread to end its session, with several settings on the way.
+//   - With the pumps off and nobody waiting it does no harm, a second then.
+// Whoever sends must go on correctly when the answer comes later still: the firmware has taken it all the same.
+constexpr uint32_t kSetWaitMs = 300u, kSetWaitQuietMs = 1000u;
+uint32_t setWaitMs() { return gFc.masterCpOn || gFc.slaveCpOn || armedNow() == 0u ? kSetWaitMs : kSetWaitQuietMs; }
+constexpr int kSetNoAnswer = -110;   // sent, and nobody has answered yet
+
 __attribute__((noinline))
 int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outLen) {
     if (gFc.soccpLock) IOLockLock(gFc.soccpLock);
@@ -588,10 +600,10 @@ int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outL
         if (outLen) *outLen = 0u;
         return rc;
     }
-    int ret = -110;
-    int32_t res = -110;
+    int ret = kSetNoAnswer;
+    int32_t res = kSetNoAnswer;
     uint32_t slen = 0u;
-    for (int i = 0; i < 30; ++i) {
+    for (uint32_t ms = 0u; ms < setWaitMs(); ms += 10u) {
         IOSleep(10);
         uint32_t seq1 = 0u;
         opd2515_battery_get_soccp_seqs(nullptr, &seq1, &res, &slen, nullptr);
@@ -602,7 +614,7 @@ int sendSoccpSetSync(uint32_t prop, int32_t val, int32_t *outRes, uint32_t *outL
     }
     if (ret != 0) {
         (void)opd2515_battery_expect_set(kNoSetProp);   // too late: it must not pass for the answer to the next one
-        res = -110;                                     // and this is still the one before
+        res = kSetNoAnswer;                             // and this is still the one before
     }
     if (gFc.soccpLock) IOLockUnlock(gFc.soccpLock);
     if (outRes) *outRes = res;
@@ -639,14 +651,11 @@ bool fetchPdosFresh(uint32_t outPdos[kPpsMaxPdos], uint32_t *outCnt,
 __attribute__((noinline))
 bool sendPpsReqSync(uint32_t mv, uint32_t ma) {
     int32_t rV = -1, rI = -1;
+    gFc.ppsReqMv = mv;   // counts from now on: the adapter may follow long before the answer is here
+    gFc.ppsReqMa = ma;
     const int rcV = sendSoccpSetSync(kPropPpsVoltMv, static_cast<int32_t>(mv), &rV, nullptr);
     const int rcI = sendSoccpSetSync(kPropPpsCurrMa, static_cast<int32_t>(ma), &rI, nullptr);
-    if (rcV == 0 && rV == 0 && rcI == 0 && rI == 0) {
-        gFc.ppsReqMv = mv;
-        gFc.ppsReqMa = ma;
-        return true;
-    }
-    return false;
+    return rcV == 0 && rV == 0 && rcI == 0 && rI == 0;
 }
 
 // ---- Low-level WAS4783 & SC8547D helpers (aligned with oplus_chg_v2.ko & oplus_typec_switch_i2c.ko) ----
@@ -829,8 +838,6 @@ bool batTemp(const Opd2515BatteryTelemetry &t, int32_t *outTemp) {
     *outTemp = t.watch.centiC;
     return t.watch.up && t.watch.tempOk;
 }
-
-uint32_t armedNow() { return __atomic_load_n(&gFc.asleep, __ATOMIC_ACQUIRE) != 0u ? 0u : __atomic_load_n(&gFc.armedLevel, __ATOMIC_ACQUIRE); }
 
 // Both ways into the battery at once is what nobody has planned for: the charger's input goes off, and a session ends if that is not confirmed.
 void holdBuck() {
@@ -2122,6 +2129,12 @@ void applyFixedPdBuck(const Opd2515BatteryTelemetry &t, bool limPaused, uint32_t
             gFc.pdAgreedMs = nowMs();
             traceAppendLine("PD fixed: %umV -> OK (vbus=%dmV ibus=%dmA ibat=%dmA)",
                             wantPdOvr != 0u ? wantPdOvr : 5000u, t.vbusMv, t.ibusMa, t.ibatMa);
+        } else if (rc == kSetNoAnswer && wantPdOvr != 0u) {
+            // On its way, and the charger may follow: it counts as agreed, so that 5 V are asked for when it has to end. If the voltage never
+            // comes, pdVoltageGone finds that out.
+            __atomic_store_n(&gFc.pdOverrideMv, wantPdOvr, __ATOMIC_RELEASE);
+            gFc.pdAgreedMs = nowMs();
+            traceAppendLine("PD fixed: %umV asked for, no answer yet", wantPdOvr);
         }
     }
     opd2515_battery_set_icl(plan.iclUa, gFc.plug.supply);

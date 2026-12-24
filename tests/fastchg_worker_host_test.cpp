@@ -52,7 +52,8 @@ struct World {
     Adapter  kind = kPlain;
     bool     in = true, vbus = true;        // the plug; VBUS
     int      contact = -2;                  // what the plug's contact says, -2: the truth
-    uint32_t mv = 5000u, mvNext = 0u;
+    uint32_t mv = 5000u, mvNext = 0u, mvMost = 5000u;
+    bool     only5 = false;                 // its fixed profiles
     uint64_t mvAt = 0u, awayAt = 0u, backAt = 0u;
     uint32_t awayAfterSession = 0u;         // ms: the adapter takes VBUS away for so long when a session is over
     uint32_t fallsAfter9 = 0u;              // ms: so long after 9 V the charger falls over
@@ -74,6 +75,7 @@ struct World {
     int32_t  fw[128] = {};
     uint32_t answerMs = 20u;
     int32_t  refuse = -1;                   // it answers this property with an error
+    uint32_t lose = kNoSetProp, loseTimes = 0u;   // this one gets lost on the way
     uint32_t getProp = 0u;
     uint64_t getAt = 0u, pdoAt = 0u;
 
@@ -302,13 +304,14 @@ struct BbI2cBus {
 static void tell(uint32_t prop, int32_t val) {                    // a SET on its way to the firmware
     W.said.push_back({ prop, val, now(), W.vbus ? W.mv : 0u });
     if (gSay) printf("    %8.3f   firmware <- %u = %d (VBUS %u mV)\n", static_cast<double>(now()) / 1000.0, prop, val, W.vbus ? W.mv : 0u);
+    if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
+    if (prop == W.lose && W.loseTimes != 0u) { W.loseTimes--; return; }
     if (static_cast<int32_t>(prop) != W.refuse) {
         W.fw[prop] = val;
         if (prop == kPropFixedPdMv && (W.kind == kPdFixed || W.kind == kPdPps) && W.vbus) { W.mvNext = static_cast<uint32_t>(val); W.mvAt = now() + 200u; }
         if (prop == kPropPpsVoltMv) W.ppsMv = static_cast<uint32_t>(val);
         if (prop == kPropPpsCurrMa && W.kind == kPdPps && W.vbus) { W.mvNext = W.ppsMv; W.mvAt = now() + 50u; }
     }
-    if (prop == kPropFixedPdMv && val > 5000) W.asked9++;
     W.answers.push_back({ prop, val, now() + W.answerMs });
 }
 extern "C" int opd2515_battery_soccp_set(uint32_t prop, int32_t val) { tell(prop, val); return 0; }
@@ -331,7 +334,7 @@ extern "C" void opd2515_battery_get_soccp_seqs(uint32_t *get, uint32_t *set, int
 extern "C" int opd2515_battery_get_pdo_cache(uint32_t out[7], uint32_t *cnt, uint32_t *vmax, uint32_t *imax) {
     memset(out, 0, 7u * sizeof(*out));
     out[0] = (100u << 10) | 300u;                                          // 5 V 3 A
-    out[1] = (180u << 10) | 200u;                                          // 9 V 2 A
+    out[1] = W.only5 ? 0u : (180u << 10) | 200u;                                          // 9 V 2 A
     if (W.kind == kPdPps) out[2] = (3u << 30) | (110u << 17) | (33u << 8) | 100u;   // 3.3..11 V 5 A
     *cnt = W.kind == kPdPps ? 3u : 2u;
     *vmax = 9000u;
@@ -482,6 +485,7 @@ static void charger() {
     }
     if (W.mvNext != 0u && now() >= W.mvAt) {
         W.mv = W.mvNext;
+        if (W.mv > W.mvMost) W.mvMost = W.mv;
         W.mvNext = 0u;
         if (W.mv > 5000u && W.fallsAfter9 != 0u) { W.awayAt = now() + W.fallsAfter9; W.backAt = W.awayAt + 1000u; }
     }
@@ -647,6 +651,40 @@ static void testFaultsAreCounted() {
     same("and then it stays at", mv, 5000u);
 }
 
+// The firmware does what it is told at once, but its answer takes longer than the thread waits (the stock driver gives it 2.5 s). What was asked
+// for counts all the same: the voltage has to come down again when something gets hot.
+static void testLateAnswers() {
+    const uint32_t late[4] = { 20u, 350u, 1200u, 2400u };
+    for (uint32_t ms : late) {
+        begin(kPdFixed);
+        W.answerMs = ms;
+        uint32_t up = 0u, down = 0u;
+        at(8000u, [&] { up = W.mv; W.plugCap = 0u; });                  // the USB socket is too hot for more than 5 V
+        at(16000u, [&] { down = W.mv; });
+        run(20);
+        same("9 V", up, 9000u);
+        same("back to 5 V because of a hot socket", down, 5000u);
+        same("9 V asked for", W.asked9, 1u);
+    }
+    // The request gets lost, always: the voltage never comes, and it is not asked for without end.
+    begin(kPdFixed);
+    W.lose = kPropFixedPdMv;
+    W.loseTimes = ~0u;
+    run(3600);
+    same("9 V asked for in vain, in an hour", W.asked9, kPdLowTimes);
+    // PPS: the adapter is at 8 V when the thread gives up, and the way back gets lost three times.
+    begin(kPdPps);
+    W.answerMs = 1200u;
+    W.lose = kPropFixedPdMv;
+    W.loseTimes = 3u;
+    W.only5 = true;                                                     // no 9 V afterwards that would hide it
+    uint32_t end = 0u;
+    at(30000u, [&] { end = W.mv; });
+    run(40);
+    assert(W.mvMost > 7000u && W.loseTimes == 0u);
+    same("after PPS without answers", end, 5000u);
+}
+
 // What is counted belongs to a plug. Pulled out, whatever the thread is doing at that moment, it is all forgotten.
 static uint32_t countedFaults() { return gFc.sampleRest.times + gFc.ufcsFails + gFc.ppsFailStreak + gFc.noHsStreak + gFc.pdLow.times; }
 static void pull(bool in) { W.in = W.vbus = in; W.mv = 5000u; W.mvNext = 0u; W.awayAt = W.backAt = 0u; if ((D.fcActive | D.fcWatch) == 0u && !D.kept) D.next = now() + 20u; }
@@ -700,6 +738,7 @@ int main(int argc, char **) {
     testCharges();
     testFaultsAreCounted();
     testUnplugging();
+    testLateAnswers();
     if (gWrong != 0u) return 1;
     puts("fastchg_worker_host_test: OK");
     return 0;
