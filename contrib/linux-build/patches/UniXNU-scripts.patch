@@ -1,0 +1,69 @@
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6..d8fdd93 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -9,6 +9,7 @@
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
+ from pathlib import Path
++import os
+ import shutil
+ import subprocess
+ import sys
+@@ -113,19 +114,25 @@ def build_cc_kext():
+         return
+     src = ROOT / '.cache/linux'
+     fetch(src / 'llvm-project', 'https://github.com/llvm/llvm-project', LLVM_COMMIT,
+-          'compiler-rt/lib/profile', 'compiler-rt/include/profile')
++          'compiler-rt/lib/profile', 'compiler-rt/include/profile', 'compiler-rt/lib/builtins')  # opd builtins
+     fetch(src / 'Libc', 'https://github.com/apple-oss-distributions/Libc.git', LIBC_COMMIT, 'include')
+     rt = src / 'llvm-project/compiler-rt'
+     objects = src / 'cc_kext'
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
++    triple = os.environ.get('DARWIN_TRIPLE', 'arm64-apple-ios17.0')
++    arch = triple.split('-')[0]
++    for name in ('udivti3', 'udivmodti4'):
++        subprocess.run(['xcrun', 'clang', '-target', triple, '-arch', arch, '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
++                        '-ffreestanding', '-fno-builtin', '-I', rt / 'lib/builtins',
++                        '-c', rt / f'lib/builtins/{name}.c', '-o', objects / f'{name}.o'], check=True)
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        subprocess.run(['xcrun', 'clang', '-target', triple, '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+                         '-c', rt / f'lib/profile/{name}.c', '-o', objects / f'{name}.o'], check=True)
+-    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in PROFILE_SOURCES)],
++    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in (*PROFILE_SOURCES, 'udivti3', 'udivmodti4'))],
+                    check=True)
+     info(f'libcc_kext.a: {out}')
+ 
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 8c74739..a88bfd4 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -99,13 +99,20 @@ def linux_env(ctx):
+         if not path.exists():
+             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
+     fakeroot = ctx.tree / '.cache/fakeroot'
++    arch = load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', 'arm64')
++    opd_arm64e = arch.startswith('arm64e')
++    version = '27.0' if opd_arm64e else '17.0'
++    triple = f"{'arm64e' if opd_arm64e else 'arm64'}-apple-ios{version}"
++    extra = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    if opd_arm64e:
++        extra += ' -fptrauth-function-pointer-type-discrimination -Xclang -fptrauth-block-descriptor-pointers -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1'
+     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
+             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
+-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
++            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': version,
+             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
+-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': triple,
++            'CROSS_EXTRA_FLAGS': extra,
+             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+ 
+ 

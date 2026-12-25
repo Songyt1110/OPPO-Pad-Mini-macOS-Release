@@ -1,0 +1,118 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 8e4db55..848cac1 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -105,7 +105,13 @@ static uint32_t gIdleLatencyNs = 0;
+ // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
+ static bool gSleepEnabled = false;                         // platform-sleep=1
+ static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
+-static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
++static volatile uint32_t gSleepWakeAfterS = 0;             // platform-sleep-wake-after=<seconds>; 0 none
++// OPD2515: a poll the board runs every gSleepPollMs while asleep (boot core, interrupts masked); nonzero wakes the system.
++static int (*volatile gSleepPoll) (void) = nullptr;
++static volatile uint32_t gSleepPollMs = 0;
++extern "C" { volatile uint32_t armcpu_sleep_polls = 0; }
++// OPD2515: the board's own wait in place of one WFI (PSCI CPU_SUSPEND); 0 means it did not wait.
++static int (*volatile gSleepWait) (void) = nullptr;
+ static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
+ static const uint32_t kVirtualTimerPpi = 27;
+ static bool psciConduit (bool *hvc);
+@@ -1070,6 +1076,28 @@ extern "C" int armcpu_sleep_register (const struct armcpu_sleep_board *board)
+   return 0;
+ }
+ 
++extern "C" int armcpu_sleep_register_wait (int (*wait) (void))
++{
++  if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
++  __atomic_store_n (&gSleepWait, wait, __ATOMIC_RELEASE);
++  return 0;
++}
++
++extern "C" int armcpu_sleep_register_poll (int (*poll) (void), uint32_t ms)
++{
++  if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
++  if (poll != nullptr && (ms < 10 || ms > 10000)) { return KERN_INVALID_ARGUMENT; }
++  gSleepPollMs = ms;
++  __atomic_store_n (&gSleepPoll, poll, __ATOMIC_RELEASE);
++  return 0;
++}
++
++extern "C" uint32_t armcpu_sleep_wake_after (int set, uint32_t seconds)
++{
++  if (set) { gSleepWakeAfterS = seconds; }
++  return gSleepWakeAfterS;
++}
++
+ static void sleepCoreOff (void)
+ {
+   uint64_t value = 2;   // timer masked
+@@ -1138,7 +1166,10 @@ static void sleepBootWait (void)
+   armcpu_sleep_keep (saved, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
+   const uint64_t start = counter ();
+   const uint64_t wakeAt = armcpu_sleep_deadline (start, gSleepWakeAfterS, gCounterHz);
+-  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {
++  int (*const poll) (void) = __atomic_load_n (&gSleepPoll, __ATOMIC_ACQUIRE);
++  uint64_t pollTicks = poll != nullptr ? uint64_t (gSleepPollMs) * gCounterHz / 1000 : 0;
++  uint64_t pollAt = pollTicks != 0 ? start + pollTicks : ARMCPU_SLEEP_NEVER;
++  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && pollTicks == 0) {
+     st.unarmed = st.unarmed + 1;
+     st.last_reason = ArmcpuWakeNone;
+     st.phase = 5;
+@@ -1150,15 +1181,22 @@ static void sleepBootWait (void)
+   (void)waitClear (gDist, 0, 1U << 31);
+   for (unsigned w = 1; w < words; w++) { if (keep[w] != 0) { write32 (gDist, 0x100 + 4 * w, keep[w]); } }
+   if (board != nullptr && board->prepare != nullptr) { board->prepare (); }
+-  sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
++  if (pollTicks != 0) {   // prepare may have asked for a look sooner
++    pollTicks = uint64_t (gSleepPollMs) * gCounterHz / 1000;
++    pollAt = counter () + pollTicks;
++  }
++  sleepArmTimer (armcpu_sleep_next (armcpu_sleep_next (wakeAt, tickAt), pollAt));
+   uint64_t value = 1;
+   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
+   st.phase = 3;
+   struct armcpu_sleep_storm storm = {};
+   uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
+   enum armcpu_wake_reason reason = ArmcpuWakeNone;
++  int (*const deep) (void) = __atomic_load_n (&gSleepWait, __ATOMIC_ACQUIRE);
+   for (;;) {
+-    __asm__ volatile ("dsb sy\n\twfi\n\tisb" ::: "memory");
++    __asm__ volatile ("dsb sy" ::: "memory");
++    if (deep == nullptr || !deep ()) { __asm__ volatile ("dsb sy\n\twfi" ::: "memory"); }
++    __asm__ volatile ("isb" ::: "memory");
+     uint64_t hppir;
+     __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (hppir));
+     intid = static_cast<uint32_t> (hppir & 0xffffff);
+@@ -1172,12 +1210,22 @@ static void sleepBootWait (void)
+         reason = ArmcpuWakeSource;
+         break;
+       }
++      if (pollTicks != 0 && counter () >= pollAt) {
++        armcpu_sleep_polls = armcpu_sleep_polls + 1;
++        if (poll ()) {
++          sleepArmTimer (ARMCPU_SLEEP_NEVER);
++          sleepAcknowledge ();
++          reason = ArmcpuWakeSource;
++          break;
++        }
++        pollAt = counter () + pollTicks;
++      }
+       const enum armcpu_timer_event event = armcpu_sleep_timer (counter (), wakeAt, &tickAt, tickTicks);
+       if (event == ArmcpuTimerTick) {
+         board->tick ();
+         st.ticks = st.ticks + 1;
+       }
+-      sleepArmTimer (event == ArmcpuTimerWake ? ARMCPU_SLEEP_NEVER : armcpu_sleep_next (wakeAt, tickAt));   // the line drops
++      sleepArmTimer (event == ArmcpuTimerWake ? ARMCPU_SLEEP_NEVER : armcpu_sleep_next (armcpu_sleep_next (wakeAt, tickAt), pollAt));   // the line drops
+       sleepAcknowledge ();
+       if (event == ArmcpuTimerWake) {
+         reason = ArmcpuWakeTimer;
+@@ -1198,7 +1246,7 @@ static void sleepBootWait (void)
+       write32 (gDist, 0x180 + 4 * (intid / 32), bit);   // ICENABLER: off until the enables are put back
+       (void)waitClear (gDist, 0, 1U << 31);
+       st.masked = st.masked + 1;
+-      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER) { continue; }
++      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER || pollTicks != 0) { continue; }
+     }
+     reason = ArmcpuWakeStorm;   // nothing left to wake the system, or a line this wait cannot turn off
+     break;

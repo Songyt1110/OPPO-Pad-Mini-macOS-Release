@@ -1,0 +1,6 @@
+build/
+out/
+*.jks
+*.apk
+*.efi
+*.EFI

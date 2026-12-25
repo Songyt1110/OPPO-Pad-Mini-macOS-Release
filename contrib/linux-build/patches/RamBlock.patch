@@ -1,0 +1,13 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 0b80dc9..b46deb9 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -85,7 +85,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+-  static constexpr uint32_t kStagePages = 64;
++  static constexpr uint32_t kStagePages = 256;
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the

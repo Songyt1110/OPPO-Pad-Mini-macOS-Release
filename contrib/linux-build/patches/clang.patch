@@ -1,0 +1,170 @@
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+index 8c6730e68..406534d28 100644
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -3836,7 +3836,8 @@ def PointerAuth : TypeAttr {
+   let Spellings = [CustomKeyword<"__ptrauth">];
+   let Args = [IntArgument<"Key">,
+               BoolArgument<"AddressDiscriminated", 1>,
+-              IntArgument<"ExtraDiscriminator", 1>];
++              IntArgument<"ExtraDiscriminator", 1>,
++              StringArgument<"Options", 1>];
+   let Documentation = [PtrAuthDocs];
+ }
+ 
+diff --git a/clang/include/clang/Basic/DiagnosticParseKinds.td b/clang/include/clang/Basic/DiagnosticParseKinds.td
+index 4ca2ed383..79eb81221 100644
+--- a/clang/include/clang/Basic/DiagnosticParseKinds.td
++++ b/clang/include/clang/Basic/DiagnosticParseKinds.td
+@@ -1627,7 +1627,7 @@ def warn_pragma_unroll_cuda_value_in_parens : Warning<
+   InGroup<CudaCompat>;
+ 
+ def err_ptrauth_qualifier_bad_arg_count : Error<
+-  "'__ptrauth' qualifier must take between 1 and 3 arguments">;
++  "'__ptrauth' qualifier must take between 1 and 4 arguments">;
+ 
+ def warn_cuda_attr_lambda_position : Warning<
+   "nvcc does not allow '__%0__' to appear after the parameter list in lambdas">,
+diff --git a/clang/include/clang/Basic/DiagnosticSemaKinds.td b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+index aac9b473d..49e0a2cad 100644
+--- a/clang/include/clang/Basic/DiagnosticSemaKinds.td
++++ b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+@@ -1096,6 +1096,8 @@ def err_ptrauth_qualifier_cast : Error<
+ def err_ptrauth_qualifier_invalid_target : Error<
+   "'__ptrauth' qualifier only applies to pointer or pointer sized integer "
+   "types; %0 is invalid">;
++def err_ptrauth_qualifier_unknown_option : Error<
++  "unknown '__ptrauth' option; only \"authenticates-null-values\" is supported">;
+ def err_ptrauth_qualifier_redundant: Error<
+   "type %0 is already '__ptrauth'-qualified">;
+ def err_ptrauth_arg_not_ice : Error<
+diff --git a/clang/lib/AST/TypePrinter.cpp b/clang/lib/AST/TypePrinter.cpp
+index 80d63434c..f0aded144 100644
+--- a/clang/lib/AST/TypePrinter.cpp
++++ b/clang/lib/AST/TypePrinter.cpp
+@@ -2677,7 +2677,10 @@ void PointerAuthQualifier::print(raw_ostream &OS,
+   OS << "__ptrauth(";
+   OS << getKey();
+   OS << "," << unsigned(isAddressDiscriminated()) << ","
+-     << getExtraDiscriminator() << ")";
++     << getExtraDiscriminator();
++  if (authenticatesNullValues())
++    OS << ",\"authenticates-null-values\"";
++  OS << ")";
+ }
+ 
+ std::string Qualifiers::getAsString() const {
+diff --git a/clang/lib/CodeGen/CGExprConstant.cpp b/clang/lib/CodeGen/CGExprConstant.cpp
+index 48e80910c..c2198dedc 100644
+--- a/clang/lib/CodeGen/CGExprConstant.cpp
++++ b/clang/lib/CodeGen/CGExprConstant.cpp
+@@ -2221,6 +2221,10 @@ llvm::Constant *ConstantLValueEmitter::tryEmit() {
+   // If there's no base at all, this is a null or absolute pointer,
+   // possibly cast back to an integer type.
+   if (!base) {
++    // A signed null is not a constant: leave it to the runtime initializer.
++    if (PointerAuthQualifier PointerAuth = DestType.getPointerAuth();
++        PointerAuth && PointerAuth.authenticatesNullValues())
++      return nullptr;
+     return tryEmitAbsolute(destTy);
+   }
+ 
+diff --git a/clang/lib/CodeGen/CGPointerAuth.cpp b/clang/lib/CodeGen/CGPointerAuth.cpp
+index 438d08b53..d78c22d8b 100644
+--- a/clang/lib/CodeGen/CGPointerAuth.cpp
++++ b/clang/lib/CodeGen/CGPointerAuth.cpp
+@@ -362,6 +362,20 @@ llvm::Value *CodeGenFunction::emitPointerAuthResign(
+   if (!CurAuthInfo && !NewAuthInfo)
+     return Value;
+ 
++  // A schema that authenticates null values signs null like any other pointer.
++  const bool CurSignsNull =
++      CurAuthInfo && CurAuthInfo.authenticatesNullValues();
++  const bool NewSignsNull =
++      NewAuthInfo && NewAuthInfo.authenticatesNullValues();
++  // The two representations of null differ: go through the raw pointer.
++  if (CurAuthInfo && NewAuthInfo && CurSignsNull != NewSignsNull) {
++    Value = emitPointerAuthResign(Value, Type, CurAuthInfo, CGPointerAuthInfo(),
++                                  IsKnownNonNull);
++    return emitPointerAuthResign(Value, Type, CGPointerAuthInfo(), NewAuthInfo,
++                                 IsKnownNonNull);
++  }
++  const bool SignsNull = CurSignsNull || NewSignsNull;
++
+   llvm::Value *Null = nullptr;
+   // If the value is obviously null, we're done.
+   if (auto *PointerValue = dyn_cast<llvm::PointerType>(Value->getType())) {
+@@ -370,7 +384,7 @@ llvm::Value *CodeGenFunction::emitPointerAuthResign(
+     assert(Value->getType()->isIntegerTy());
+     Null = llvm::ConstantInt::get(IntPtrTy, 0);
+   }
+-  if (Value == Null)
++  if (Value == Null && !SignsNull)
+     return Value;
+ 
+   // If both schemas sign the same way, we're done.
+@@ -390,7 +404,8 @@ llvm::Value *CodeGenFunction::emitPointerAuthResign(
+ 
+   // Null pointers have to be mapped to null, and the ptrauth_resign
+   // intrinsic doesn't do that.
+-  if (!IsKnownNonNull && !llvm::isKnownNonZero(Value, CGM.getDataLayout())) {
++  if (!SignsNull && !IsKnownNonNull &&
++      !llvm::isKnownNonZero(Value, CGM.getDataLayout())) {
+     ContBB = createBasicBlock("resign.cont");
+     ResignBB = createBasicBlock("resign.nonnull");
+ 
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 1d3789a10..0eed50d08 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3200,7 +3200,7 @@ void Parser::ParsePtrauthQualifier(ParsedAttributes &Attrs) {
+   T.consumeClose();
+   SourceLocation EndLoc = T.getCloseLocation();
+ 
+-  if (ArgExprs.empty() || ArgExprs.size() > 3) {
++  if (ArgExprs.empty() || ArgExprs.size() > 4) {
+     Diag(KwLoc, diag::err_ptrauth_qualifier_bad_arg_count);
+     return;
+   }
+diff --git a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+index 9de4f12aa..34f6df219 100644
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -8659,13 +8659,26 @@ static void HandleNeonVectorTypeAttr(QualType &CurType, const ParsedAttr &Attr,
+ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+                                    const ParsedAttr &Attr, Sema &S) {
+ 
+-  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 3) &&
+-         "__ptrauth qualifier takes between 1 and 3 arguments");
++  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 4) &&
++         "__ptrauth qualifier takes between 1 and 4 arguments");
+   Expr *KeyArg = Attr.getArgAsExpr(0);
+   Expr *IsAddressDiscriminatedArg =
+       Attr.getNumArgs() >= 2 ? Attr.getArgAsExpr(1) : nullptr;
+   Expr *ExtraDiscriminatorArg =
+       Attr.getNumArgs() >= 3 ? Attr.getArgAsExpr(2) : nullptr;
++  bool AuthenticatesNullValues = false;
++  if (Attr.getNumArgs() >= 4) {
++    Expr *OptionsArg = Attr.getArgAsExpr(3);
++    auto *Options = dyn_cast<StringLiteral>(OptionsArg->IgnoreParenImpCasts());
++    if (!Options || Options->getCharByteWidth() != 1 ||
++        Options->getString() != "authenticates-null-values") {
++      S.Diag(OptionsArg->getExprLoc(),
++             diag::err_ptrauth_qualifier_unknown_option);
++      Attr.setInvalid();
++      return;
++    }
++    AuthenticatesNullValues = true;
++  }
+ 
+   unsigned Key;
+   if (S.checkConstantPointerAuthKey(KeyArg, Key)) {
+@@ -8710,7 +8723,7 @@ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+   PointerAuthQualifier Qual = PointerAuthQualifier::Create(
+       Key, IsAddressDiscriminated, ExtraDiscriminator,
+       PointerAuthenticationMode::SignAndAuth, /*IsIsaPointer=*/false,
+-      /*AuthenticatesNullValues=*/false);
++      AuthenticatesNullValues);
+   T = S.Context.getPointerAuthType(T, Qual);
+ }
+ 

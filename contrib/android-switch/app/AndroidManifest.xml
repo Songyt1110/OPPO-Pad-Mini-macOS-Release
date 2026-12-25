@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.opdswitch.macos" android:versionCode="1" android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36"/>
+  <application android:label="@string/name" android:icon="@drawable/ic_switch" android:allowBackup="false">
+    <activity android:name=".SwitchActivity" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleInstance" android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name=".SwitchTile" android:exported="true" android:label="@string/name" android:icon="@drawable/ic_switch" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+    </service>
+  </application>
+</manifest>

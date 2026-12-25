@@ -1,0 +1,14 @@
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index f82e56b..dc8b774 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -291,6 +291,9 @@ class SegmentedEmit(Emit):
+         struct.pack_into('<II', self.data, self.fileoff+16, len(rebuilt), len(commands))
+         flags, = struct.unpack_from('<I', self.data, self.fileoff+24)
+         struct.pack_into('<I', self.data, self.fileoff+24, flags | MH_DYLIB_IN_CACHE)
++        # opd-kernel-abi-bit: the Linux linker omits the kernel ABI bit that Apple's linker sets; the loader wants the collection's
++        if struct.unpack_from('<I', self.data, self.fileoff+8)[0] == 0x80000002 and struct.unpack_from('<I', self.data, 8)[0] == 0xc0000002:
++            struct.pack_into('<I', self.data, self.fileoff+8, 0xc0000002)
+         # corecrypto authenticates the relocated __text bytes in a fileset.
+         code = next(s for s in self.native.sections if s['segment'] == '__TEXT_EXEC' and s['name'] == '__text')
+         seals = [s for s in self.native.sections if s['name'] == '__fips_hmacs']
