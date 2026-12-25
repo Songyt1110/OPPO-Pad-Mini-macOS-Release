@@ -1490,15 +1490,18 @@ constexpr uint16_t kAdc5ChSysTherm3   = 0x144u; // PM8550  AMUX1_THM_100K_PU (So
 constexpr uint16_t kAdc5ChOledNtc     = 0x146u; // PM8550  AMUX3_THM_100K_PU (oled_ntc_usr)
 constexpr uint16_t kAdc5ChBoardNtc    = 0x148u; // PM8550  AMUX5_THM_100K_PU (board_ntc_usr)
 constexpr uint16_t kAdc5ChSysTherm8   = 0x747u; // PM7550BA AMUX4_THM_100K_PU (usb_therm)
-// The two contacts of the USB socket ("usb_temp_adc_l", "usb_temp_adc_r" in live.dts:14535-14549), on two of the PMIC's pins with the same
+// The two contacts of the USB socket ("usb_temp_adc_l", "usb_temp_adc_r" in live.dts:14535-14549), with the same
 // 100 kOhm pull-up, settling time and thermistor as the others. The stock kernel reads them as a voltage and looks it up; as a ratio to
 // the supply of the pull-up it is the same temperature (tests/plug_temp_host_test.cpp).
 constexpr uint16_t kAdc5ChPlugL       = 0x74bu; // PM7550BA GPIO 6
-constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA GPIO 18
-// These two pins. The stock system has both without a pull and with a high impedance (live.dts:15347-15361): a pull would bend the voltage
-// that is measured. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
-constexpr uint16_t kSpmiPpidPlugPinL  = 0x78du; // PMIC 7, 0x8800 + 0x100 for every pin after the first
-constexpr uint16_t kSpmiPpidPlugPinR  = 0x799u;
+constexpr uint16_t kAdc5ChPlugR       = 0x749u; // PM7550BA AMUX6_THM_100K_PU, a pin of its own
+// Which channels come in over a GPIO: 0x0a-0x0d of every PMIC (Linux 6.12, dt-bindings/iio/qcom,spmi-vadc.h:231-240); 0x04-0x09 are pins
+// that can do nothing else. live.dts:15355 also names a "gpio18" for the right contact, but this PMIC has eight (pinctrl-spmi-gpio.c:1208):
+// at that address everything reads 0 and nothing that is written stays, and Android's own list of pins does not know it.
+constexpr bool adc5ChOnGpio(uint16_t ch) { return (ch & 0x1fu) >= 0x0au && (ch & 0x1fu) <= 0x0du; }
+// The left contact's pin. The stock system has it without a pull and with a high impedance (live.dts:15347-15353): a pull would bend the
+// voltage that is measured. Registers and values as in Linux 6.12, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:49-110.
+constexpr uint16_t kSpmiPpidPlugPin   = 0x78du; // PMIC 7, 0x8800 + 0x100 for every pin after the first
 constexpr uint8_t  kPinRegMode = 0x40u, kPinRegVin = 0x41u, kPinRegPull = 0x42u, kPinRegEn = 0x46u;
 constexpr uint8_t  kPinPullMask = 7u, kPinPullNone = 5u;   // 0-3 up with 30, 1.5, 31.5 or 1.5+30 uA, 4 down
 constexpr uint8_t  kPinEnable = 0x80u;                     // 0 = high impedance

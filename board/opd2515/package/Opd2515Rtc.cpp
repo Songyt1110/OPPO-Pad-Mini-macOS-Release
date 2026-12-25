@@ -795,7 +795,7 @@ static int adcReadChannelLocked(uint16_t channelSpec, uint16_t *outRaw, int32_t 
     return 0;
 }
 
-// The two PMIC pins on which the USB socket's thermistors sit. Under the converter's lock.
+// The PMIC pin on which the USB socket's left thermistor sits; the right one has a pin of its own. Under the converter's lock.
 struct PlugPinPort {
     int32_t           apid;
     uint32_t          owner;
@@ -803,18 +803,19 @@ struct PlugPinPort {
     opd2515_power::PlugPin pin;
     bool              told;
 };
-static PlugPinPort gPlugPin[2];
-static bool gPlugPinsProbed;
+static PlugPinPort gPlugPin;
+static bool gPlugPinProbed;
 
 __attribute__((noinline))
-static void plugPinsProbeLocked() {
-    if (gPlugPinsProbed) return;
-    gPlugPinsProbed = true;
+static void plugPinProbeLocked() {
+    if (gPlugPinProbed) return;
+    gPlugPinProbed = true;
+    PlugPinPort &p = gPlugPin;
     volatile uint8_t *core = nullptr, *cmap = nullptr, *own = nullptr;
     IOMemoryMap *mCore = mapMmio(kSpmiCorePhys,  0x1000u, &core, true);
     IOMemoryMap *mMap  = mapMmio(kSpmiMapPhys,   0x8000u, &cmap, true);
     IOMemoryMap *mOwn  = mapMmio(kSpmiOwnerPhys, 0x8000u, &own,  true);
-    for (PlugPinPort &p : gPlugPin) p.apid = -1;
+    p.apid = -1;
     if (mCore && mMap && mOwn) {
         const bool v8 = ((mmioRd32(core, 0x0000u) >> 28) & 0xfu) >= 8u;
         const uint32_t feat = mmioRd32(core, 0x0004u);
@@ -824,8 +825,7 @@ static void plugPinsProbeLocked() {
             const uint32_t m = mmioRd32(cmap, apid * 4u);
             if (m == 0u || m == 0xffffffffu) continue;
             const uint32_t ppid = v8 ? (m & 0xfffu) : ((m >> 8) & 0xfffu);
-            if (ppid != opd2515_power::kSpmiPpidPlugPinL && ppid != opd2515_power::kSpmiPpidPlugPinR) continue;
-            PlugPinPort &p = gPlugPin[ppid == opd2515_power::kSpmiPpidPlugPinL ? 0 : 1];
+            if (ppid != opd2515_power::kSpmiPpidPlugPin) continue;
             const uint32_t o = mmioRd32(own, apid * 4u);
             if (p.apid >= 0 && ((p.owner & 7u) == 0u || (o & 7u) != 0u)) continue;   // the one that belongs to this processor, if there is one
             p.apid = static_cast<int32_t>(apid);
@@ -835,11 +835,9 @@ static void plugPinsProbeLocked() {
     OSSafeReleaseNULL(mCore);
     OSSafeReleaseNULL(mMap);
     OSSafeReleaseNULL(mOwn);
-    for (PlugPinPort &p : gPlugPin) {
-        if (p.apid < 0) continue;
-        (void)mapMmio(kSpmiObsPhys + static_cast<uint64_t>(p.apid) * kObsStrideV8, 0x20u, &p.obsVa, false);   // for good
-        if ((p.owner & 7u) == 0u) (void)mapMmio(kSpmiChnPhys + static_cast<uint64_t>(p.apid) * kChnStrideV8, kChnStrideV8, &p.chnVa, false);
-    }
+    if (p.apid < 0) return;
+    (void)mapMmio(kSpmiObsPhys + static_cast<uint64_t>(p.apid) * kObsStrideV8, 0x20u, &p.obsVa, false);   // for good
+    if ((p.owner & 7u) == 0u) (void)mapMmio(kSpmiChnPhys + static_cast<uint64_t>(p.apid) * kChnStrideV8, kChnStrideV8, &p.chnVa, false);
 }
 
 static int plugPinRead(const PlugPinPort &p, uint8_t reg, uint8_t *out) {
@@ -862,17 +860,18 @@ static int plugPinWrite(const PlugPinPort &p, uint8_t reg, uint8_t val) {
     return -4;
 }
 
-// May the thermistor on this pin be believed now?
+// May the thermistor on this channel be believed now?
 __attribute__((noinline))
-static bool plugPinReadyLocked(unsigned i) {
-    plugPinsProbeLocked();
-    PlugPinPort &p = gPlugPin[i];
+static bool plugPinReadyLocked(uint16_t ch) {
+    if (!opd2515_power::adc5ChOnGpio(ch)) return true;
+    plugPinProbeLocked();
+    PlugPinPort &p = gPlugPin;
     const uint8_t tries = p.pin.tries;
     const bool ready = opd2515_power::plugPinSettle(p.pin, p.chnVa != nullptr, [&](uint8_t reg, uint8_t *v) { return plugPinRead(p, reg, v); },
                                                     [&](uint8_t reg, uint8_t v) { return plugPinWrite(p, reg, v); });
     if (p.pin.tries != tries || (!ready && !p.told)) {
         p.told = true;
-        sm8845_usbcon_printf("\r\n[ntc] usb plug pin gpio%u (APID %d, own 0x%02x): pull 0x%02x en 0x%02x: %s\r\n", i == 0u ? 6u : 18u,
+        sm8845_usbcon_printf("\r\n[ntc] usb plug pin gpio6 (APID %d, own 0x%02x): pull 0x%02x en 0x%02x: %s\r\n",
                              p.apid, p.owner, p.pin.pull, p.pin.en, p.pin.tries != tries ? "not as the stock system has it, set"
                              : p.pin.seen ? "not as the stock system has it and not to be set, this thermistor is not read" : "no answer, this thermistor is not read");
     }
@@ -880,18 +879,16 @@ static bool plugPinReadyLocked(unsigned i) {
 }
 
 __attribute__((noinline))
-static void plugPinsDumpLocked() {
+static void plugPinDumpLocked() {
     using namespace opd2515_power;
-    plugPinsProbeLocked();
-    for (unsigned i = 0u; i < 2u; ++i) {
-        const PlugPinPort &p = gPlugPin[i];
-        uint8_t mode = 0u, vin = 0u, pull = 0u, en = 0u;
-        const int rc = plugPinRead(p, kPinRegMode, &mode) | plugPinRead(p, kPinRegVin, &vin) | plugPinRead(p, kPinRegPull, &pull) | plugPinRead(p, kPinRegEn, &en);
-        sm8845_usbcon_printf("[ntc-live]   usb plug %-5s pin gpio%-2u APID=%d own=0x%02x rc=%d mode=0x%02x vin=0x%02x pull=0x%02x en=0x%02x: %s\r\n",
-                             i == 0u ? "left" : "right", i == 0u ? 6u : 18u, p.apid, p.owner, rc, mode, vin, pull, en,
-                             rc != 0 ? "NOT READ" : plugPinAsStock(pull, en) ? "as the stock system has it" : "NOT as the stock system has it (pull 5, en 0)");
-        if (p.pin.seen) sm8845_usbcon_printf("[ntc-live]     found at the first charger: pull=0x%02x en=0x%02x, set %u times\r\n", p.pin.foundPull, p.pin.foundEn, p.pin.tries);
-    }
+    plugPinProbeLocked();
+    const PlugPinPort &p = gPlugPin;
+    uint8_t mode = 0u, vin = 0u, pull = 0u, en = 0u;
+    const int rc = plugPinRead(p, kPinRegMode, &mode) | plugPinRead(p, kPinRegVin, &vin) | plugPinRead(p, kPinRegPull, &pull) | plugPinRead(p, kPinRegEn, &en);
+    sm8845_usbcon_printf("[ntc-live]   usb plug left pin gpio6 APID=%d own=0x%02x rc=%d mode=0x%02x vin=0x%02x pull=0x%02x en=0x%02x: %s\r\n",
+                         p.apid, p.owner, rc, mode, vin, pull, en,
+                         rc != 0 ? "NOT READ" : plugPinAsStock(pull, en) ? "as the stock system has it" : "NOT as the stock system has it (pull 5, en 0)");
+    if (p.pin.seen) sm8845_usbcon_printf("[ntc-live]     found at the first charger: pull=0x%02x en=0x%02x, set %u times\r\n", p.pin.foundPull, p.pin.foundEn, p.pin.tries);
 }
 
 } // namespace
@@ -925,9 +922,9 @@ extern "C" uint32_t opd2515_spmi_adc5_read_plug(int32_t outDeciC[2]) {
     uint32_t mask = 0u;
     if (!adcTryLock()) return 0u;
     for (unsigned i = 0u; i < 2u; ++i) {
+        const uint16_t ch = i == 0u ? opd2515_power::kAdc5ChPlugL : opd2515_power::kAdc5ChPlugR;
         uint16_t raw = 0u;
-        if (!plugPinReadyLocked(i)) continue;
-        if (adcReadChannelLocked(i == 0u ? opd2515_power::kAdc5ChPlugL : opd2515_power::kAdc5ChPlugR, &raw, &outDeciC[i]) == 0) mask |= 1u << i;
+        if (plugPinReadyLocked(ch) && adcReadChannelLocked(ch, &raw, &outDeciC[i]) == 0) mask |= 1u << i;
     }
     if (mask == 3u) gAdc.okCount++; else gAdc.errCount++;
     adcUnlock();
@@ -975,6 +972,6 @@ extern "C" void opd2515_spmi_dump_thermal_ntc_live(void) {
             gAdc.errCount++;
         }
     }
-    plugPinsDumpLocked();
+    plugPinDumpLocked();
     adcUnlock();
 }

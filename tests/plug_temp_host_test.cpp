@@ -29,17 +29,22 @@ void testReading() {
     for (const auto &s : kStock) assert(abs(deciAt(s.mv) - s.c * 10) <= (s.c <= 69 ? 5 : 10));   // there a millivolt is nearly a degree
     // Android on this tablet, 3.8 s after the start: "usbtemp_volt_l[928], usb_temp_l[25], usbtemp_volt_r[929], usb_temp_r[25] temp[250]"
     assert(deciAt(928) / 10 == 25 && deciAt(929) / 10 == 25);
-    // Channels 0x74b and 0x749: PMIC 7, pins 6 and 18 with the pull-up, 200 us.
+    // Channels 0x74b and 0x749: PMIC 7, with the pull-up, 200 us.
     const uint8_t cur[7] = {};
     opd2515_power::Adc5Gen3ImmediateCfg cfg = {};
     opd2515_power::buildAdc5Gen3ImmediateCfg(opd2515_power::kAdc5ChPlugL, cur, cfg);
     assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x4bu && cfg.regs[6] == 2u);
     opd2515_power::buildAdc5Gen3ImmediateCfg(opd2515_power::kAdc5ChPlugR, cur, cfg);
     assert(cfg.regs[0] == 7u && cfg.regs[5] == 0x49u);
-    // The two pins: PMIC 7, 0x8800 + 0x100 for every pin after the first; without a pull and high impedance (live.dts:15347-15361). The
+    // Only the left one comes in over a GPIO and waits for it. Linux 6.12, qcom,spmi-vadc.h: 0x49 is ADC7_AMUX_THM6_100K_PU, 0x4b
+    // ADC7_GPIO2_100K_PU; the device tree's "gpio18" does not exist on a PMIC with eight (pinctrl-spmi-gpio.c:1208).
+    assert(opd2515_power::adc5ChOnGpio(opd2515_power::kAdc5ChPlugL) && !opd2515_power::adc5ChOnGpio(opd2515_power::kAdc5ChPlugR));
+    const uint16_t own[] = {0x044u, 0x045u, 0x144u, 0x146u, 0x148u, 0x747u};
+    for (uint16_t ch : own) assert(!opd2515_power::adc5ChOnGpio(ch));
+    // Its pin: PMIC 7, 0x8800 + 0x100 for every pin after the first; without a pull and high impedance (live.dts:15347-15353). The
     // numbers of the pulls: Linux 6.12, pinctrl-spmi-gpio.c:79-80 and :110.
     using namespace opd2515_power;
-    assert(kSpmiPpidPlugPinL == (7u << 8 | (0x88u + 5u)) && kSpmiPpidPlugPinR == (7u << 8 | (0x88u + 17u)));
+    assert(kSpmiPpidPlugPin == (7u << 8 | (0x88u + 5u)));
     for (unsigned pull = 0u; pull < 8u; ++pull) {
         assert(plugPinAsStock(static_cast<uint8_t>(pull), 0x00u) == (pull == 5u) && !plugPinAsStock(static_cast<uint8_t>(pull), 0x80u));
     }
